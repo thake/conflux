@@ -365,5 +365,20 @@
   "view.opt_strip_left": "Bandeau gauche",
   "view.enlarge_self": "Agrandir l'aperçu de soi",
   "pip.enlarge_tooltip": "Agrandir l'aperçu de soi",
-  "pip.shrink_tooltip": "Réduire l'aperçu de soi"
+  "pip.shrink_tooltip": "Réduire l'aperçu de soi",
+  "people.search_placeholder": "Filtrer les participants…",
+  "people.mute_all": "Couper tous les micros",
+  "people.mute_all_tooltip": "Couper le micro de tous les participants (sauf les présentateurs)",
+  "people.mute_all_sent": "Tous les participants ont été mis en sourdine",
+  "breakouts.return_main": "Retourner dans la salle principale",
+  "breakouts.in_room": "Dans la salle",
+  "breakouts.closed_toast": "Fermeture des salles de sous-groupes",
+  "breakouts.broadcast_sent": "Message diffusé aux salles de sous-groupes",
+  "polls.vote_submitted": "Vote envoyé",
+  "chat.to_label": "À :",
+  "chat.new_messages_single": "↓ Nouveaux messages",
+  "chat.recipient_left": "Le destinataire privé est parti — choisissez un autre destinataire avant d'envoyer",
+  "dock.reactions_tooltip": "Envoyer une réaction",
+  "stage.popout_nothing_shared": "Aucun écran partagé ni tableau blanc à détacher",
+  "media.camera_failed": "Caméra indisponible : {err}"
 }

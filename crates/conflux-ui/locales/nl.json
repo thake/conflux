@@ -365,5 +365,20 @@
   "view.opt_strip_left": "Balk links",
   "view.enlarge_self": "Eigen beeld vergroten",
   "pip.enlarge_tooltip": "Eigen beeld vergroten",
-  "pip.shrink_tooltip": "Eigen beeld verkleinen"
+  "pip.shrink_tooltip": "Eigen beeld verkleinen",
+  "people.search_placeholder": "Deelnemers filteren…",
+  "people.mute_all": "Alles dempen",
+  "people.mute_all_tooltip": "Alle deelnemers dempen (behalve presentatoren)",
+  "people.mute_all_sent": "Alle deelnemers zijn gedempt",
+  "breakouts.return_main": "Terug naar hoofdruimte",
+  "breakouts.in_room": "In ruimte",
+  "breakouts.closed_toast": "Breakout-ruimtes worden gesloten",
+  "breakouts.broadcast_sent": "Bericht verzonden naar breakout-ruimtes",
+  "polls.vote_submitted": "Stem verzonden",
+  "chat.to_label": "Aan:",
+  "chat.new_messages_single": "↓ Nieuwe berichten",
+  "chat.recipient_left": "Privé-ontvanger is vertrokken — kies een nieuwe ontvanger voordat je verzendt",
+  "dock.reactions_tooltip": "Reactie sturen",
+  "stage.popout_nothing_shared": "Geen gedeeld scherm of whiteboard om los te koppelen",
+  "media.camera_failed": "Camera niet beschikbaar: {err}"
 }

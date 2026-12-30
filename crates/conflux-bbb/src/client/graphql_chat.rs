@@ -345,3 +345,195 @@ fn reduce_typing_public(data: &Value, s: &mut SharedBbbState, events: &mut Vec<B
     }
     s.active_typers = current_typers;
 }
+
+/// Diffs BBB `user_guest` rows (pending waiting-room guests visible to moderators) against
+/// `s.lobby_guests` and emits `ParticipantJoined`/`ParticipantUpdated`/`ParticipantLeft` events
+/// with `in_lobby: true` so Conflux moderators can Admit/Deny guests from the People panel.
+pub(super) fn reduce_lobby_guests(data: &Value, s: &mut SharedBbbState) -> Vec<BbbEvent> {
+    let Some(guests) = data.get("user_guest").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut new_guests = HashMap::new();
+    for g in guests {
+        let Some(uid) = g.get("userId").and_then(Value::as_str) else {
+            continue;
+        };
+        if g.get("loggedOut").and_then(Value::as_bool).unwrap_or(false)
+            || g.get("approved").and_then(Value::as_bool).is_some()
+        {
+            continue;
+        }
+        let name = g
+            .get("name")
+            .and_then(Value::as_str)
+            .or_else(|| g.pointer("/user/name").and_then(Value::as_str))
+            .unwrap_or("Guest")
+            .to_string();
+        new_guests.insert(
+            uid.to_string(),
+            BbbParticipant {
+                id: uid.to_string(),
+                display_name: name,
+                role: BbbRole::Viewer,
+                in_lobby: true,
+                audio_muted: true,
+                talking: false,
+                video_active: false,
+                hand_raised: false,
+                reaction_emoji: None,
+            },
+        );
+    }
+    let mut events = Vec::new();
+    for old_id in s.lobby_guests.keys() {
+        if !new_guests.contains_key(old_id) && !s.participants.contains_key(old_id) {
+            events.push(BbbEvent::ParticipantLeft { id: old_id.clone() });
+        }
+    }
+    for (uid, p) in &new_guests {
+        match s.lobby_guests.get(uid) {
+            None => events.push(BbbEvent::ParticipantJoined(p.clone())),
+            Some(prev) if prev != p => events.push(BbbEvent::ParticipantUpdated(p.clone())),
+            _ => {}
+        }
+    }
+    s.lobby_guests = new_guests;
+    events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::graphql_users::handle_graphql_frame;
+    use crate::client::types::SharedBbbState;
+
+    fn next_frame(data: Value) -> Value {
+        json!({
+            "id": "sub1",
+            "type": "next",
+            "payload": { "data": data }
+        })
+    }
+
+    #[tokio::test]
+    async fn self_force_muted_requires_joined_voice_and_preserves_self_user_id() {
+        let (events_tx, mut events_rx) = broadcast::channel(32);
+        let shared = Arc::new(RwLock::new(SharedBbbState::default()));
+        let pending: PendingMutations = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let http = Client::new();
+        let mut out_frames = Vec::new();
+
+        let f1 = next_frame(json!({
+            "user_current": [{
+                "userId": "w_self_1",
+                "joined": true,
+                "voice": { "joined": false, "muted": false, "talking": false }
+            }]
+        }));
+        handle_graphql_frame(
+            &f1,
+            &events_tx,
+            &shared,
+            &pending,
+            &http,
+            "https://bbb.example.test",
+            &mut out_frames,
+        )
+        .await;
+        assert_eq!(
+            shared.read().await.self_user_id.as_deref(),
+            Some("w_self_1")
+        );
+
+        let f2 = next_frame(json!({
+            "user_current": [{
+                "joined": true,
+                "voice": { "joined": false, "muted": true, "talking": false }
+            }]
+        }));
+        handle_graphql_frame(
+            &f2,
+            &events_tx,
+            &shared,
+            &pending,
+            &http,
+            "https://bbb.example.test",
+            &mut out_frames,
+        )
+        .await;
+        assert_eq!(
+            shared.read().await.self_user_id.as_deref(),
+            Some("w_self_1")
+        );
+        while let Ok(ev) = events_rx.try_recv() {
+            assert!(
+                !matches!(ev, BbbEvent::SelfForceMuted(_)),
+                "unexpected SelfForceMuted before voice_joined: {ev:?}"
+            );
+        }
+
+        let f3 = next_frame(json!({
+            "user_current": [{
+                "joined": true,
+                "voice": { "joined": true, "muted": false, "talking": false }
+            }]
+        }));
+        handle_graphql_frame(
+            &f3,
+            &events_tx,
+            &shared,
+            &pending,
+            &http,
+            "https://bbb.example.test",
+            &mut out_frames,
+        )
+        .await;
+        let f4 = next_frame(json!({
+            "user_current": [{
+                "joined": true,
+                "voice": { "joined": true, "muted": true, "talking": false }
+            }]
+        }));
+        handle_graphql_frame(
+            &f4,
+            &events_tx,
+            &shared,
+            &pending,
+            &http,
+            "https://bbb.example.test",
+            &mut out_frames,
+        )
+        .await;
+        let mut saw_force_muted = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            if matches!(ev, BbbEvent::SelfForceMuted(true)) {
+                saw_force_muted = true;
+            }
+        }
+        assert!(
+            saw_force_muted,
+            "expected SelfForceMuted(true) on joined unmuted->muted transition"
+        );
+    }
+
+    #[test]
+    fn reduce_lobby_guests_tracks_pending_waiting_room_users() {
+        let mut s = SharedBbbState::default();
+        let evs1 = reduce_lobby_guests(
+            &json!({
+                "user_guest": [
+                    { "userId": "g_1", "name": "Waiting Alice", "loggedOut": false, "approved": null },
+                    { "userId": "g_2", "name": "Approved Bob", "loggedOut": false, "approved": true }
+                ]
+            }),
+            &mut s,
+        );
+        assert_eq!(evs1.len(), 1);
+        assert!(matches!(
+            &evs1[0],
+            BbbEvent::ParticipantJoined(p) if p.id == "g_1" && p.in_lobby
+        ));
+        let evs2 = reduce_lobby_guests(&json!({ "user_guest": [] }), &mut s);
+        assert!(matches!(&evs2[0], BbbEvent::ParticipantLeft { id } if id == "g_1"));
+    }
+}

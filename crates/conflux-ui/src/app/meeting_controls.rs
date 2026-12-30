@@ -1,61 +1,17 @@
-#![allow(unused_imports)]
-use super::context::{
-    AppContext, can_commit_breakout_transition, cleanup_failed_join_forwarder, format_shortcut_hint,
-};
-use crate::chat::{
-    MAX_CHAT_ROWS, append_chat_row_capped, make_chat_bubble, make_participant_row,
-    make_system_divider, sync_drawer_ui, update_typing_label,
-};
-use crate::config::{
-    NotificationSettings, UserSettings, extract_host_key, parse_tags, redact_url_secrets,
-    suggest_room_name,
-};
+use super::context::AppContext;
+use crate::chat::{MAX_CHAT_ROWS, append_chat_row_capped, make_system_divider, sync_drawer_ui};
 use crate::i18n::{tr, tr_fmt};
-use crate::prejoin_view::{
-    PassphraseMode, RoomListAction, append_passcode_to_url, detect_url_passphrase_mode,
-    error_requests_passcode, extract_url_e2ee_secret, normalize_meeting_url,
-    refresh_recent_meetings_popover, refresh_rooms_list,
-};
-use crate::presentation::{clear_slide_pixbuf_cache, render_presentation_slide_texture};
-use crate::shortcuts::{
-    ShortcutAction, assign_binding_resolving_conflicts, format_binding, matches_binding,
-    matches_key_only,
-};
-use crate::stage::{rebuild_stage, sync_popout_window};
-use crate::state::{
-    BreakoutTimerEntry, LayoutMode, UiMsg, format_breakout_countdown,
-    hot_switch_audio_devices_selective, hot_switch_camera_device,
-};
-use crate::theme::{
-    DockStyle, StatusKind, apply_appearance, set_dock_btn_state, set_header_status,
-    set_self_pip_speaking,
-};
-use crate::ui_helpers::{
-    DEPARTED_RECIPIENT_SENTINEL, attach_moderator_menu, dispatch_notification,
-    format_compact_protocol_badge, format_participant_status_label, sync_chat_recipient_dropdown,
-};
-use conflux_core::{
-    ConferenceEvent, ConferenceState, CreateBreakoutRoomsRequest, SharerFrameSource,
-    activate_av_bridges, default_registry, renegotiate_av_video, run_appsharing_session,
-    start_av_negotiation,
-};
-use conflux_media::{
-    AudioPipeline, BackgroundEffect, BackgroundPreset, MicLevelMonitor, MultiStreamVideoReceiver,
-    NotificationSound, RdpFrame, RemoteVideoStream, ScreenCaptureSource, SrtpAudioTransport,
-    SrtpEndpointConfig, SrtpVideoSender, VideoPipeline, VideoSource, WebRtcAudioPlayer,
-    WebRtcMicSender, WebRtcVideoDecoderTile, WebRtcVideoSender, play_sound_cue, play_test_chime,
-    request_wayland_screencast,
-};
-use conflux_sfb::{AppSharingRole, MeetingEvent, MeetingState, NiceIceSession, SrtpKeyMaterial};
+use crate::state::UiMsg;
+use crate::theme::{DockStyle, set_dock_btn_state};
+use crate::ui_helpers::{DEPARTED_RECIPIENT_SENTINEL, sync_chat_recipient_dropdown};
+use gtk4::EventControllerKey;
 use gtk4::gdk;
-use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
-use gtk4::{Box as GtkBox, Button, CheckButton, EventControllerKey, Label, Orientation};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use tracing::{error, info};
+use tracing::error;
 
 pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
     let active_backend = Arc::clone(&ctx.active_backend);
@@ -179,7 +135,7 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
                 } else {
                     let (count, unread) = {
                         let m = media_c.borrow();
-                        (m.roster_participants.len(), m.unread_chat_count)
+                        (m.participant_meta.len(), m.unread_chat_count)
                     };
                     sync_drawer_ui(
                         &sidebar,
@@ -201,7 +157,7 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
                     );
                     let has_unread_poll = media_c.borrow().has_unread_poll;
                     let polls_lbl = if has_unread_poll {
-                        "Polls •".to_string()
+                        format!("{} •", tr("dock.polls"))
                     } else {
                         tr("dock.polls")
                     };
@@ -276,7 +232,9 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
         let rt_c = Arc::clone(&rt);
         let tx_err = ui_tx.clone();
         let sgen_bc = Arc::clone(&session_gen);
-        breakout_create_btn.connect_clicked(move |_| {
+        breakout_create_btn.connect_clicked(move |btn| {
+            btn.set_sensitive(false);
+            let btn_w = btn.downgrade();
             count_spin.update();
             dur_spin.update();
             let room_count = count_spin.value_as_int().clamp(1, 24) as u32;
@@ -296,6 +254,7 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
             let br_slot = Arc::clone(&br_slot);
             let tx_err = tx_err.clone();
             let sgen = sgen_bc.load(std::sync::atomic::Ordering::SeqCst);
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
             rt_c.spawn(async move {
                 if let Some(ctrl) = br_slot.lock().await.clone()
                     && let Err(e) = ctrl.create_rooms(req).await
@@ -310,6 +269,13 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
                             ))),
                         })
                         .await;
+                }
+                let _ = done_tx.send(());
+            });
+            glib::spawn_future_local(async move {
+                let _ = done_rx.await;
+                if let Some(b) = btn_w.upgrade() {
+                    b.set_sensitive(true);
                 }
             });
         });
@@ -365,24 +331,38 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
         let rt_c = Arc::clone(&rt);
         let tx_err = ui_tx.clone();
         let sgen_cl = Arc::clone(&session_gen);
-        breakout_close_all_btn.connect_clicked(move |_| {
+        breakout_close_all_btn.connect_clicked(move |btn| {
+            btn.set_sensitive(false);
+            let btn_w = btn.downgrade();
             let br_slot = Arc::clone(&br_slot);
             let tx_err = tx_err.clone();
             let sgen = sgen_cl.load(std::sync::atomic::Ordering::SeqCst);
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
             rt_c.spawn(async move {
-                if let Some(ctrl) = br_slot.lock().await.clone()
-                    && let Err(e) = ctrl.close_all_rooms().await
-                {
-                    error!(error = %e, "Failed to close breakout rooms");
+                if let Some(ctrl) = br_slot.lock().await.clone() {
+                    let msg = match ctrl.close_all_rooms().await {
+                        Ok(()) => UiMsg::ActionStatusToast(tr("breakouts.closed_toast")),
+                        Err(e) => {
+                            error!(error = %e, "Failed to close breakout rooms");
+                            UiMsg::ActionErrorToast(tr_fmt(
+                                "breakouts.err_close",
+                                &[("err", &e.to_string())],
+                            ))
+                        }
+                    };
                     let _ = tx_err
                         .send(UiMsg::SessionScoped {
                             session_gen: sgen,
-                            msg: Box::new(UiMsg::ActionErrorToast(tr_fmt(
-                                "breakouts.err_close",
-                                &[("err", &e.to_string())],
-                            ))),
+                            msg: Box::new(msg),
                         })
                         .await;
+                }
+                let _ = done_tx.send(());
+            });
+            glib::spawn_future_local(async move {
+                let _ = done_rx.await;
+                if let Some(b) = btn_w.upgrade() {
+                    b.set_sensitive(true);
                 }
             });
         });
@@ -439,17 +419,21 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
             let tx_bc = tx_bc.clone();
             let sgen = sgen_bd.load(std::sync::atomic::Ordering::SeqCst);
             rt_c.spawn(async move {
-                if let Some(ctrl) = br_slot.lock().await.clone()
-                    && let Err(e) = ctrl.send_broadcast_message(&msg).await
-                {
-                    error!(error = %e, "Failed to broadcast to breakouts");
+                if let Some(ctrl) = br_slot.lock().await.clone() {
+                    let ui_msg = match ctrl.send_broadcast_message(&msg).await {
+                        Ok(()) => UiMsg::ActionStatusToast(tr("breakouts.broadcast_sent")),
+                        Err(e) => {
+                            error!(error = %e, "Failed to broadcast to breakouts");
+                            UiMsg::BreakoutBroadcastFailed {
+                                text: msg,
+                                error: e.to_string(),
+                            }
+                        }
+                    };
                     let _ = tx_bc
                         .send(UiMsg::SessionScoped {
                             session_gen: sgen,
-                            msg: Box::new(UiMsg::BreakoutBroadcastFailed {
-                                text: msg,
-                                error: e.to_string(),
-                            }),
+                            msg: Box::new(ui_msg),
                         })
                         .await;
                 }
@@ -471,6 +455,7 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
         let people_dock_c = people_dock_btn.clone();
         let breakouts_btn_c = breakouts_dock_btn.clone();
         let polls_btn_c = polls_dock_btn.clone();
+        let more_btn_c = ctx.meeting.more_btn.clone();
         let media_c = Rc::clone(&media);
         polls_dock_btn.connect_clicked(move |_| {
             let currently_open = show_sidebar_check.is_active()
@@ -480,12 +465,13 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
             } else {
                 sidebar_stack.set_visible_child_name("polls");
                 media_c.borrow_mut().has_unread_poll = false;
+                more_btn_c.remove_css_class("dock-btn-unread");
                 if !show_sidebar_check.is_active() {
                     show_sidebar_check.set_active(true);
                 } else {
                     let (count, unread) = {
                         let m = media_c.borrow();
-                        (m.roster_participants.len(), m.unread_chat_count)
+                        (m.participant_meta.len(), m.unread_chat_count)
                     };
                     sync_drawer_ui(
                         &sidebar,
@@ -549,7 +535,7 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
             let sgen = sgen_pc.load(std::sync::atomic::Ordering::SeqCst);
             rt_c.spawn(async move {
                 if let Some(ctrl) = polls_slot.lock().await.clone()
-                    && let Err(e) = ctrl.create_poll(&question, options).await
+                    && let Err(e) = ctrl.create_poll(&question, options.clone()).await
                 {
                     error!(error = %e, "Failed to start poll");
                     let _ = tx_pc
@@ -557,6 +543,7 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
                             session_gen: sgen,
                             msg: Box::new(UiMsg::PollCreateFailed {
                                 question,
+                                options,
                                 error: e.to_string(),
                             }),
                         })
@@ -631,8 +618,34 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
         let chat_dd_for_send = chat_recipient_dropdown.clone();
         let chat_recips_for_send = Rc::clone(&chat_recipients);
         let chat_list_for_send = chat_list.clone();
+        let chat_scroll_for_send = ctx.meeting.chat_scroll.clone();
         let tx_for_chat = ui_tx.clone();
         let sgen_chat = Arc::clone(&session_gen);
+        // Prune the departed-recipient sentinel as soon as the user picks a valid recipient.
+        {
+            let recips_prune = Rc::clone(&chat_recipients);
+            let media_prune = Rc::clone(&media);
+            chat_recipient_dropdown.connect_selected_notify(move |dd| {
+                let idx = dd.selected() as usize;
+                let has_sentinel = recips_prune
+                    .borrow()
+                    .iter()
+                    .any(|(id, _)| id.as_deref() == Some(DEPARTED_RECIPIENT_SENTINEL));
+                let selected_is_sentinel = recips_prune
+                    .borrow()
+                    .get(idx)
+                    .and_then(|(id, _)| id.as_deref())
+                    == Some(DEPARTED_RECIPIENT_SENTINEL);
+                if has_sentinel && !selected_is_sentinel {
+                    sync_chat_recipient_dropdown(
+                        dd,
+                        &recips_prune,
+                        &media_prune.borrow().roster_participants,
+                        true,
+                    );
+                }
+            });
+        }
         let send_action = move || {
             let text = chat_buf_for_send
                 .text(
@@ -654,14 +667,18 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
             // Privacy guard: block sending if the previously selected DM recipient has left
             if selected_recipient_id.as_deref() == Some(DEPARTED_RECIPIENT_SENTINEL) {
                 let now_hhmm = jiff::Zoned::now().strftime("%H:%M").to_string();
+                let notice = tr("chat.recipient_left");
                 append_chat_row_capped(
                     &chat_list_for_send,
-                    &make_system_divider(
-                        "Private recipient has left — select a new recipient before sending",
-                        &now_hhmm,
-                    ),
+                    &make_system_divider(&notice, &now_hhmm),
                     MAX_CHAT_ROWS,
                 );
+                let sc = chat_scroll_for_send.clone();
+                glib::idle_add_local_once(move || {
+                    let adj = sc.vadjustment();
+                    adj.set_value((adj.upper() - adj.page_size()).max(0.0));
+                });
+                let _ = tx_for_chat.try_send(UiMsg::ActionErrorToast(notice));
                 return;
             }
             chat_buf_for_send.set_text("");
@@ -709,15 +726,18 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
                 rt_m.spawn(async move {
                     if let Some(backend) = b.lock().await.as_ref()
                         && let Some(mod_ctl) = backend.moderation()
-                        && let Err(e) = mod_ctl.mute_all(true).await
                     {
-                        error!(error = %e, "Moderator mute_all failed");
+                        let ui_msg = match mod_ctl.mute_all(true).await {
+                            Ok(()) => UiMsg::ActionStatusToast(tr("people.mute_all_sent")),
+                            Err(e) => {
+                                error!(error = %e, "Moderator mute_all failed");
+                                UiMsg::ActionErrorToast(format!("Mute All failed: {e}"))
+                            }
+                        };
                         let _ = tx_m
                             .send(UiMsg::SessionScoped {
                                 session_gen: sgen,
-                                msg: Box::new(UiMsg::ActionErrorToast(format!(
-                                    "Mute All failed: {e}"
-                                ))),
+                                msg: Box::new(ui_msg),
                             })
                             .await;
                     }

@@ -60,10 +60,8 @@ use std::sync::Arc;
 use tracing::{error, info};
 
 pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
-    let active_slide_for_draw = Rc::clone(&ctx.active_slide_for_draw);
     let breakouts_dock_btn = ctx.meeting.breakouts_dock_btn.clone();
     let cam_btn = ctx.meeting.cam_btn.clone();
-    let can_whiteboard_draw = Rc::clone(&ctx.can_whiteboard_draw);
     let controls_wrap = ctx.meeting.controls_wrap.clone();
     let diagnostics_hud_check = ctx.header.diagnostics_hud_check.clone();
     let focus_mode_btn = ctx.header.focus_mode_btn.clone();
@@ -100,7 +98,6 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
     let top_strip_btn = ctx.header.top_strip_btn.clone();
     let video_picture = ctx.meeting.video_picture.clone();
     let wb_draw_toggle_btn = ctx.meeting.wb_draw_toggle_btn.clone();
-    let whiteboard_draw_bar = ctx.meeting.whiteboard_draw_bar.clone();
     let window = ctx.window.clone();
 
     // Initial stage render + Layout Switcher handlers
@@ -111,8 +108,9 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
         &media,
         &layout_btn,
     );
+    let prog_layout_ref = Rc::clone(&programmatic_layout);
+    let ctx_layout = Rc::downgrade(ctx);
     {
-        let prog_layout_ref = Rc::clone(&programmatic_layout);
         let wire_layout = |btn: &CheckButton, mode: LayoutMode| {
             let media = Rc::clone(&media);
             let stage_container = stage_container.clone();
@@ -121,6 +119,7 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
             let layout_btn = layout_btn.clone();
             let layout_popover = layout_popover.clone();
             let prog_flag = Rc::clone(&prog_layout_ref);
+            let ctx_w = ctx_layout.clone();
             btn.connect_toggled(move |b| {
                 if b.is_active() {
                     let is_programmatic = prog_flag.get();
@@ -145,6 +144,9 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                         &media,
                         &layout_btn,
                     );
+                    if let Some(c) = ctx_w.upgrade() {
+                        c.sync_whiteboard_toolbar_visibility();
+                    }
                     if !is_programmatic {
                         layout_popover.popdown();
                     }
@@ -298,11 +300,9 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
         let video_picture = video_picture.clone();
         let local_preview_frame = local_preview_frame.clone();
         let layout_btn = layout_btn.clone();
-        let wb_draw_bar_hb = whiteboard_draw_bar.clone();
         let wb_draw_toggle_hb = wb_draw_toggle_btn.clone();
-        let can_wb_draw_hb = Rc::clone(&can_whiteboard_draw);
-        let active_slide_hb = Rc::clone(&active_slide_for_draw);
         let popout_check_hb = popout_screen_check.clone();
+        let ctx_hb = Rc::downgrade(ctx);
         hide_whiteboard_check.connect_toggled(move |b| {
             let hide = b.is_active();
             {
@@ -315,12 +315,9 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
             }
             if hide {
                 wb_draw_toggle_hb.set_active(false);
-                wb_draw_bar_hb.set_visible(false);
-            } else {
-                let popped = media.borrow().screen_popped_out;
-                wb_draw_bar_hb.set_visible(
-                    can_wb_draw_hb.get() && !popped && active_slide_hb.borrow().is_some(),
-                );
+            }
+            if let Some(c) = ctx_hb.upgrade() {
+                c.sync_whiteboard_toolbar_visibility();
             }
             sync_popout_window(
                 &stage_container,
@@ -347,6 +344,7 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
         let people_dock_c = people_dock_btn.clone();
         let breakouts_dock_c = breakouts_dock_btn.clone();
         let polls_dock_c = polls_dock_btn.clone();
+        let more_btn_c = ctx.meeting.more_btn.clone();
         let chat_scroll_c = ctx.meeting.chat_scroll.clone();
         let chat_list_c = ctx.meeting.chat_list.clone();
         let media_c = Rc::clone(&media);
@@ -369,7 +367,7 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                     (None, false)
                 };
                 (
-                    m.roster_participants.len(),
+                    m.participant_meta.len(),
                     m.unread_chat_count,
                     first_unread,
                     had_unread,
@@ -412,10 +410,13 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                 }
                 m.has_unread_poll
             };
+            if !has_unread_poll {
+                more_btn_c.remove_css_class("dock-btn-unread");
+            }
             let polls_lbl = if open && tab == "polls" {
                 tr("dock.polls")
             } else if has_unread_poll {
-                "Polls •".to_string()
+                format!("{} •", tr("dock.polls"))
             } else {
                 tr("dock.polls")
             };
@@ -468,7 +469,7 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                             pw.sync_control_states(&m);
                         }
                         (
-                            m.roster_participants.len(),
+                            m.participant_meta.len(),
                             m.first_unread_chat_row.take(),
                             had,
                         )
@@ -498,7 +499,7 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                     );
                     let has_unread_poll = media_c.borrow().has_unread_poll;
                     let polls_lbl = if has_unread_poll {
-                        "Polls •".to_string()
+                        format!("{} •", tr("dock.polls"))
                     } else {
                         tr("dock.polls")
                     };
@@ -536,7 +537,7 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                 let (count, unread, has_unread_poll) = {
                     let m = media_c.borrow();
                     (
-                        m.roster_participants.len(),
+                        m.participant_meta.len(),
                         m.unread_chat_count,
                         m.has_unread_poll,
                     )
@@ -562,7 +563,7 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                         DockStyle::Normal,
                     );
                     let polls_lbl = if has_unread_poll {
-                        "Polls •".to_string()
+                        format!("{} •", tr("dock.polls"))
                     } else {
                         tr("dock.polls")
                     };
@@ -594,21 +595,33 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
         let layout_btn = layout_btn.clone();
         let popout_check_ref = popout_screen_check.clone();
         let layout_popover = layout_popover.clone();
-        let wb_draw_bar_po = whiteboard_draw_bar.clone();
         let wb_draw_toggle_po = wb_draw_toggle_btn.clone();
-        let can_wb_draw_po = Rc::clone(&can_whiteboard_draw);
-        let active_slide_po = Rc::clone(&active_slide_for_draw);
+        let ctx_po = Rc::downgrade(ctx);
         popout_screen_check.connect_toggled(move |b| {
             let popped = b.is_active();
-            media.borrow_mut().screen_popped_out = popped;
             if popped {
+                let has_share = {
+                    let m = media.borrow();
+                    let has_webrtc_ss = m
+                        .remote_tiles
+                        .iter()
+                        .any(|t| crate::state::is_screen_share_tile(t.ssrc, &t.label));
+                    let has_rdp = m.rdp_active && !(m.stage_is_whiteboard && m.hide_whiteboard);
+                    has_webrtc_ss || has_rdp
+                };
+                if !has_share {
+                    b.set_active(false);
+                    if let Some(c) = ctx_po.upgrade() {
+                        c.show_toast(&tr("stage.popout_nothing_shared"), 3);
+                    }
+                    layout_popover.popdown();
+                    return;
+                }
                 wb_draw_toggle_po.set_active(false);
-                wb_draw_bar_po.set_visible(false);
-            } else {
-                let wb_hidden = media.borrow().hide_whiteboard;
-                wb_draw_bar_po.set_visible(
-                    can_wb_draw_po.get() && !wb_hidden && active_slide_po.borrow().is_some(),
-                );
+            }
+            media.borrow_mut().screen_popped_out = popped;
+            if let Some(c) = ctx_po.upgrade() {
+                c.sync_whiteboard_toolbar_visibility();
             }
             sync_popout_window(
                 &stage_container,
@@ -922,7 +935,7 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                     set_dock_btn_state(
                         &mic_btn_rel,
                         "microphone-disabled-symbolic",
-                        "Muted",
+                        &tr("dock.muted"),
                         DockStyle::Danger,
                     );
                 }

@@ -110,6 +110,14 @@ pub(crate) fn sync_poll_composer_ui(ctx: &AppContext) {
     }
 }
 
+pub(crate) fn append_poll_option_row(ctx: &Rc<AppContext>, initial_text: &str) {
+    append_option_row(ctx, initial_text);
+}
+
+pub(crate) fn sync_poll_start_button_label(ctx: &AppContext) {
+    sync_poll_composer_ui(ctx);
+}
+
 fn append_option_row(ctx: &Rc<AppContext>, initial_text: &str) {
     let list = &ctx.meeting.poll_custom_options_list;
     let row = GtkBox::builder()
@@ -127,9 +135,11 @@ fn append_option_row(ctx: &Rc<AppContext>, initial_text: &str) {
     }
     let rm_btn = Button::builder()
         .icon_name("window-close-symbolic")
+        .tooltip_text("Remove option")
         .css_classes(["flat"])
         .visible(false)
         .build();
+    rm_btn.update_property(&[gtk4::accessible::Property::Label("Remove option")]);
     row.append(&entry);
     row.append(&rm_btn);
     list.append(&row);
@@ -141,7 +151,26 @@ fn append_option_row(ctx: &Rc<AppContext>, initial_text: &str) {
         }
     });
     let start_btn = ctx.meeting.poll_start_yn_btn.clone();
+    let ctx_act = Rc::downgrade(ctx);
+    let row_act = row.downgrade();
     entry.connect_activate(move |_| {
+        let Some(c) = ctx_act.upgrade() else {
+            return;
+        };
+        let raw = collect_custom_poll_option_texts(&c.meeting.poll_custom_options_list);
+        let filled_count = raw.iter().filter(|s| !s.trim().is_empty()).count();
+        // Pressing Enter in Option 1 while fewer than 2 custom options are filled should advance
+        // focus to the next option entry instead of silently discarding Option 1 and starting Yes/No.
+        if filled_count == 1
+            && let Some(cur_row) = row_act.upgrade()
+            && let Some(cur_lbr) = cur_row.parent()
+            && let Some(next_lbr) = cur_lbr.next_sibling()
+            && let Some(next_box) = next_lbr.first_child()
+            && let Some(next_entry) = next_box.first_child()
+        {
+            next_entry.grab_focus();
+            return;
+        }
         start_btn.emit_clicked();
     });
 

@@ -386,6 +386,12 @@ pub(super) fn parse_join_response(j: &lk::JoinResponse) -> LiveKitJoinInfo {
         local_sid: local.map(|p| p.sid.clone()).unwrap_or_default(),
         local_identity: local.map(|p| p.identity.clone()).unwrap_or_default(),
         local_name: local.map(|p| p.name.clone()).unwrap_or_default(),
+        can_publish: local
+            .and_then(|p| p.permission.as_ref())
+            .is_none_or(|perm| perm.can_publish),
+        can_publish_data: local
+            .and_then(|p| p.permission.as_ref())
+            .is_none_or(|perm| perm.can_publish_data),
         can_update_own_metadata: local
             .and_then(|p| p.permission.as_ref())
             .is_some_and(|perm| perm.can_update_metadata),

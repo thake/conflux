@@ -10,7 +10,7 @@ use crate::config::{
     NotificationSettings, UserSettings, extract_host_key, parse_tags, redact_url_secrets,
     suggest_room_name,
 };
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_fmt};
 use crate::prejoin_view::{
     PassphraseMode, RoomListAction, append_passcode_to_url, detect_url_passphrase_mode,
     error_requests_passcode, extract_url_e2ee_secret, normalize_meeting_url,
@@ -450,23 +450,27 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
         let from_inline_u = Rc::clone(&secret_from_inline);
         let prog_pp_u = Rc::clone(&prog_pp_set);
         let last_e2ee_room: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let last_passcode_room: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let join_status_u = join_status.clone();
         let probe_gen_u = Arc::clone(&ctx.probe_gen);
         let apply_url_passphrase_detection = move |raw_url: &str| {
-            let detected = detect_url_passphrase_mode(raw_url);
+            let normalized = normalize_meeting_url(raw_url);
+            let room_key = normalized
+                .trim()
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            let detected = detect_url_passphrase_mode(&normalized);
             match detected {
                 PassphraseMode::E2ee => {
                     let prev_mode = pp_mode_u.get();
-                    let room_key = raw_url
-                        .trim()
-                        .split(['?', '#'])
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
+                    *last_passcode_room.borrow_mut() = None;
                     pp_mode_u.set(PassphraseMode::E2ee);
                     pp_lbl_u.set_text(&tr("prejoin.e2ee_passphrase"));
                     pp_entry_u.set_placeholder_text(Some(&tr("prejoin.e2ee_placeholder")));
-                    if let Some(inline_secret) = extract_url_e2ee_secret(raw_url) {
+                    if let Some(inline_secret) = extract_url_e2ee_secret(&normalized) {
                         prog_pp_u.set(true);
                         pp_entry_u.set_text(&inline_secret);
                         prog_pp_u.set(false);
@@ -496,6 +500,23 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
                     pp_box_u.set_visible(true);
                 }
                 PassphraseMode::None => {
+                    // Keep an active server-requested Passcode field visible while editing
+                    // whitespace/scheme on the same room URL.
+                    if pp_mode_u.get() == PassphraseMode::Passcode {
+                        let prev_pc = last_passcode_room.borrow().clone();
+                        match prev_pc {
+                            None if !room_key.is_empty() => {
+                                *last_passcode_room.borrow_mut() = Some(room_key);
+                                return;
+                            }
+                            Some(ref prev) if prev == &room_key && !room_key.is_empty() => {
+                                return;
+                            }
+                            _ => {
+                                *last_passcode_room.borrow_mut() = None;
+                            }
+                        }
+                    }
                     pp_mode_u.set(PassphraseMode::None);
                     *last_e2ee_room.borrow_mut() = None;
                     from_inline_u.set(false);
@@ -780,6 +801,7 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
         let prejoin_pic = prejoin_picture.clone();
         let prejoin_ph = prejoin_placeholder.clone();
         let prejoin_cam_c = prejoin_cam_btn.clone();
+        let join_status_cam = join_status.clone();
         prejoin_cam_btn.connect_clicked(move |_| {
             let mut m = media_p.borrow_mut();
             if m.prejoin_video.is_some() {
@@ -821,10 +843,20 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
                             error!(error = %e, "Failed to start pre-join webcam preview");
                             prejoin_pic.set_paintable(None::<&gdk::Paintable>);
                             prejoin_ph.set_visible(true);
+                            crate::prejoin_view::set_join_status_error(
+                                &join_status_cam,
+                                &tr_fmt("media.camera_failed", &[("err", &e.to_string())]),
+                            );
                         }
                     }
                 }
-                Err(e) => error!(error = %e, "Pre-join webcam preview failed"),
+                Err(e) => {
+                    error!(error = %e, "Pre-join webcam preview failed");
+                    crate::prejoin_view::set_join_status_error(
+                        &join_status_cam,
+                        &tr_fmt("media.camera_failed", &[("err", &e.to_string())]),
+                    );
+                }
             }
         });
     }

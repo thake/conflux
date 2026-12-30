@@ -115,6 +115,7 @@ pub(crate) enum UiMsg {
     },
     PollCreateFailed {
         question: String,
+        options: Vec<String>,
         error: String,
     },
     SessionScoped {
@@ -261,6 +262,9 @@ pub(crate) struct MediaState {
     pub(crate) connected_since: Option<std::time::Instant>,
     pub(crate) prejoin_video: Option<VideoPipeline>,
     pub(crate) mic_monitor: Option<MicLevelMonitor>,
+    /// True when `mic_monitor` was started automatically as a raw Pre-Join level meter (so
+    /// clicking Settings → Audio "Test Mic" upgrades it to DSP testing instead of turning it off).
+    pub(crate) mic_monitor_is_auto_prejoin: bool,
     pub(crate) screen_zoom: f64,
     pub(crate) rdp_resolution: Option<(u32, u32)>,
     pub(crate) ptt_active: bool,
@@ -471,6 +475,7 @@ impl MediaState {
             connected_since: None,
             prejoin_video: None,
             mic_monitor: None,
+            mic_monitor_is_auto_prejoin: false,
             screen_zoom: 1.0,
             rdp_resolution: None,
             ptt_active: false,
@@ -724,6 +729,7 @@ impl MediaState {
         let prejoin_video = self.prejoin_video.take();
         let settings_test_video = self.settings_test_video.take();
         let mic_monitor = self.mic_monitor.take();
+        self.mic_monitor_is_auto_prejoin = false;
         if prejoin_video.is_some() || settings_test_video.is_some() || mic_monitor.is_some() {
             rt.spawn_blocking(move || {
                 drop(prejoin_video);
@@ -757,6 +763,7 @@ impl MediaState {
     pub(crate) fn drain_media_pipelines_async(&mut self, rt: &tokio::runtime::Runtime) {
         let audio = self.audio.take();
         let mic_monitor = self.mic_monitor.take();
+        self.mic_monitor_is_auto_prejoin = false;
         let settings_test_video = self.settings_test_video.take();
         let srtp_audio = self.srtp_audio.take();
         let srtp_video_tx = self.srtp_video_tx.take();

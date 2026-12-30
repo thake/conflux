@@ -296,6 +296,7 @@ pub fn build_ui(
         can_breakout_duration: Rc::new(Cell::new(false)),
         can_breakout_free_join: Rc::new(Cell::new(false)),
         can_breakout_broadcast: Rc::new(Cell::new(false)),
+        main_room_breakout_caps: Rc::new(Cell::new((false, false, false, false, false))),
         can_screenshare: Rc::new(Cell::new(true)),
         main_session_scope: Rc::new(RefCell::new(None)),
         active_slide_for_draw: Rc::new(RefCell::new(None)),
@@ -337,6 +338,39 @@ pub fn build_ui(
             Some(conflux_media::DeviceHotplugWatcher::start(move |snap| {
                 let _ = tx_dev.try_send(UiMsg::DevicesChanged(snap));
             }));
+    }
+
+    // Sort Participants list by actionable priority: Lobby -> Raised Hand -> Moderator/Presenter -> Alphabetical.
+    {
+        let media_sort = Rc::clone(&ctx.media);
+        ctx.meeting.participants_list.set_sort_func(move |a, b| {
+            let m = media_sort.borrow();
+            let key = |row: &gtk4::ListBoxRow| -> (u8, String) {
+                let id = row.widget_name();
+                let (name, status, in_lobby) = m
+                    .participant_meta
+                    .get(id.as_str())
+                    .cloned()
+                    .unwrap_or_default();
+                let rank = if in_lobby {
+                    0
+                } else if m.raised_hands.contains(id.as_str()) {
+                    1
+                } else if status.contains("Moderator") || status.contains("Presenter") {
+                    2
+                } else {
+                    3
+                };
+                (rank, name.to_ascii_lowercase())
+            };
+            let ka = key(a);
+            let kb = key(b);
+            match ka.cmp(&kb) {
+                std::cmp::Ordering::Less => gtk4::Ordering::Smaller,
+                std::cmp::Ordering::Equal => gtk4::Ordering::Equal,
+                std::cmp::Ordering::Greater => gtk4::Ordering::Larger,
+            }
+        });
     }
 
     // Wire all UI sub-modules
@@ -680,12 +714,38 @@ pub fn build_ui(
                         }
                         ctx.show_toast(&format!("Broadcast failed: {error}"), 4);
                     }
-                    UiMsg::PollCreateFailed { question, error } => {
+                    UiMsg::PollCreateFailed {
+                        question,
+                        options,
+                        error,
+                    } => {
                         if ctx.stack.visible_child_name().as_deref() != Some("meeting") {
                             continue;
                         }
                         if ctx.meeting.poll_question_entry.text().trim().is_empty() {
                             ctx.meeting.poll_question_entry.set_text(&question);
+                        }
+                        // Restore custom poll options if the composer is currently blank so
+                        // the presenter doesn't lose drafted choices on a transient error.
+                        let existing = polls_composer::collect_custom_poll_option_texts(
+                            &ctx.meeting.poll_custom_options_list,
+                        );
+                        if existing.iter().all(|s| s.trim().is_empty()) && options.len() >= 2 {
+                            let is_default_yn = options.len() == 2
+                                && options[0] == tr("polls.yes")
+                                && options[1] == tr("polls.no");
+                            if !is_default_yn {
+                                while let Some(c) =
+                                    ctx.meeting.poll_custom_options_list.first_child()
+                                {
+                                    ctx.meeting.poll_custom_options_list.remove(&c);
+                                }
+                                for opt in &options {
+                                    polls_composer::append_poll_option_row(&ctx, opt);
+                                }
+                                ctx.meeting.poll_options_expander.set_expanded(true);
+                                polls_composer::sync_poll_start_button_label(&ctx);
+                            }
                         }
                         ctx.show_toast(&format!("Failed to start poll: {error}"), 4);
                     }

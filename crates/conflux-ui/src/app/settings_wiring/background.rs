@@ -345,7 +345,19 @@ pub(crate) fn wire_background_settings(ctx: &Rc<AppContext>) {
                 if let Ok(file) = res
                     && let Some(path) = file.path()
                 {
-                    let _ = apply_custom_background_image(&ctx_cb, path);
+                    if let Err(err) = apply_custom_background_image(&ctx_cb, path)
+                        && !ctx_cb.settings.window.is_visible()
+                    {
+                        let msg = tr_fmt("settings.bg_invalid_image", &[("err", &err)]);
+                        if ctx_cb.stack.visible_child_name().as_deref() == Some("meeting") {
+                            ctx_cb.show_toast(&msg, 5);
+                        } else {
+                            crate::prejoin_view::set_join_status_error(
+                                &ctx_cb.prejoin.join_status,
+                                &msg,
+                            );
+                        }
+                    }
                 } else {
                     revert_to_saved_effect(&ctx_cb);
                 }
@@ -382,7 +394,19 @@ pub(crate) fn wire_background_settings(ctx: &Rc<AppContext>) {
                     if let Ok(file) = res
                         && let Some(path) = file.path()
                     {
-                        let _ = apply_custom_background_video(&ctx_cb, path);
+                        if let Err(err) = apply_custom_background_video(&ctx_cb, path)
+                            && !ctx_cb.settings.window.is_visible()
+                        {
+                            let msg = tr_fmt("settings.bg_invalid_video", &[("err", &err)]);
+                            if ctx_cb.stack.visible_child_name().as_deref() == Some("meeting") {
+                                ctx_cb.show_toast(&msg, 5);
+                            } else {
+                                crate::prejoin_view::set_join_status_error(
+                                    &ctx_cb.prejoin.join_status,
+                                    &msg,
+                                );
+                            }
+                        }
                     } else {
                         revert_to_saved_effect(&ctx_cb);
                     }

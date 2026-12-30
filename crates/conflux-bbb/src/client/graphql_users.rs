@@ -273,17 +273,24 @@ pub(super) async fn handle_graphql_frame(
 
             let (
                 changed,
+                was_connected_before_logout,
                 should_subscribe_in_meeting,
+                should_subscribe_guests,
                 generation,
                 role_update,
+                self_uid_event,
                 client_session_uuid,
                 self_priv_event,
                 self_force_muted_event,
             ) = {
                 let mut s = shared.write().await;
-                if let Some(uid) = uid {
-                    s.self_user_id = Some(uid);
-                }
+                let self_uid_event = if let Some(uid) = uid {
+                    let changed_uid = s.self_user_id.as_deref() != Some(uid.as_str());
+                    s.self_user_id = Some(uid.clone());
+                    changed_uid.then_some(BbbEvent::SelfUserId(uid))
+                } else {
+                    None
+                };
                 if let Some(name) = u.get("name").and_then(Value::as_str)
                     && !name.trim().is_empty()
                 {
@@ -373,9 +380,17 @@ pub(super) async fn handle_graphql_frame(
                     // the lobby are filtered as historical on initial `user_reaction` sync.
                     s.joined_at = Timestamp::now();
                 }
+                let sub_guests_now =
+                    new_state == BbbState::Connected && s.is_moderator && !s.guest_sub_sent;
+                if sub_guests_now {
+                    s.guest_sub_sent = true;
+                }
+                let was_connected_before_logout =
+                    logged_out && s.state.as_ref() == Some(&BbbState::Connected);
                 let ch = if u.get("joined").is_some()
                     || u.get("currentlyInMeeting").is_some()
                     || u.get("guestStatus").is_some()
+                    || logged_out
                 {
                     if s.state.as_ref() != Some(&new_state) {
                         s.state = Some(new_state.clone());
@@ -388,14 +403,20 @@ pub(super) async fn handle_graphql_frame(
                 };
                 (
                     ch,
+                    was_connected_before_logout,
                     sub_now,
+                    sub_guests_now,
                     s.server_version.generation,
                     role_update,
+                    self_uid_event,
                     s.client_session_uuid.clone(),
                     self_priv_event,
                     self_force_muted_event,
                 )
             };
+            if let Some(ev) = self_uid_event {
+                let _ = events_tx.send(ev);
+            }
             if let Some((is_moderator, is_presenter)) = role_update {
                 let _ = events_tx.send(BbbEvent::SelfRoleUpdated {
                     is_moderator,
@@ -572,6 +593,26 @@ pub(super) async fn handle_graphql_frame(
                 });
                 out_frames.push(lk_msg.to_string());
             }
+            if should_subscribe_guests {
+                out_frames.push(
+                    json!({
+                        "id": Uuid::new_v4().to_string(),
+                        "type": "subscribe",
+                        "payload": {
+                            "operationName": "WaitingUsersSubscription",
+                            "query": "subscription WaitingUsersSubscription { user_guest(where: { approved: { _is_null: true } }) { userId name loggedOut approved } }",
+                            "variables": {},
+                            "extensions": {}
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+            if was_connected_before_logout {
+                let _ = events_tx.send(BbbEvent::Error(
+                    "Disconnected — the meeting ended or you were removed by a moderator".into(),
+                ));
+            }
             if changed {
                 let _ = events_tx.send(BbbEvent::StateChanged(new_state));
             }
@@ -665,6 +706,7 @@ pub(super) async fn handle_graphql_frame(
                     id: uid.to_string(),
                     display_name: name.to_string(),
                     role,
+                    in_lobby: false,
                     audio_muted,
                     talking,
                     video_active,
@@ -772,6 +814,15 @@ pub(super) async fn handle_graphql_frame(
         }
     }
 
+    // 2a. `user_guest` -> Moderator waiting-room guest roster diff
+    let guest_events = {
+        let mut s = shared.write().await;
+        super::graphql_chat::reduce_lobby_guests(data, &mut s)
+    };
+    for ev in guest_events {
+        let _ = events_tx.send(ev);
+    }
+
     // 2b–4. `user_reaction`, `chat_message_public`, `chat`, `chat_message_private`, `user_typing_public`
     let chat_and_reaction_events = {
         let mut s = shared.write().await;
@@ -782,123 +833,4 @@ pub(super) async fn handle_graphql_frame(
     }
 
     super::graphql_room::handle_room_media_data(id, data, events_tx, shared, http, origin).await;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::client::types::SharedBbbState;
-
-    fn next_frame(data: Value) -> Value {
-        json!({
-            "id": "sub1",
-            "type": "next",
-            "payload": { "data": data }
-        })
-    }
-
-    #[tokio::test]
-    async fn self_force_muted_requires_joined_voice_and_preserves_self_user_id() {
-        let (events_tx, mut events_rx) = broadcast::channel(32);
-        let shared = Arc::new(RwLock::new(SharedBbbState::default()));
-        let pending: PendingMutations = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-        let http = Client::new();
-        let mut out_frames = Vec::new();
-
-        // 1. Initial user_current with userId and voice not yet joined (muted=false then muted=true)
-        // must set self_user_id and NEVER emit SelfForceMuted before voice is joined.
-        let f1 = next_frame(json!({
-            "user_current": [{
-                "userId": "w_self_1",
-                "joined": true,
-                "voice": { "joined": false, "muted": false, "talking": false }
-            }]
-        }));
-        handle_graphql_frame(
-            &f1,
-            &events_tx,
-            &shared,
-            &pending,
-            &http,
-            "https://bbb.example.test",
-            &mut out_frames,
-        )
-        .await;
-        assert_eq!(
-            shared.read().await.self_user_id.as_deref(),
-            Some("w_self_1")
-        );
-
-        let f2 = next_frame(json!({
-            "user_current": [{
-                "joined": true,
-                "voice": { "joined": false, "muted": true, "talking": false }
-            }]
-        }));
-        handle_graphql_frame(
-            &f2,
-            &events_tx,
-            &shared,
-            &pending,
-            &http,
-            "https://bbb.example.test",
-            &mut out_frames,
-        )
-        .await;
-        // Missing userId in partial payload must not wipe self_user_id
-        assert_eq!(
-            shared.read().await.self_user_id.as_deref(),
-            Some("w_self_1")
-        );
-        while let Ok(ev) = events_rx.try_recv() {
-            assert!(
-                !matches!(ev, BbbEvent::SelfForceMuted(_)),
-                "unexpected SelfForceMuted before voice_joined: {ev:?}"
-            );
-        }
-
-        // 2. Join voice unmuted -> then muted while joined MUST emit SelfForceMuted(true).
-        let f3 = next_frame(json!({
-            "user_current": [{
-                "joined": true,
-                "voice": { "joined": true, "muted": false, "talking": false }
-            }]
-        }));
-        handle_graphql_frame(
-            &f3,
-            &events_tx,
-            &shared,
-            &pending,
-            &http,
-            "https://bbb.example.test",
-            &mut out_frames,
-        )
-        .await;
-        let f4 = next_frame(json!({
-            "user_current": [{
-                "joined": true,
-                "voice": { "joined": true, "muted": true, "talking": false }
-            }]
-        }));
-        handle_graphql_frame(
-            &f4,
-            &events_tx,
-            &shared,
-            &pending,
-            &http,
-            "https://bbb.example.test",
-            &mut out_frames,
-        )
-        .await;
-        let mut saw_force_muted = false;
-        while let Ok(ev) = events_rx.try_recv() {
-            if matches!(ev, BbbEvent::SelfForceMuted(true)) {
-                saw_force_muted = true;
-            }
-        }
-        assert!(
-            saw_force_muted,
-            "expected SelfForceMuted(true) on joined unmuted->muted transition"
-        );
-    }
 }

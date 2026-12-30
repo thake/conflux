@@ -563,10 +563,17 @@ pub(super) async fn run_rounds_6_9(
 
         // Inspect first label inside the spotlight (first child of vbox in stage_container)
         fn first_tile_name_label(w: &gtk4::Widget) -> Option<String> {
-            if let Ok(lbl) = w.clone().downcast::<gtk4::Label>()
-                && lbl.has_css_class("name-pill")
-            {
-                return Some(lbl.text().to_string());
+            if w.has_css_class("name-pill") {
+                if let Ok(lbl) = w.clone().downcast::<gtk4::Label>() {
+                    return Some(lbl.text().to_string());
+                }
+                let mut pc = w.first_child();
+                while let Some(child) = pc {
+                    if let Ok(lbl) = child.clone().downcast::<gtk4::Label>() {
+                        return Some(lbl.text().to_string());
+                    }
+                    pc = child.next_sibling();
+                }
             }
             let mut c = w.first_child();
             while let Some(child) = c {

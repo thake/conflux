@@ -35,6 +35,7 @@ pub(crate) struct MeetingView {
     pub(crate) sidebar_close_btn: Button,
     pub(crate) chat_list: ListBox,
     pub(crate) chat_scroll: ScrolledWindow,
+    pub(crate) chat_new_msgs_btn: Button,
     pub(crate) chat_recipient_row: GtkBox,
     pub(crate) chat_recipient_dropdown: gtk4::DropDown,
     pub(crate) chat_view: TextView,
@@ -107,6 +108,7 @@ pub(crate) struct MeetingView {
     pub(crate) polls_dock_btn: Button,
     pub(crate) presenter_dock_btn: Button,
     pub(crate) sidebar_dock_btn: Button,
+    pub(crate) more_btn: MenuButton,
     pub(crate) leave_btn: Button,
 }
 
@@ -150,26 +152,27 @@ impl MeetingView {
         let local_preview_reaction_badge = self_pip.reaction_badge;
         let local_preview_mute_badge = self_pip.mute_badge;
 
-        // Return to Lobby button (placed inside the bottom floating control dock so it never covers video)
+        // Return to Main Room button (placed inside the bottom floating control dock so it never covers video)
         let breakout_active_banner = GtkBox::builder()
             .orientation(Orientation::Horizontal)
             .spacing(4)
             .visible(false)
             .build();
+        let main_room_lbl = tr("breakouts.main_room");
+        let return_main_tip = tr("breakouts.return_main");
         let breakout_leave_btn = make_dock_button(
             "go-previous-symbolic",
-            "Return to Lobby",
-            "Return to the main room (lobby)",
+            &main_room_lbl,
+            &return_main_tip,
             DockStyle::Active,
         );
-        breakout_leave_btn.set_widget_name("dock-icon-only");
         crate::theme::set_dock_btn_state(
             &breakout_leave_btn,
             "go-previous-symbolic",
-            "Return to Lobby",
+            &main_room_lbl,
             DockStyle::Active,
         );
-        breakout_leave_btn.set_tooltip_text(Some("Return to Lobby"));
+        breakout_leave_btn.set_tooltip_text(Some(&return_main_tip));
         breakout_active_banner.append(&breakout_leave_btn);
         breakout_active_banner.append(&Separator::new(Orientation::Vertical));
 
@@ -192,10 +195,11 @@ impl MeetingView {
             let btn_tip = breakout_leave_btn.clone();
             breakout_active_label.connect_label_notify(move |lbl| {
                 let text = lbl.text();
+                let base = tr("breakouts.return_main");
                 if text.is_empty() {
-                    btn_tip.set_tooltip_text(Some("Return to Lobby"));
+                    btn_tip.set_tooltip_text(Some(&base));
                 } else {
-                    btn_tip.set_tooltip_text(Some(&format!("Return to Lobby ({text})")));
+                    btn_tip.set_tooltip_text(Some(&format!("{base} ({text})")));
                 }
             });
         }
@@ -489,6 +493,7 @@ impl MeetingView {
         let sidebar_close_btn = drawer.sidebar_close_btn;
         let chat_list = drawer.chat_list;
         let chat_scroll = drawer.chat_scroll;
+        let chat_new_msgs_btn = drawer.chat_new_msgs_btn;
         let chat_recipient_row = drawer.chat_recipient_row;
         let chat_recipient_dropdown = drawer.chat_recipient_dropdown;
         let chat_view = drawer.chat_view;
@@ -730,15 +735,16 @@ impl MeetingView {
             .margin_end(6)
             .build();
         reactions_popover.set_child(Some(&reactions_grid));
+        let reactions_tip = tr("dock.reactions_tooltip");
         let reactions_btn = MenuButton::builder()
             .icon_name("face-smile-symbolic")
             .popover(&reactions_popover)
-            .tooltip_text("Send Reaction")
+            .tooltip_text(&reactions_tip)
             .focus_on_click(false)
             .visible(false)
             .css_classes(["dock-more-btn"])
             .build();
-        reactions_btn.update_property(&[gtk4::accessible::Property::Label("Send Reaction")]);
+        reactions_btn.update_property(&[gtk4::accessible::Property::Label(&reactions_tip)]);
 
         // Keep only the core always-needed call controls on the floating stage bar
         // so it never overflows or gets cut off on narrower windows.
@@ -780,6 +786,7 @@ impl MeetingView {
             sidebar_close_btn,
             chat_list,
             chat_scroll,
+            chat_new_msgs_btn,
             chat_recipient_row,
             chat_recipient_dropdown,
             chat_view,
@@ -852,6 +859,7 @@ impl MeetingView {
             polls_dock_btn,
             presenter_dock_btn,
             sidebar_dock_btn,
+            more_btn,
             leave_btn,
         }
     }

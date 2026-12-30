@@ -593,7 +593,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
             let (became_active, switched_layout) = {
                 let mut m = media.borrow_mut();
                 m.rdp_resolution = Some((frame.width, frame.height));
-                if !m.rdp_active {
+                if !m.rdp_active || m.stage_is_whiteboard {
                     m.rdp_active = true;
                     m.stage_is_whiteboard = false;
                     let switched = if !m.screen_popped_out && m.layout_mode == LayoutMode::Gallery {
@@ -770,23 +770,16 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
         }
         UiMsg::ScreenCastReady(Err(err)) => {
             ctx.screencast_request_in_flight.set(None);
+            let lower = err.to_ascii_lowercase();
+            if lower.contains("cancel") {
+                info!(error = %err, "Wayland ScreenCast cancelled by user");
+                return;
+            }
             error!(error = %err, "Wayland ScreenCast failed");
             if stack.visible_child_name().as_deref() != Some("meeting") {
                 return;
             }
-            let toast_gen = reaction_gen_for_loop.get().wrapping_add(1);
-            reaction_gen_for_loop.set(toast_gen);
-            reaction_toast_for_loop.set_text(&format!("Screen share failed: {err}"));
-            reaction_toast_for_loop.set_visible(true);
-            let toast_w = reaction_toast_for_loop.downgrade();
-            let gen_ref = Rc::clone(&reaction_gen_for_loop);
-            glib::timeout_add_seconds_local_once(5, move || {
-                if gen_ref.get() == toast_gen
-                    && let Some(lbl) = toast_w.upgrade()
-                {
-                    lbl.set_visible(false);
-                }
-            });
+            ctx.show_toast(&format!("Screen share failed: {err}"), 5);
         }
         _ => {}
     }

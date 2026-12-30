@@ -13,6 +13,10 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 
 pub fn sfb_capabilities() -> Capabilities {
+    sfb_capabilities_for_role(false)
+}
+
+pub fn sfb_capabilities_for_role(is_moderator: bool) -> Capabilities {
     Capabilities {
         audio: true,
         video: true,
@@ -35,8 +39,8 @@ pub fn sfb_capabilities() -> Capabilities {
         poll_control: false,
         poll_publish: false,
         poll_cancel: false,
-        moderator_controls: false,
-        assign_presenter: false,
+        moderator_controls: is_moderator,
+        assign_presenter: is_moderator,
     }
 }
 
@@ -148,6 +152,7 @@ impl ModeratorController for SfbModeratorAdapter {
 pub struct SfbBackend {
     client: Arc<tokio::sync::RwLock<MeetingClient>>,
     moderation_handle: SfbModerationHandle,
+    caps: Arc<std::sync::Mutex<Capabilities>>,
     events_tx: broadcast::Sender<ConferenceEvent>,
     bridge_task: tokio::task::JoinHandle<()>,
 }
@@ -157,11 +162,32 @@ impl SfbBackend {
         let client = MeetingClient::new().map_err(|e| CoreError::Protocol(e.to_string()))?;
         let mut sfb_rx = client.subscribe();
         let moderation_handle = client.moderation_handle();
+        let caps = Arc::new(std::sync::Mutex::new(sfb_capabilities()));
+        let caps_bg = Arc::clone(&caps);
         let (events_tx, _) = broadcast::channel(256);
         let tx = events_tx.clone();
         let bridge_task = tokio::spawn(async move {
+            let mut last_mod = false;
             loop {
                 match sfb_rx.recv().await {
+                    Ok(MeetingEvent::LocalParticipantUpdated {
+                        participant_id,
+                        role,
+                    }) => {
+                        let _ = tx.send(ConferenceEvent::SelfParticipantId(participant_id));
+                        let is_mod = matches!(
+                            role,
+                            ParticipantRole::Organizer | ParticipantRole::Presenter
+                        );
+                        if is_mod != last_mod {
+                            last_mod = is_mod;
+                            let next_caps = sfb_capabilities_for_role(is_mod);
+                            if let Ok(mut g) = caps_bg.lock() {
+                                *g = next_caps;
+                            }
+                            let _ = tx.send(ConferenceEvent::CapabilitiesChanged(next_caps));
+                        }
+                    }
                     Ok(ev) => {
                         if let Some(mapped) = map_sfb_event(ev) {
                             let _ = tx.send(mapped);
@@ -177,6 +203,7 @@ impl SfbBackend {
         Ok(Self {
             client: Arc::new(tokio::sync::RwLock::new(client)),
             moderation_handle,
+            caps,
             events_tx,
             bridge_task,
         })
@@ -238,6 +265,7 @@ fn map_sfb_event(ev: MeetingEvent) -> Option<ConferenceEvent> {
         MeetingEvent::ParticipantLeft { participant_id } => {
             Some(ConferenceEvent::ParticipantLeft { id: participant_id })
         }
+        MeetingEvent::LocalParticipantUpdated { .. } => None,
         MeetingEvent::ChatReceived(m) => {
             Some(ConferenceEvent::ChatReceived(ConferenceChatMessage {
                 id: m.id,
@@ -304,7 +332,10 @@ impl MeetingBackend for SfbBackend {
     }
 
     fn capabilities(&self) -> Capabilities {
-        sfb_capabilities()
+        self.caps
+            .lock()
+            .map(|g| *g)
+            .unwrap_or_else(|_| sfb_capabilities())
     }
 
     fn subscribe(&self) -> broadcast::Receiver<ConferenceEvent> {

@@ -603,20 +603,33 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
     // Devices popover: Test Mic level monitor & Test Speaker chime (synced with Green Room!)
     {
         let media_tm = Rc::clone(&media);
+        let stack_tm = ctx.stack.clone();
         let test_mic_c = test_mic_btn.clone();
         let prejoin_test_c = prejoin_mic_test_btn.clone();
         let mic_bar_c = mic_level_bar.clone();
         let prejoin_bar_c = prejoin_mic_bar.clone();
         test_mic_btn.connect_clicked(move |_| {
             let mut m = media_tm.borrow_mut();
-            if m.mic_monitor.is_some() {
+            if m.mic_monitor.is_some() && !m.mic_monitor_is_auto_prejoin {
                 m.mic_monitor = None;
+                m.mic_monitor_is_auto_prejoin = false;
                 mic_bar_c.set_fraction(0.0);
                 prejoin_bar_c.set_fraction(0.0);
                 test_mic_c.set_label(&tr("settings.test_mic"));
                 prejoin_test_c.set_label(&tr("prejoin.mic_test"));
+                // Restore passive Pre-Join level meter if still on the Join screen.
+                if stack_tm.visible_child_name().as_deref() == Some("join")
+                    && let Ok(mon) =
+                        conflux_media::MicLevelMonitor::new_raw(m.selected_mic.as_deref())
+                {
+                    m.mic_monitor = Some(mon);
+                    m.mic_monitor_is_auto_prejoin = true;
+                }
                 return;
             }
+            // Drop any passive Pre-Join raw monitor first before opening the DSP test monitor.
+            m.mic_monitor = None;
+            m.mic_monitor_is_auto_prejoin = false;
             match MicLevelMonitor::new_with_dsp(m.selected_mic.as_deref(), Arc::clone(&m.audio_dsp))
             {
                 Ok(mon) => {

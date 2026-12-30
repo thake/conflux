@@ -101,6 +101,27 @@ impl MediaState {
         );
     }
 
+    /// Returns the active reaction emoji for a participant by ID or display name.
+    pub(crate) fn reaction_for_participant(
+        &self,
+        participant_id: &str,
+        display_name: &str,
+    ) -> Option<&str> {
+        if !participant_id.is_empty()
+            && let Some((_, em, _, _)) = self.active_reactions.get(participant_id)
+        {
+            return Some(em.as_str());
+        }
+        let name_key = format!("name:{}", display_name.trim().to_ascii_lowercase());
+        if let Some((_, em, _, _)) = self.active_reactions.get(&name_key) {
+            return Some(em.as_str());
+        }
+        self.active_reactions
+            .values()
+            .find(|(n, _, _, _)| n.eq_ignore_ascii_case(display_name.trim()))
+            .map(|(_, em, _, _)| em.as_str())
+    }
+
     pub(crate) fn clear_active_reaction(
         &mut self,
         participant_id: &str,

@@ -475,12 +475,14 @@ pub(crate) fn refresh_rooms_list(
                 .spacing(2)
                 .valign(gtk4::Align::Center)
                 .build();
+            let edit_tip = tr("rooms.edit_tooltip");
             let edit_btn = Button::builder()
                 .icon_name("document-edit-symbolic")
-                .tooltip_text(tr("rooms.edit_tooltip"))
+                .tooltip_text(&edit_tip)
                 .css_classes(["flat"])
                 .focus_on_click(false)
                 .build();
+            edit_btn.update_property(&[gtk4::accessible::Property::Label(&edit_tip)]);
             {
                 let cb = Rc::clone(&on_action);
                 let room_c = room.clone();
@@ -488,12 +490,14 @@ pub(crate) fn refresh_rooms_list(
                     cb(RoomListAction::EditSaved(room_c.clone()));
                 });
             }
+            let del_tip = tr("rooms.delete_tooltip");
             let del_btn = Button::builder()
                 .icon_name("user-trash-symbolic")
-                .tooltip_text(tr("rooms.delete_tooltip"))
+                .tooltip_text(&del_tip)
                 .css_classes(["flat"])
                 .focus_on_click(false)
                 .build();
+            del_btn.update_property(&[gtk4::accessible::Property::Label(&del_tip)]);
             {
                 let cb = Rc::clone(&on_action);
                 let id_c = room.id.clone();
@@ -562,13 +566,15 @@ pub(crate) fn refresh_rooms_list(
                 });
             }
 
+            let save_tip = tr("rooms.save_tooltip");
             let save_btn = Button::builder()
                 .icon_name("bookmark-new-symbolic")
-                .tooltip_text(tr("rooms.save_tooltip"))
+                .tooltip_text(&save_tip)
                 .valign(gtk4::Align::Center)
                 .css_classes(["flat"])
                 .focus_on_click(false)
                 .build();
+            save_btn.update_property(&[gtk4::accessible::Property::Label(&save_tip)]);
             {
                 let cb = Rc::clone(&on_action);
                 let url_c = url.clone();

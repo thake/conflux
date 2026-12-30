@@ -114,16 +114,30 @@ pub(crate) fn format_participant_status_label(p: &conflux_core::ConferencePartic
     if p.in_lobby {
         parts.push("In Lobby".to_string());
     } else {
-        parts.push(format!("{:?}", p.role));
+        let role_str = match p.role {
+            conflux_core::ConferenceRole::Organizer => "Moderator",
+            conflux_core::ConferenceRole::Presenter => "Presenter",
+            conflux_core::ConferenceRole::Attendee => "Attendee",
+            conflux_core::ConferenceRole::Guest => "Guest",
+        };
+        parts.push(role_str.to_string());
+    }
+    if p.screen_sharing {
+        parts.push("Sharing".to_string());
+    } else if p.video_active {
+        parts.push("Cam".to_string());
     }
     if p.audio_muted {
-        parts.push("Muted".to_string());
+        parts.push(crate::i18n::tr("dock.muted"));
     }
     if p.hand_raised {
         parts.push("✋ Hand".to_string());
     }
     if let Some(ref emoji) = p.reaction_emoji {
-        parts.push(emoji.clone());
+        let trimmed = emoji.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none") {
+            parts.push(trimmed.to_string());
+        }
     }
     parts.join(" · ")
 }
@@ -143,7 +157,7 @@ pub(crate) fn sync_chat_recipient_dropdown(
         recipients_slot.borrow().get(idx).cloned()
     };
     let prev_id = prev_sel.as_ref().and_then(|(id, _)| id.clone());
-    let mut entries: Vec<(Option<String>, String)> = vec![(None, "Everyone (Public)".to_string())];
+    let mut entries: Vec<(Option<String>, String)> = vec![(None, crate::i18n::tr("chat.everyone"))];
     for (id, name) in roster {
         entries.push((Some(id.clone()), name.clone()));
     }
@@ -184,14 +198,17 @@ pub(crate) fn sync_chat_recipient_dropdown(
     dd.set_selected(next_idx as u32);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn attach_moderator_menu(
     row_widget: &GtkBox,
     user_id: &str,
     in_lobby: bool,
+    is_muted: bool,
     can_assign_presenter: bool,
     backend_slot: &Arc<Mutex<Option<Box<dyn MeetingBackend>>>>,
     rt: &Arc<tokio::runtime::Runtime>,
     ui_tx: &async_channel::Sender<crate::state::UiMsg>,
+    session_gen: &Arc<std::sync::atomic::AtomicU64>,
 ) {
     let pop = gtk4::Popover::builder()
         .position(gtk4::PositionType::Left)
@@ -207,27 +224,38 @@ pub(crate) fn attach_moderator_menu(
         .build();
 
     if in_lobby {
-        for (label, allow) in [("Admit", true), ("Deny", false)] {
+        for (label, ok_msg, allow) in [
+            ("Admit", "Guest admitted", true),
+            ("Deny", "Guest denied", false),
+        ] {
             let b = Button::with_label(label);
             let bs = Arc::clone(backend_slot);
             let rt_c = Arc::clone(rt);
             let uid = user_id.to_string();
             let pop_c = pop.clone();
             let tx_c = ui_tx.clone();
+            let sgen_c = Arc::clone(session_gen);
             b.connect_clicked(move |_| {
                 pop_c.popdown();
                 let bs2 = Arc::clone(&bs);
                 let uid2 = uid.clone();
                 let tx2 = tx_c.clone();
+                let expected_gen = sgen_c.load(std::sync::atomic::Ordering::SeqCst);
                 rt_c.spawn(async move {
                     if let Some(backend) = bs2.lock().await.as_ref()
                         && let Some(m) = backend.moderation()
-                        && let Err(e) = m.admit_guest(&uid2, allow).await
                     {
-                        let _ = tx2
-                            .send(crate::state::UiMsg::ActionErrorToast(format!(
+                        let msg = match m.admit_guest(&uid2, allow).await {
+                            Ok(()) => crate::state::UiMsg::ActionStatusToast(ok_msg.to_string()),
+                            Err(e) => crate::state::UiMsg::ActionErrorToast(format!(
                                 "{label} failed: {e}"
-                            )))
+                            )),
+                        };
+                        let _ = tx2
+                            .send(crate::state::UiMsg::SessionScoped {
+                                session_gen: expected_gen,
+                                msg: Box::new(msg),
+                            })
                             .await;
                     }
                 });
@@ -235,13 +263,15 @@ pub(crate) fn attach_moderator_menu(
             vbox.append(&b);
         }
     } else {
-        let mut actions: Vec<(&str, u8)> = vec![("Mute", 0u8)];
+        let mute_lbl = if is_muted { "Muted" } else { "Mute" };
+        let mut actions: Vec<(&str, &str, u8, bool)> =
+            vec![(mute_lbl, "Participant muted", 0u8, !is_muted)];
         if can_assign_presenter {
-            actions.push(("Make Presenter", 1u8));
+            actions.push(("Make Presenter", "Presenter assigned", 1u8, true));
         }
-        actions.push(("Remove from Meeting", 2u8));
-        for (label, action) in actions {
-            let b = Button::with_label(label);
+        actions.push(("Remove from Meeting", "Participant removed", 2u8, true));
+        for (label, ok_msg, action, enabled) in actions {
+            let b = Button::builder().label(label).sensitive(enabled).build();
             if action == 2 {
                 b.add_css_class("destructive-action");
             }
@@ -250,11 +280,13 @@ pub(crate) fn attach_moderator_menu(
             let uid = user_id.to_string();
             let pop_c = pop.clone();
             let tx_c = ui_tx.clone();
+            let sgen_c = Arc::clone(session_gen);
             b.connect_clicked(move |_| {
                 pop_c.popdown();
                 let bs2 = Arc::clone(&bs);
                 let uid2 = uid.clone();
                 let tx2 = tx_c.clone();
+                let expected_gen = sgen_c.load(std::sync::atomic::Ordering::SeqCst);
                 rt_c.spawn(async move {
                     if let Some(backend) = bs2.lock().await.as_ref()
                         && let Some(m) = backend.moderation()
@@ -264,13 +296,18 @@ pub(crate) fn attach_moderator_menu(
                             1 => m.assign_presenter(&uid2).await,
                             _ => m.kick_participant(&uid2).await,
                         };
-                        if let Err(e) = res {
-                            let _ = tx2
-                                .send(crate::state::UiMsg::ActionErrorToast(format!(
-                                    "{label} failed: {e}"
-                                )))
-                                .await;
-                        }
+                        let msg = match res {
+                            Ok(()) => crate::state::UiMsg::ActionStatusToast(ok_msg.to_string()),
+                            Err(e) => crate::state::UiMsg::ActionErrorToast(format!(
+                                "{label} failed: {e}"
+                            )),
+                        };
+                        let _ = tx2
+                            .send(crate::state::UiMsg::SessionScoped {
+                                session_gen: expected_gen,
+                                msg: Box::new(msg),
+                            })
+                            .await;
                     }
                 });
             });
@@ -286,6 +323,7 @@ pub(crate) fn attach_moderator_menu(
         .valign(gtk4::Align::Center)
         .css_classes(["flat"])
         .build();
+    btn.update_property(&[gtk4::accessible::Property::Label("Moderator actions")]);
     row_widget.append(&btn);
 }
 
@@ -293,6 +331,16 @@ pub(crate) fn attach_moderator_menu(
 /// (e.g. `"BigBlueButton 4.0.7 · Media: LiveKit (LiveKit ready)"` -> `"BBB 4.0.7 · LiveKit"`).
 pub(crate) fn format_compact_protocol_badge(detail: &str) -> String {
     let trimmed = detail.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("matrixrtc") || lower.contains("element call") {
+        return "MatrixRTC · LiveKit".to_string();
+    }
+    if lower.contains("cisco meeting server") || lower.starts_with("cms ") {
+        if lower.contains("recording") {
+            return "CMS · Recording".to_string();
+        }
+        return "CMS Web Bridge 3".to_string();
+    }
     if trimmed.is_empty() {
         return String::new();
     }

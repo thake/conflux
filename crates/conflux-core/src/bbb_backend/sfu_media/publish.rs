@@ -627,6 +627,31 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                     has_audio,
                 } => {
                     want_screen = active;
+                    // Support toggling system audio live mid-share on BBB 3.0 SFU: disabling audio
+                    // silences the audio sink immediately; enabling audio on a video-only SFU
+                    // session tears down and re-publishes with `hasAudio: true`.
+                    if active
+                        && guard.active_screen_sfu.is_some()
+                        && has_audio != last_screen_has_audio
+                    {
+                        if !has_audio {
+                            last_screen_has_audio = false;
+                            outbound_sinks_tx.send_modify(|s| s.screen_has_audio = false);
+                        } else if let Some((old_sfu, old_h)) = guard.active_screen_sfu.take() {
+                            if let Some(h) = guard.screen_watch_task.take() {
+                                h.abort();
+                            }
+                            outbound_sinks_tx.send_modify(|s| {
+                                s.screen_has_audio = false;
+                                s.screen = None;
+                            });
+                            old_h.stop_graceful().await;
+                            let _ = old_sfu
+                                .stop_media(SfuMediaType::Screenshare, SfuRole::Share, None)
+                                .await;
+                            old_sfu.close();
+                        }
+                    }
                     if active && guard.active_screen_sfu.is_none() {
                         last_screen_dims = (width.max(640), height.max(360));
                         last_screen_has_audio = has_audio;

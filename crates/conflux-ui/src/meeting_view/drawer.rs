@@ -7,6 +7,7 @@ pub(super) struct SidebarDrawer {
     pub(super) sidebar_close_btn: Button,
     pub(super) chat_list: ListBox,
     pub(super) chat_scroll: ScrolledWindow,
+    pub(super) chat_new_msgs_btn: Button,
     pub(super) chat_recipient_row: GtkBox,
     pub(super) chat_recipient_dropdown: gtk4::DropDown,
     pub(super) chat_view: TextView,
@@ -111,6 +112,36 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         .hscrollbar_policy(gtk4::PolicyType::Never)
         .child(&chat_list)
         .build();
+    let chat_new_msgs_btn = Button::builder()
+        .label(tr("chat.new_messages_single"))
+        .halign(gtk4::Align::Center)
+        .valign(gtk4::Align::End)
+        .margin_bottom(8)
+        .visible(false)
+        .focus_on_click(false)
+        .css_classes(["suggested-action", "pill", "chat-new-msgs-pill"])
+        .build();
+    {
+        let sc = chat_scroll.clone();
+        chat_new_msgs_btn.connect_clicked(move |btn| {
+            btn.set_visible(false);
+            let adj = sc.vadjustment();
+            adj.set_value((adj.upper() - adj.page_size()).max(0.0));
+        });
+        let btn_adj = chat_new_msgs_btn.downgrade();
+        chat_scroll.vadjustment().connect_value_changed(move |adj| {
+            if adj.value() + adj.page_size() >= adj.upper() - 32.0
+                && let Some(b) = btn_adj.upgrade()
+                && b.is_visible()
+            {
+                b.set_visible(false);
+            }
+        });
+    }
+    let chat_scroll_overlay = Overlay::builder().vexpand(true).build();
+    chat_scroll_overlay.set_child(Some(&chat_scroll));
+    chat_scroll_overlay.add_overlay(&chat_new_msgs_btn);
+    chat_scroll_overlay.set_measure_overlay(&chat_new_msgs_btn, false);
     let chat_input_row = GtkBox::builder()
         .orientation(Orientation::Horizontal)
         .spacing(6)
@@ -195,15 +226,16 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         .visible(false)
         .build();
     let to_lbl = Label::builder()
-        .label("To:")
+        .label(tr("chat.to_label"))
         .css_classes(["dim-label", "chat-time"])
         .build();
-    let chat_recipient_dropdown = gtk4::DropDown::from_strings(&["Everyone (Public)"]);
+    let everyone_lbl = tr("chat.everyone");
+    let chat_recipient_dropdown = make_ellipsizing_dropdown(&[&everyone_lbl], 22);
     chat_recipient_dropdown.set_hexpand(true);
     chat_recipient_row.append(&to_lbl);
     chat_recipient_row.append(&chat_recipient_dropdown);
 
-    chat_tab.append(&chat_scroll);
+    chat_tab.append(&chat_scroll_overlay);
     chat_tab.append(&typing_label);
     chat_tab.append(&chat_recipient_row);
     chat_tab.append(&chat_input_row);
@@ -225,22 +257,58 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         .halign(gtk4::Align::Center)
         .build();
     mod_mute_all_box.append(&gtk4::Image::from_icon_name("microphone-disabled-symbolic"));
-    mod_mute_all_box.append(&Label::new(Some("Mute All")));
+    mod_mute_all_box.append(&Label::new(Some(&tr("people.mute_all"))));
     let mod_mute_all_btn = Button::builder()
         .child(&mod_mute_all_box)
-        .tooltip_text("Mute all participants (except presenters)")
+        .tooltip_text(tr("people.mute_all_tooltip"))
         .hexpand(true)
         .build();
     mod_controls_bar.append(&mod_mute_all_btn);
+    let participants_search = gtk4::SearchEntry::builder()
+        .placeholder_text(tr("people.search_placeholder"))
+        .hexpand(true)
+        .build();
     let participants_list = ListBox::builder()
         .selection_mode(gtk4::SelectionMode::None)
         .css_classes(["participants-list"])
         .build();
+    {
+        let search_filter = participants_search.clone();
+        participants_list.set_filter_func(move |row| {
+            let query = search_filter.text().trim().to_ascii_lowercase();
+            if query.is_empty() {
+                return true;
+            }
+            fn widget_contains_text(w: &gtk4::Widget, needle: &str) -> bool {
+                if let Ok(lbl) = w.clone().downcast::<Label>()
+                    && lbl.text().to_ascii_lowercase().contains(needle)
+                {
+                    return true;
+                }
+                let mut c = w.first_child();
+                while let Some(child) = c {
+                    if widget_contains_text(&child, needle) {
+                        return true;
+                    }
+                    c = child.next_sibling();
+                }
+                false
+            }
+            widget_contains_text(row.upcast_ref(), &query)
+        });
+        let list_for_search = participants_list.clone();
+        participants_search.connect_search_changed(move |_| {
+            list_for_search.invalidate_filter();
+        });
+    }
     let participants_scroll = ScrolledWindow::builder()
         .vexpand(true)
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .propagate_natural_width(false)
         .child(&participants_list)
         .build();
     people_tab.append(&mod_controls_bar);
+    people_tab.append(&participants_search);
     people_tab.append(&participants_scroll);
 
     // Breakouts tab (capability-driven & phase-aware: setup vs. active rooms inside one smooth scroll)
@@ -526,27 +594,33 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         .expanded(false)
         .child(&poll_custom_box)
         .build();
-    let poll_btn_row = GtkBox::new(Orientation::Horizontal, 6);
     let poll_start_yn_btn = Button::builder()
         .label(tr("polls.start_yn"))
         .css_classes(["suggested-action"])
         .hexpand(true)
         .build();
+    let poll_actions_row = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(6)
+        .homogeneous(true)
+        .build();
     let poll_publish_btn = Button::builder()
         .label(tr("polls.publish"))
         .sensitive(false)
+        .hexpand(true)
         .build();
     let poll_cancel_btn = Button::builder()
         .label(tr("polls.end"))
         .sensitive(false)
+        .hexpand(true)
         .css_classes(["destructive-action"])
         .build();
-    poll_btn_row.append(&poll_start_yn_btn);
-    poll_btn_row.append(&poll_publish_btn);
-    poll_btn_row.append(&poll_cancel_btn);
+    poll_actions_row.append(&poll_publish_btn);
+    poll_actions_row.append(&poll_cancel_btn);
     poll_controls_box.append(&poll_question_entry);
     poll_controls_box.append(&poll_options_expander);
-    poll_controls_box.append(&poll_btn_row);
+    poll_controls_box.append(&poll_start_yn_btn);
+    poll_controls_box.append(&poll_actions_row);
     poll_controls_box.append(&Separator::new(Orientation::Horizontal));
 
     let poll_card = GtkBox::builder()
@@ -573,12 +647,19 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
     poll_card.append(&poll_question_label);
     poll_card.append(&poll_status_label);
     poll_card.append(&poll_options_box);
+    let polls_scroll_body = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(8)
+        .build();
+    polls_scroll_body.append(&poll_controls_box);
+    polls_scroll_body.append(&poll_card);
     let polls_scroll = ScrolledWindow::builder()
         .vexpand(true)
-        .child(&poll_card)
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .propagate_natural_width(false)
+        .child(&polls_scroll_body)
         .build();
 
-    polls_tab.append(&poll_controls_box);
     polls_tab.append(&polls_scroll);
 
     sidebar_stack.add_titled(&chat_tab, Some("chat"), "Chat");
@@ -597,6 +678,7 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         sidebar_close_btn,
         chat_list,
         chat_scroll,
+        chat_new_msgs_btn,
         chat_recipient_row,
         chat_recipient_dropdown,
         chat_view,

@@ -201,6 +201,8 @@ pub struct LiveKitJoinInfo {
     pub local_sid: String,
     pub local_identity: String,
     pub local_name: String,
+    pub can_publish: bool,
+    pub can_publish_data: bool,
     pub can_update_own_metadata: bool,
     pub server_version: String,
     pub subscriber_primary: bool,

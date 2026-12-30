@@ -6,7 +6,7 @@
 
 use super::paging::{
     DEFAULT_HORIZONTAL_STRIP_HEIGHT, DEFAULT_RIGHT_STRIP_WIDTH, GALLERY_AVATAR_PAGE_SIZE,
-    clamp_page, page_range, page_size_for_mode_and_strip_with_self,
+    clamp_page, page_range, page_size_for_mode_and_strip_with_self_and_spotlight,
 };
 use crate::state::LayoutMode;
 
@@ -160,10 +160,22 @@ pub(crate) fn compute_stage_plan_for_strip_with_self(
     horizontal_strip_h: i32,
     right_strip_w: i32,
 ) -> StagePlan {
-    let page_size = page_size_for_mode_and_strip_with_self(
+    let pinned_visible_count = pinned
+        .iter()
+        .filter(|&&s| tiles.iter().any(|t| t.ssrc == s))
+        .count();
+    let spotlight_slots = if mode == LayoutMode::Gallery || mode == LayoutMode::Focus {
+        1
+    } else if pinned_visible_count > 0 {
+        pinned_visible_count + usize::from(rdp_inline)
+    } else {
+        1
+    };
+    let page_size = page_size_for_mode_and_strip_with_self_and_spotlight(
         mode,
         rdp_inline,
         dock_self,
+        spotlight_slots,
         stage_w,
         stage_h,
         max_videos_per_page,

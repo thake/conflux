@@ -57,18 +57,22 @@ pub(crate) fn build_self_pip(
         .build();
     pill.append(&mute_badge);
     pill.append(&Label::new(Some("You")));
+    let enlarge_tip = tr("pip.enlarge_tooltip");
     let size_btn = Button::builder()
         .icon_name("view-fullscreen-symbolic")
-        .tooltip_text(tr("pip.enlarge_tooltip"))
+        .tooltip_text(&enlarge_tip)
         .focus_on_click(false)
         .css_classes(["pip-close-btn"])
         .build();
+    size_btn.update_property(&[gtk4::accessible::Property::Label(&enlarge_tip)]);
+    let hide_tip = tr("view.hide_self");
     let hide_btn = Button::builder()
         .icon_name("window-close-symbolic")
-        .tooltip_text("Hide self-view")
+        .tooltip_text(&hide_tip)
         .focus_on_click(false)
         .css_classes(["pip-close-btn"])
         .build();
+    hide_btn.update_property(&[gtk4::accessible::Property::Label(&hide_tip)]);
     let actions = GtkBox::builder()
         .orientation(Orientation::Horizontal)
         .spacing(4)
@@ -148,11 +152,13 @@ pub(crate) fn build_self_pip(
             } else {
                 "view-fullscreen-symbolic"
             });
-            size_btn_s.set_tooltip_text(Some(&tr(if enlarged {
+            let tip = tr(if enlarged {
                 "pip.shrink_tooltip"
             } else {
                 "pip.enlarge_tooltip"
-            })));
+            });
+            size_btn_s.set_tooltip_text(Some(&tip));
+            size_btn_s.update_property(&[gtk4::accessible::Property::Label(&tip)]);
         });
         let enlarge_btn_c = enlarge_self_check.clone();
         size_btn.connect_clicked(move |_| {

@@ -86,6 +86,7 @@ pub(super) fn handle_webrtc_media_ready(
                 m.webrtc_mic = Some(mic);
                 m.webrtc_mic_wanted_muted = join_muted;
             }
+            let mic_lbl = tr(if join_muted { "dock.muted" } else { "dock.mic" });
             set_dock_btn_state(
                 &mic_btn_for_media,
                 if join_muted {
@@ -93,7 +94,7 @@ pub(super) fn handle_webrtc_media_ready(
                 } else {
                     "audio-input-microphone-symbolic"
                 },
-                if join_muted { "Muted" } else { "Mic" },
+                &mic_lbl,
                 if join_muted {
                     DockStyle::Danger
                 } else {
@@ -108,7 +109,7 @@ pub(super) fn handle_webrtc_media_ready(
             set_dock_btn_state(
                 &mic_btn_for_media,
                 "microphone-disabled-symbolic",
-                "Muted",
+                &tr("dock.muted"),
                 DockStyle::Danger,
             );
             let toast_gen = reaction_gen_for_loop.get().wrapping_add(1);

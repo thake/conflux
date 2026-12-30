@@ -57,7 +57,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use tracing::{error, info};
 
-mod collaboration;
+pub(crate) mod collaboration;
 mod participants_media;
 mod screen_share;
 mod sfb_media;

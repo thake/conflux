@@ -23,6 +23,7 @@ pub struct BbbParticipant {
     pub id: String,
     pub display_name: String,
     pub role: BbbRole,
+    pub in_lobby: bool,
     pub audio_muted: bool,
     pub talking: bool,
     pub video_active: bool,
@@ -505,6 +506,7 @@ pub enum BbbEvent {
         is_moderator: bool,
         is_presenter: bool,
     },
+    SelfUserId(String),
     /// Official BBB 3.0 `cameraQualityThresholds.privilegedStreams` signal:
     /// true iff local user holds voice floor (`voice.floor`) or is pinned (`user.pinned`).
     SelfCameraPrivilegeUpdated {
@@ -557,6 +559,7 @@ pub(super) struct SharedBbbState {
     pub(super) voice_conf: Option<String>,
     pub(super) join_sent: bool,
     pub(super) in_meeting_subscribed: bool,
+    pub(super) guest_sub_sent: bool,
     pub(super) livekit_v4_sub_id: Option<String>,
     pub(super) livekit_v3_fallback_sent: bool,
     pub(super) user_list_sub_id: Option<String>,
@@ -580,6 +583,7 @@ pub(super) struct SharedBbbState {
     pub(super) current_slide: Option<BbbPresentationSlide>,
     pub(super) slide_fetch_task: Option<tokio::task::JoinHandle<()>>,
     pub(super) participants: HashMap<String, BbbParticipant>,
+    pub(super) lobby_guests: HashMap<String, BbbParticipant>,
     pub(super) roster_initialized: bool,
     pub(super) joined_at: Timestamp,
     pub(super) active_cameras: Vec<(String, String, String)>,
@@ -614,6 +618,7 @@ impl Default for SharedBbbState {
             voice_conf: None,
             join_sent: false,
             in_meeting_subscribed: false,
+            guest_sub_sent: false,
             livekit_v4_sub_id: None,
             livekit_v3_fallback_sent: false,
             user_list_sub_id: None,
@@ -637,6 +642,7 @@ impl Default for SharedBbbState {
             current_slide: None,
             slide_fetch_task: None,
             participants: HashMap::new(),
+            lobby_guests: HashMap::new(),
             roster_initialized: false,
             joined_at: Timestamp::now(),
             active_cameras: Vec::new(),

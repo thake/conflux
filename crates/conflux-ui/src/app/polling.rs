@@ -119,6 +119,7 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
         let pip_frame_sp = local_preview_frame.clone();
         let self_rx_badge_sp = ctx.meeting.local_preview_reaction_badge.clone();
         let self_mute_badge_sp = ctx.meeting.local_preview_mute_badge.clone();
+        let participants_list_sp = ctx.meeting.participants_list.clone();
         let name_entry_sp = ctx.prejoin.name_entry.clone();
         let mic_btn_sp = mic_btn.clone();
         let mic_bar_sp = mic_level_bar.clone();
@@ -152,6 +153,23 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
                         self_rx_badge_sp.set_visible(true);
                     } else {
                         self_rx_badge_sp.set_visible(false);
+                    }
+                    // Clear expired reactions from People list row subtitles as well.
+                    {
+                        let m = media_sp.borrow();
+                        let ids: Vec<(String, String)> = m
+                            .participant_meta
+                            .iter()
+                            .map(|(id, (n, _, _))| (id.clone(), n.clone()))
+                            .collect();
+                        for (id, name) in ids {
+                            super::conference_events::collaboration::refresh_participant_row_reaction(
+                                &participants_list_sp,
+                                &m,
+                                &id,
+                                &name,
+                            );
+                        }
                     }
                     if stack_vp.visible_child_name().as_deref() == Some("meeting") {
                         rebuild_stage(

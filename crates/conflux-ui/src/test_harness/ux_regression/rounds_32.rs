@@ -695,4 +695,132 @@ pub(super) async fn run_rounds_32(
         h.leave_btn.emit_clicked();
         tick().await;
     }
+
+    // R32.7: UX Round 1 fixes — authoritative SelfParticipantId prevents same-name roster
+    // collision; new poll highlights More button and opening Polls clears it; remote mute badge
+    // renders in People list; multi-pin Strip strictly caps visible tiles at max_videos_per_page.
+    if should_run("R32.7") {
+        *ran_cases += 1;
+        h.window.present();
+        h.stack.set_visible_child_name("meeting");
+        let _ = ui_tx
+            .send(UiMsg::Conference(ConferenceEvent::StateChanged(
+                ConferenceState::Connected,
+            )))
+            .await;
+        let _ = ui_tx
+            .send(UiMsg::Conference(ConferenceEvent::CapabilitiesChanged(
+                conflux_core::bbb_backend::bbb_capabilities(true),
+            )))
+            .await;
+        h.name_entry.set_text("Alex");
+        let _ = ui_tx
+            .send(UiMsg::Conference(ConferenceEvent::SelfParticipantId(
+                "u-self".into(),
+            )))
+            .await;
+        let _ = ui_tx
+            .send(UiMsg::Conference(ConferenceEvent::ParticipantJoined(
+                conflux_core::ConferenceParticipant {
+                    id: "u-self".into(),
+                    display_name: "Alex".into(),
+                    role: conflux_core::ConferenceRole::Organizer,
+                    in_lobby: false,
+                    audio_muted: false,
+                    video_active: false,
+                    screen_sharing: false,
+                    hand_raised: false,
+                    reaction_emoji: None,
+                },
+            )))
+            .await;
+        let _ = ui_tx
+            .send(UiMsg::Conference(ConferenceEvent::ParticipantJoined(
+                conflux_core::ConferenceParticipant {
+                    id: "u-twin".into(),
+                    display_name: "Alex".into(),
+                    role: conflux_core::ConferenceRole::Attendee,
+                    in_lobby: false,
+                    audio_muted: true,
+                    video_active: false,
+                    screen_sharing: false,
+                    hand_raised: false,
+                    reaction_emoji: None,
+                },
+            )))
+            .await;
+        tick().await;
+        let twin_in_roster = h
+            .media
+            .borrow()
+            .roster_participants
+            .iter()
+            .any(|(id, _)| id == "u-twin");
+        let self_not_in_roster = !h
+            .media
+            .borrow()
+            .roster_participants
+            .iter()
+            .any(|(id, _)| id == "u-self");
+        let people_mute_badge =
+            count_widgets_with_css_class(h.participants_list.upcast_ref(), "tile-mute-icon") >= 1;
+
+        // Incoming poll highlights unread badge on polls_dock_btn & clears when Polls tab opens
+        let _ = ui_tx
+            .send(UiMsg::Conference(ConferenceEvent::PollUpdated(Some(
+                conflux_core::ConferencePoll {
+                    id: "poll-r32-7".into(),
+                    question: "Proceed with release?".into(),
+                    multiple_response: false,
+                    options: vec![
+                        conflux_core::PollOption {
+                            id: 0,
+                            key: "Yes".into(),
+                            vote_count: 0,
+                        },
+                        conflux_core::PollOption {
+                            id: 1,
+                            key: "No".into(),
+                            vote_count: 0,
+                        },
+                    ],
+                    published: false,
+                    ended: false,
+                },
+            ))))
+            .await;
+        tick().await;
+        let poll_unread_before =
+            h.media.borrow().has_unread_poll && h.polls_dock_btn.has_css_class("dock-btn-unread");
+        h.polls_dock_btn.emit_clicked();
+        tick().await;
+        let poll_unread_cleared =
+            !h.media.borrow().has_unread_poll && !h.polls_dock_btn.has_css_class("dock-btn-unread");
+
+        // Multi-pin Strip with 3 spotlight tiles and max_videos_per_page=4 allows at most 1 strip tile (3+1=4).
+        let cap_3 = crate::stage::page_size_for_mode_and_strip_with_self_and_spotlight(
+            LayoutMode::Speaker,
+            false,
+            false,
+            3,
+            1200,
+            800,
+            4,
+            160,
+            240,
+        );
+        if !twin_in_roster
+            || !self_not_in_roster
+            || !people_mute_badge
+            || !poll_unread_before
+            || !poll_unread_cleared
+            || cap_3 != 1
+        {
+            failures.push(format!(
+                "R32.7: UX Round 1 regressions failed (twin={twin_in_roster}, self_excl={self_not_in_roster}, people_mute={people_mute_badge}, poll_unread={poll_unread_before}, poll_cleared={poll_unread_cleared}, cap_3={cap_3})"
+            ));
+        }
+        h.leave_btn.emit_clicked();
+        tick().await;
+    }
 }

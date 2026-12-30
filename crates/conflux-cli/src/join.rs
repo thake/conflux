@@ -745,6 +745,12 @@ pub(crate) async fn run_join(
                 MeetingEvent::LocalAudioMuted(muted) => {
                     println!("[audio] Local audio muted by organizer: {muted}");
                 }
+                MeetingEvent::LocalParticipantUpdated {
+                    participant_id,
+                    role,
+                } => {
+                    println!("[self] Local participant {participant_id} role={role:?}");
+                }
             }
         }
     });

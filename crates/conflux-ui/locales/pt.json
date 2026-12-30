@@ -365,5 +365,20 @@
   "view.opt_strip_left": "Faixa à esquerda",
   "view.enlarge_self": "Ampliar visualização própria",
   "pip.enlarge_tooltip": "Ampliar visualização própria",
-  "pip.shrink_tooltip": "Reduzir visualização própria"
+  "pip.shrink_tooltip": "Reduzir visualização própria",
+  "people.search_placeholder": "Filtrar participantes…",
+  "people.mute_all": "Silenciar todos",
+  "people.mute_all_tooltip": "Silenciar todos os participantes (exceto apresentadores)",
+  "people.mute_all_sent": "Todos os participantes foram silenciados",
+  "breakouts.return_main": "Voltar à sala principal",
+  "breakouts.in_room": "Na sala",
+  "breakouts.closed_toast": "Encerrando salas simultâneas",
+  "breakouts.broadcast_sent": "Mensagem enviada para as salas simultâneas",
+  "polls.vote_submitted": "Voto enviado",
+  "chat.to_label": "Para:",
+  "chat.new_messages_single": "↓ Novas mensagens",
+  "chat.recipient_left": "O destinatário privado saiu — selecione um novo destinatário antes de enviar",
+  "dock.reactions_tooltip": "Enviar reação",
+  "stage.popout_nothing_shared": "Nenhuma tela compartilhada ou quadro branco para destacar",
+  "media.camera_failed": "Câmera indisponível: {err}"
 }

@@ -66,6 +66,7 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                 wmic.set_muted(next);
                 m.webrtc_mic_wanted_muted = next;
                 m.sync_webrtc_server_mic_mute();
+                let mic_lbl = tr(if next { "dock.muted" } else { "dock.mic" });
                 set_dock_btn_state(
                     &mic_btn_clone,
                     if next {
@@ -73,7 +74,7 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                     } else {
                         "audio-input-microphone-symbolic"
                     },
-                    if next { "Muted" } else { "Mic" },
+                    &mic_lbl,
                     if next {
                         DockStyle::Danger
                     } else {
@@ -99,6 +100,7 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
             if let Some(srtp) = m.srtp_audio.as_mut() {
                 let next = !srtp.is_muted();
                 srtp.set_muted(next);
+                let mic_lbl = tr(if next { "dock.muted" } else { "dock.mic" });
                 set_dock_btn_state(
                     &mic_btn_clone,
                     if next {
@@ -106,7 +108,7 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                     } else {
                         "audio-input-microphone-symbolic"
                     },
-                    if next { "Muted" } else { "Mic" },
+                    &mic_lbl,
                     if next {
                         DockStyle::Danger
                     } else {
@@ -133,6 +135,7 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
             if let Some(audio) = m.audio.as_mut() {
                 let next = !audio.is_muted();
                 audio.set_muted(next);
+                let mic_lbl = tr(if next { "dock.muted" } else { "dock.mic" });
                 set_dock_btn_state(
                     &mic_btn_clone,
                     if next {
@@ -140,7 +143,7 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                     } else {
                         "audio-input-microphone-symbolic"
                     },
-                    if next { "Muted" } else { "Mic" },
+                    &mic_lbl,
                     if next {
                         DockStyle::Danger
                     } else {
@@ -180,7 +183,7 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                 set_dock_btn_state(
                     &cam_btn_clone,
                     "camera-disabled-symbolic",
-                    "Camera",
+                    &tr("dock.camera"),
                     DockStyle::Danger,
                 );
                 if let Some(ref pw) = m.presenter_window {
@@ -250,7 +253,7 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                         set_dock_btn_state(
                             &cam_btn_clone,
                             "camera-web-symbolic",
-                            "Camera",
+                            &tr("dock.camera"),
                             DockStyle::Normal,
                         );
                         if let Some(ref pw) = m.presenter_window {
@@ -271,6 +274,10 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                     }
                     Err(e) => {
                         error!(error = %e, "Failed to start WebRTC/LiveKit webcam sender");
+                        let _ = tx_cam_err.try_send(UiMsg::ActionErrorToast(crate::i18n::tr_fmt(
+                            "media.camera_failed",
+                            &[("err", &e.to_string())],
+                        )));
                         return;
                     }
                 }
@@ -306,7 +313,7 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                                 set_dock_btn_state(
                                     &cam_btn_clone,
                                     "camera-disabled-symbolic",
-                                    "Camera",
+                                    &tr("dock.camera"),
                                     DockStyle::Danger,
                                 );
                                 if let Some(ref pw) = m.presenter_window {
@@ -382,7 +389,7 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                             set_dock_btn_state(
                                 &cam_btn_clone,
                                 "camera-web-symbolic",
-                                "Camera",
+                                &tr("dock.camera"),
                                 DockStyle::Normal,
                             );
                             if let Some(ref pw) = m.presenter_window {
@@ -445,13 +452,17 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                         error!(error = %e, "Failed to start webcam");
                         local_preview_picture.set_paintable(None::<&gdk::Paintable>);
                         local_preview_frame.set_visible(false);
+                        let _ = tx_cam_err.try_send(UiMsg::ActionErrorToast(crate::i18n::tr_fmt(
+                            "media.camera_failed",
+                            &[("err", &e.to_string())],
+                        )));
                     } else {
                         local_preview_frame.set_visible(m.should_show_floating_self_pip());
                         m.video = Some(vp);
                         set_dock_btn_state(
                             &cam_btn_clone,
                             "camera-web-symbolic",
-                            "Camera",
+                            &tr("dock.camera"),
                             DockStyle::Normal,
                         );
                         let need_stage_sync = m.settings.enlarge_self_view;
@@ -467,7 +478,13 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                         }
                     }
                 }
-                Err(e) => error!(error = %e, "Failed to initialize webcam pipeline"),
+                Err(e) => {
+                    error!(error = %e, "Failed to initialize webcam pipeline");
+                    let _ = tx_cam_err.try_send(UiMsg::ActionErrorToast(crate::i18n::tr_fmt(
+                        "media.camera_failed",
+                        &[("err", &e.to_string())],
+                    )));
+                }
             }
         });
     }
@@ -484,6 +501,7 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                 let next = !prev;
                 m.webrtc_speaker_muted
                     .store(next, std::sync::atomic::Ordering::Relaxed);
+                let spk_lbl = tr(if next { "dock.muted" } else { "dock.audio" });
                 set_dock_btn_state(
                     &speaker_btn_clone,
                     if next {
@@ -491,7 +509,7 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                     } else {
                         "audio-volume-high-symbolic"
                     },
-                    if next { "Muted" } else { "Audio" },
+                    &spk_lbl,
                     if next {
                         DockStyle::Danger
                     } else {
@@ -503,6 +521,7 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
             if let Some(srtp) = m.srtp_audio.as_mut() {
                 let next = !srtp.is_speaker_muted();
                 srtp.set_speaker_muted(next);
+                let spk_lbl = tr(if next { "dock.muted" } else { "dock.audio" });
                 set_dock_btn_state(
                     &speaker_btn_clone,
                     if next {
@@ -510,7 +529,7 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                     } else {
                         "audio-volume-high-symbolic"
                     },
-                    if next { "Muted" } else { "Audio" },
+                    &spk_lbl,
                     if next {
                         DockStyle::Danger
                     } else {

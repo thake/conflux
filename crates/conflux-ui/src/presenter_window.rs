@@ -1,5 +1,5 @@
 use crate::i18n::tr;
-use crate::presenter_strip::select_presenter_strip_page;
+use crate::presenter_strip::{make_presenter_audio_chip, select_presenter_strip_page};
 use crate::state::{MediaState, RemoteTileData};
 use crate::theme::{avatar_color_class, initials_for};
 use gtk4::glib;
@@ -12,12 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// Compact Minimal Mode companion window shown while sharing your screen so the presenter
-/// can keep watching the active & most-recent speakers and toggle mic/cam/chat/stop without
-/// showing the full meeting window on the shared monitor.
-///
-/// For 2nd-monitor setups, clicking **Full Window** switches straight back to the normal Conflux
-/// main window (which already provides native Maximize, all 5 layouts, Chat, People, Polls, etc.),
-/// and the main window's **Minimal Mode** dock button toggles back anytime.
+/// can keep watching active speakers and toggle mic/cam/chat/stop.
 pub(crate) struct PresenterWindow {
     window: Window,
     stage_container: glib::WeakRef<GtkBox>,
@@ -94,6 +89,9 @@ impl PresenterWindow {
             .focus_on_click(false)
             .css_classes(["presenter-close-btn"])
             .build();
+        close_btn.update_property(&[gtk4::accessible::Property::Label(&tr(
+            "presenter.hide_tooltip",
+        ))]);
         {
             let win_c = window.downgrade();
             let main_w = main_window.downgrade();
@@ -158,25 +156,32 @@ impl PresenterWindow {
             .hexpand(true)
             .build();
 
-        let mic_btn = Button::builder()
-            .icon_name("microphone-disabled-symbolic")
-            .tooltip_text(tr("dock.mic_tooltip"))
-            .focus_on_click(false)
-            .css_classes(["presenter-ctrl-btn", "dock-btn-danger"])
-            .build();
-        let cam_btn = Button::builder()
-            .icon_name("camera-disabled-symbolic")
-            .tooltip_text(tr("dock.camera_tooltip"))
-            .focus_on_click(false)
-            .css_classes(["presenter-ctrl-btn", "dock-btn-danger"])
-            .build();
-        let screen_audio_btn = Button::builder()
-            .icon_name("audio-volume-high-symbolic")
-            .tooltip_text(tr("presenter.screen_audio_tooltip"))
-            .focus_on_click(false)
-            .css_classes(["presenter-ctrl-btn"])
-            .build();
-
+        let make_ctrl = |icon: &str, tip_key: &str, classes: &[&str]| {
+            let tip = tr(tip_key);
+            let b = Button::builder()
+                .icon_name(icon)
+                .tooltip_text(&tip)
+                .focus_on_click(false)
+                .css_classes(classes)
+                .build();
+            b.update_property(&[gtk4::accessible::Property::Label(&tip)]);
+            b
+        };
+        let mic_btn = make_ctrl(
+            "microphone-disabled-symbolic",
+            "dock.mic_tooltip",
+            &["presenter-ctrl-btn", "dock-btn-danger"],
+        );
+        let cam_btn = make_ctrl(
+            "camera-disabled-symbolic",
+            "dock.camera_tooltip",
+            &["presenter-ctrl-btn", "dock-btn-danger"],
+        );
+        let screen_audio_btn = make_ctrl(
+            "audio-volume-high-symbolic",
+            "presenter.screen_audio_tooltip",
+            &["presenter-ctrl-btn"],
+        );
         let chat_inner = GtkBox::builder()
             .orientation(Orientation::Horizontal)
             .spacing(4)
@@ -196,6 +201,9 @@ impl PresenterWindow {
             .focus_on_click(false)
             .css_classes(["presenter-ctrl-btn"])
             .build();
+        chat_btn.update_property(&[gtk4::accessible::Property::Label(&tr(
+            "presenter.open_chat_tooltip",
+        ))]);
 
         let stop_inner = GtkBox::builder()
             .orientation(Orientation::Horizontal)
@@ -641,9 +649,12 @@ impl PresenterWindow {
                 .is_some_and(|s| s.eq_ignore_ascii_case(name))
         };
         let raised_names = m.raised_hand_display_names();
+        let muted_names = m.muted_display_names();
         let active_reactions = m.active_reaction_map();
         let is_hand_raised =
             |name: &str| -> bool { raised_names.iter().any(|n| n.eq_ignore_ascii_case(name)) };
+        let is_muted_name =
+            |name: &str| -> bool { muted_names.iter().any(|n| n.eq_ignore_ascii_case(name)) };
         let reaction_for = |name: &str| -> Option<&str> {
             active_reactions
                 .get(&name.trim().to_ascii_lowercase())
@@ -656,6 +667,7 @@ impl PresenterWindow {
             let card = make_presenter_video_card(
                 tile,
                 is_speaking_name(&tile.label),
+                is_muted_name(&tile.label),
                 is_hand_raised(&tile.label),
                 reaction_for(&tile.label),
                 speaker_only,
@@ -668,6 +680,7 @@ impl PresenterWindow {
             self.tiles_box.append(&make_presenter_avatar_card(
                 avatar_name,
                 is_speaking_name(avatar_name),
+                is_muted_name(avatar_name),
                 is_hand_raised(avatar_name),
                 reaction_for(avatar_name),
             ));
@@ -677,6 +690,7 @@ impl PresenterWindow {
             self.tiles_box.append(&make_presenter_audio_chip(
                 name,
                 is_speaking_name(name),
+                is_muted_name(name),
                 is_hand_raised(name),
                 reaction_for(name),
             ));
@@ -701,6 +715,7 @@ impl PresenterWindow {
 fn make_presenter_video_card(
     tile: &RemoteTileData,
     is_speaking: bool,
+    is_muted: bool,
     hand_raised: bool,
     reaction_emoji: Option<&str>,
     speaker_only: bool,
@@ -712,16 +727,8 @@ fn make_presenter_video_card(
     pic.set_vexpand(speaker_only);
     pic.set_size_request(236, if speaker_only { 132 } else { 116 });
 
-    let pill = Label::builder()
-        .label(&tile.label)
-        .halign(gtk4::Align::Start)
-        .valign(gtk4::Align::End)
-        .margin_start(4)
-        .margin_bottom(4)
-        .ellipsize(gtk4::pango::EllipsizeMode::End)
-        .max_width_chars(20)
-        .css_classes(["name-pill"])
-        .build();
+    let pill =
+        crate::stage::tile::make_name_pill(&tile.label, is_muted && !is_speaking, 4, Some(20));
 
     let card = Overlay::builder()
         .hexpand(true)
@@ -746,6 +753,7 @@ fn make_presenter_video_card(
 fn make_presenter_avatar_card(
     name: &str,
     is_speaking: bool,
+    is_muted: bool,
     hand_raised: bool,
     reaction_emoji: Option<&str>,
 ) -> Overlay {
@@ -767,16 +775,7 @@ fn make_presenter_avatar_card(
         .build();
     center.append(&avatar);
 
-    let pill = Label::builder()
-        .label(name)
-        .halign(gtk4::Align::Start)
-        .valign(gtk4::Align::End)
-        .margin_start(4)
-        .margin_bottom(4)
-        .ellipsize(gtk4::pango::EllipsizeMode::End)
-        .max_width_chars(24)
-        .css_classes(["name-pill"])
-        .build();
+    let pill = crate::stage::tile::make_name_pill(name, is_muted && !is_speaking, 4, Some(24));
 
     let card = Overlay::builder()
         .hexpand(true)
@@ -795,54 +794,6 @@ fn make_presenter_avatar_card(
         card.set_measure_overlay(&badges, false);
     }
     card
-}
-
-fn make_presenter_audio_chip(
-    name: &str,
-    is_speaking: bool,
-    hand_raised: bool,
-    reaction_emoji: Option<&str>,
-) -> GtkBox {
-    let chip = GtkBox::builder()
-        .orientation(Orientation::Horizontal)
-        .spacing(8)
-        .hexpand(true)
-        .css_classes(if is_speaking {
-            &["audio-chip", "audio-chip-speaking"][..]
-        } else {
-            &["audio-chip"][..]
-        })
-        .build();
-    let avatar = Label::builder()
-        .label(initials_for(name))
-        .halign(gtk4::Align::Center)
-        .valign(gtk4::Align::Center)
-        .css_classes(["avatar-mini", avatar_color_class(name)])
-        .build();
-    let lbl = Label::builder()
-        .label(name)
-        .ellipsize(gtk4::pango::EllipsizeMode::End)
-        .css_classes(["audio-chip-name"])
-        .build();
-    chip.append(&avatar);
-    chip.append(&lbl);
-    if hand_raised {
-        chip.append(
-            &Label::builder()
-                .label("✋")
-                .css_classes(["hand-chip-badge"])
-                .build(),
-        );
-    }
-    if let Some(emoji) = reaction_emoji.map(str::trim).filter(|s| !s.is_empty()) {
-        chip.append(
-            &Label::builder()
-                .label(emoji)
-                .css_classes(["hand-chip-badge"])
-                .build(),
-        );
-    }
-    chip
 }
 
 /// Convenience helper for hiding/refreshing any active presenter window on the main thread.

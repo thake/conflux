@@ -137,20 +137,24 @@ pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> Op
         cr.set_source_rgb(0.97, 0.98, 0.99);
         let _ = cr.paint();
 
-        // If the backend provided actual slide bytes (SVG/PNG/JPEG), decode once & reuse from cache
-        if let Some(bytes) = slide.image_bytes.as_ref().and_then(|b| b.as_arc())
+        // Track the actual slide content rect `(area_x, area_y, area_w, area_h)` so normalized
+        // `0..1` annotations and pointer drawing align accurately on 4:3 / portrait A4 slides too.
+        let (area_x, area_y, area_w, area_h) = if let Some(bytes) =
+            slide.image_bytes.as_ref().and_then(|b| b.as_arc())
             && let Some(pixbuf) = decode_slide_pixbuf_cached(
                 &slide.presentation_id,
                 slide.page_num,
                 &bytes,
                 w,
                 content_h,
-            )
-        {
-            let dx = ((w - pixbuf.width()) as f64 * 0.5).max(0.0);
-            let dy = header_h as f64 + ((content_h - pixbuf.height()) as f64 * 0.5).max(0.0);
+            ) {
+            let pw = pixbuf.width() as f64;
+            let ph = pixbuf.height() as f64;
+            let dx = ((w as f64 - pw) * 0.5).max(0.0);
+            let dy = header_h as f64 + ((content_h as f64 - ph) * 0.5).max(0.0);
             cr.set_source_pixbuf(&pixbuf, dx, dy);
             let _ = cr.paint();
+            (dx, dy, pw.max(1.0), ph.max(1.0))
         } else {
             // Subtle grid dots when no raster/SVG slide background is attached
             cr.set_source_rgba(0.75, 0.80, 0.86, 0.35);
@@ -160,7 +164,21 @@ pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> Op
                 }
             }
             let _ = cr.fill();
-        }
+            if slide.width > 1.0 && slide.height > 1.0 {
+                let scale = (w as f64 / slide.width).min(content_h as f64 / slide.height);
+                let sw = (slide.width * scale).max(1.0);
+                let sh = (slide.height * scale).max(1.0);
+                (
+                    ((w as f64 - sw) * 0.5).max(0.0),
+                    header_h as f64 + ((content_h as f64 - sh) * 0.5).max(0.0),
+                    sw,
+                    sh,
+                )
+            } else {
+                (0.0, header_h as f64, w as f64, content_h as f64)
+            }
+        };
+        LAST_WHITEBOARD_RECT.with(|r| r.set((area_x, area_y, area_w, area_h)));
 
         // Top slide title bar
         cr.set_source_rgb(0.11, 0.17, 0.28);
@@ -180,12 +198,6 @@ pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> Op
             .unwrap_or(180.0);
         cr.move_to(tx, 29.0);
         let _ = cr.show_text(&header);
-
-        // Render all normalized whiteboard shapes in the content area below the header
-        let area_x = 0.0;
-        let area_y = header_h as f64;
-        let area_w = w as f64;
-        let area_h = content_h as f64;
 
         for shape in &slide.annotations {
             if !shape.color.r.is_finite()
@@ -304,9 +316,14 @@ pub(crate) const WHITEBOARD_TEX_W: f64 = 1280.0;
 pub(crate) const WHITEBOARD_TEX_H: f64 = 720.0;
 pub(crate) const WHITEBOARD_HEADER_H: f64 = 46.0;
 
+thread_local! {
+    static LAST_WHITEBOARD_RECT: std::cell::Cell<(f64, f64, f64, f64)> =
+        const { std::cell::Cell::new((0.0, WHITEBOARD_HEADER_H, WHITEBOARD_TEX_W, WHITEBOARD_TEX_H - WHITEBOARD_HEADER_H)) };
+}
+
 /// Maps a pointer coordinate `(px, py)` inside a `ContentFit::Contain` `gtk4::Picture` of size
-/// `(widget_w, widget_h)` displaying the rendered 1280×720 whiteboard texture (with its 46px top
-/// header bar) into normalized `[0.0, 1.0]` whiteboard canvas coordinates.
+/// `(widget_w, widget_h)` displaying the rendered 1280×720 whiteboard texture into normalized
+/// `[0.0, 1.0]` slide canvas coordinates matching the last rendered slide rect.
 pub(crate) fn map_widget_point_to_whiteboard(
     px: f64,
     py: f64,
@@ -326,9 +343,9 @@ pub(crate) fn map_widget_point_to_whiteboard(
     let off_y = (widget_h - drawn_h) * 0.5;
     let tex_x = (px - off_x) / scale;
     let tex_y = (py - off_y) / scale;
-    let content_h = WHITEBOARD_TEX_H - WHITEBOARD_HEADER_H;
-    let nx = (tex_x / WHITEBOARD_TEX_W).clamp(0.0, 1.0);
-    let ny = ((tex_y - WHITEBOARD_HEADER_H) / content_h).clamp(0.0, 1.0);
+    let (area_x, area_y, area_w, area_h) = LAST_WHITEBOARD_RECT.with(std::cell::Cell::get);
+    let nx = ((tex_x - area_x) / area_w.max(1.0)).clamp(0.0, 1.0);
+    let ny = ((tex_y - area_y) / area_h.max(1.0)).clamp(0.0, 1.0);
     (nx, ny)
 }
 

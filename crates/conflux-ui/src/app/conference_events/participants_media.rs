@@ -19,8 +19,6 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
     let protocol_badge_for_loop = ctx.header.protocol_badge.clone();
     let raise_hand_btn_for_loop = ctx.meeting.raise_hand_btn.clone();
     let raised_state_for_loop = Rc::clone(&ctx.raised_state);
-    let reaction_gen_for_loop = Rc::clone(&ctx.reaction_toast_gen);
-    let reaction_toast_for_loop = ctx.meeting.reaction_toast_label.clone();
     let rt_for_media = Arc::clone(&ctx.rt);
     let session_gen_for_loop = Arc::clone(&ctx.session_gen);
     let share_btn_for_loop = ctx.meeting.share_btn.clone();
@@ -40,31 +38,88 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
     let webrtc_start_task_for_loop = Arc::clone(&ctx.webrtc_start_task);
     let window_for_loop = ctx.window.clone();
     match ev {
-        ConferenceEvent::ParticipantJoined(p) => {
-            let status_lbl = format_participant_status_label(&p);
-            let local_name = {
-                let raw = name_entry_for_media.text().trim().to_string();
-                if !raw.is_empty() {
-                    raw
-                } else {
-                    let m = media.borrow();
-                    let n = m.local_display_name.trim();
-                    if n.is_empty() {
-                        UserSettings::default().display_name
-                    } else {
-                        n.to_string()
-                    }
-                }
-            };
-            let is_self = p.display_name.trim().eq_ignore_ascii_case(&local_name);
-            let (added, count, unread) = {
+        ConferenceEvent::SelfParticipantId(sid) => {
+            let removed_from_roster = {
                 let mut m = media.borrow_mut();
-                let already = m.participant_meta.contains_key(&p.id);
+                m.self_participant_id = Some(sid.clone());
+                let prev = m.roster_participants.len();
+                m.roster_participants.retain(|(id, _)| id != &sid);
+                m.roster_participants.len() != prev
+            };
+            // Strip any moderator menu previously attached to the self row before SelfParticipantId arrived.
+            let mut child = participants_list.first_child();
+            while let Some(w) = child {
+                let next = w.next_sibling();
+                if w.widget_name() == sid.as_str()
+                    && let Ok(lbr) = w.clone().downcast::<gtk4::ListBoxRow>()
+                    && let Some((dname, status_lbl, _)) =
+                        media.borrow().participant_meta.get(&sid).cloned()
+                {
+                    let is_muted = media.borrow().muted_participants.contains(&sid);
+                    let rw =
+                        crate::chat::make_participant_row_with_mute(&dname, &status_lbl, is_muted);
+                    lbr.set_child(Some(&rw));
+                    break;
+                }
+                child = next;
+            }
+            if removed_from_roster {
+                sync_chat_recipient_dropdown(
+                    &chat_recipient_dd_for_loop,
+                    &chat_recipients_for_loop,
+                    &media.borrow().roster_participants,
+                    true,
+                );
+                rebuild_stage(
+                    &stage_container,
+                    &video_picture,
+                    &local_preview_for_loop,
+                    &media,
+                    &layout_btn_for_loop,
+                );
+            }
+        }
+        ConferenceEvent::ParticipantJoined(p) => {
+            let already = media.borrow().participant_meta.contains_key(&p.id);
+            if already {
+                // Re-emitted ParticipantJoined for an existing ID (e.g. lobby admission or LiveKit
+                // full-rejoin sync) must update the existing row, roster, DM dropdown, and stage.
+                handle_participants_media(ctx, ConferenceEvent::ParticipantUpdated(p));
+                return;
+            }
+            let status_lbl = format_participant_status_label(&p);
+            let (is_self, count, unread) = {
+                let mut m = media.borrow_mut();
+                let local_name = {
+                    let raw = name_entry_for_media.text().trim().to_string();
+                    if !raw.is_empty() {
+                        raw
+                    } else {
+                        let n = m.local_display_name.trim();
+                        if !n.is_empty() {
+                            n.to_string()
+                        } else {
+                            UserSettings::default().display_name
+                        }
+                    }
+                };
+                // Authoritative self-ID takes priority once known so a second attendee sharing our
+                // display name is never misclassified as self or stripped from roster/moderation.
+                let is_self = match m.self_participant_id.as_deref() {
+                    Some(sid) => sid == p.id.as_str(),
+                    None => {
+                        p.display_name.trim().eq_ignore_ascii_case(&local_name)
+                            || (!m.local_display_name.trim().is_empty()
+                                && p.display_name
+                                    .trim()
+                                    .eq_ignore_ascii_case(m.local_display_name.trim()))
+                    }
+                };
                 m.participant_meta.insert(
                     p.id.clone(),
                     (p.display_name.clone(), status_lbl.clone(), p.in_lobby),
                 );
-                if is_self {
+                if is_self && m.self_participant_id.is_none() {
                     m.self_participant_id = Some(p.id.clone());
                 }
                 if p.hand_raised {
@@ -78,11 +133,11 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 if let Some(ref em) = p.reaction_emoji {
                     m.set_active_reaction(&p.id, &p.display_name, em, true);
                 }
-                if !already && !is_self && !p.in_lobby {
+                if !is_self && !p.in_lobby {
                     m.roster_participants
                         .push((p.id.clone(), p.display_name.clone()));
                 }
-                (!already, m.roster_participants.len(), m.unread_chat_count)
+                (is_self, m.participant_meta.len(), m.unread_chat_count)
             };
             if is_self && p.hand_raised {
                 *raised_state_for_loop.borrow_mut() = true;
@@ -102,123 +157,139 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 ctx.meeting.local_preview_reaction_badge.set_text(em.trim());
                 ctx.meeting.local_preview_reaction_badge.set_visible(true);
             }
-            if added {
-                let settled = media
-                    .borrow()
-                    .connected_since
-                    .is_some_and(|t| t.elapsed().as_secs() >= 3);
-                if settled && !is_self && !p.in_lobby {
-                    dispatch_notification(
-                        &app_for_quit,
-                        &window_for_loop,
-                        &media,
-                        NotificationSound::ParticipantJoined,
-                        "conflux-participant",
-                        &format!("{} joined", p.display_name),
-                        "",
-                    );
-                }
-                let row_widget = make_participant_row(&p.display_name, &status_lbl);
-                if can_moderate_for_loop.get() && !is_self {
-                    attach_moderator_menu(
-                        &row_widget,
-                        &p.id,
-                        p.in_lobby,
-                        can_assign_pres_for_loop.get(),
-                        &active_backend_for_loop,
-                        &rt_for_media,
-                        &tx_for_media,
-                    );
-                }
-                let row = gtk4::ListBoxRow::builder()
-                    .name(&p.id)
-                    .selectable(false)
-                    .activatable(false)
-                    .child(&row_widget)
-                    .build();
-                participants_list.append(&row);
-                sync_chat_recipient_dropdown(
-                    &chat_recipient_dd_for_loop,
-                    &chat_recipients_for_loop,
-                    &media.borrow().roster_participants,
-                    true,
-                );
-                let tab = sidebar_stack_for_loop
-                    .visible_child_name()
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "chat".into());
-                sync_drawer_ui(
-                    &sidebar_for_loop,
-                    &sidebar_stack_for_loop,
-                    &sidebar_title_for_loop,
-                    &sidebar_dock_for_loop,
-                    &people_dock_for_loop,
-                    show_sidebar_for_loop.is_active(),
-                    &tab,
-                    count,
-                    unread,
-                );
-                rebuild_stage(
-                    &stage_container,
-                    &video_picture,
-                    &local_preview_for_loop,
+            let settled = media
+                .borrow()
+                .connected_since
+                .is_some_and(|t| t.elapsed().as_secs() >= 3);
+            if settled && !is_self && !p.in_lobby {
+                dispatch_notification(
+                    &app_for_quit,
+                    &window_for_loop,
                     &media,
-                    &layout_btn_for_loop,
+                    NotificationSound::ParticipantJoined,
+                    "conflux-participant",
+                    &format!("{} joined", p.display_name),
+                    "",
                 );
             }
+            let row_widget = crate::chat::make_participant_row_with_mute(
+                &p.display_name,
+                &status_lbl,
+                p.audio_muted,
+            );
+            if can_moderate_for_loop.get() && !is_self {
+                attach_moderator_menu(
+                    &row_widget,
+                    &p.id,
+                    p.in_lobby,
+                    p.audio_muted,
+                    can_assign_pres_for_loop.get(),
+                    &active_backend_for_loop,
+                    &rt_for_media,
+                    &tx_for_media,
+                    &ctx.session_gen,
+                );
+            }
+            let row = gtk4::ListBoxRow::builder()
+                .name(&p.id)
+                .selectable(false)
+                .activatable(false)
+                .child(&row_widget)
+                .build();
+            participants_list.append(&row);
+            participants_list.invalidate_sort();
+            sync_chat_recipient_dropdown(
+                &chat_recipient_dd_for_loop,
+                &chat_recipients_for_loop,
+                &media.borrow().roster_participants,
+                true,
+            );
+            let tab = sidebar_stack_for_loop
+                .visible_child_name()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "chat".into());
+            sync_drawer_ui(
+                &sidebar_for_loop,
+                &sidebar_stack_for_loop,
+                &sidebar_title_for_loop,
+                &sidebar_dock_for_loop,
+                &people_dock_for_loop,
+                show_sidebar_for_loop.is_active(),
+                &tab,
+                count,
+                unread,
+            );
+            rebuild_stage(
+                &stage_container,
+                &video_picture,
+                &local_preview_for_loop,
+                &media,
+                &layout_btn_for_loop,
+            );
         }
         ConferenceEvent::ParticipantUpdated(p) => {
             let status_lbl = format_participant_status_label(&p);
-            let local_name = {
-                let raw = name_entry_for_media.text().trim().to_string();
-                if !raw.is_empty() {
-                    raw
-                } else {
-                    let m = media.borrow();
-                    let n = m.local_display_name.trim();
-                    if n.is_empty() {
-                        UserSettings::default().display_name
-                    } else {
-                        n.to_string()
-                    }
-                }
-            };
-            let is_self = p.display_name.trim().eq_ignore_ascii_case(&local_name)
-                || media
-                    .borrow()
-                    .self_participant_id
-                    .as_deref()
-                    .is_some_and(|sid| sid == p.id.as_str());
-            let mut speaker_cleared = false;
-            {
+            let (is_self, mut speaker_cleared) = {
                 let mut m = media.borrow_mut();
+                let local_name = {
+                    let raw = name_entry_for_media.text().trim().to_string();
+                    if !raw.is_empty() {
+                        raw
+                    } else {
+                        let n = m.local_display_name.trim();
+                        if !n.is_empty() {
+                            n.to_string()
+                        } else {
+                            UserSettings::default().display_name
+                        }
+                    }
+                };
+                let is_self = match m.self_participant_id.as_deref() {
+                    Some(sid) => sid == p.id.as_str(),
+                    None => {
+                        p.display_name.trim().eq_ignore_ascii_case(&local_name)
+                            || (!m.local_display_name.trim().is_empty()
+                                && p.display_name
+                                    .trim()
+                                    .eq_ignore_ascii_case(m.local_display_name.trim()))
+                    }
+                };
                 m.participant_meta.insert(
                     p.id.clone(),
                     (p.display_name.clone(), status_lbl.clone(), p.in_lobby),
                 );
-                if is_self {
+                if is_self && m.self_participant_id.is_none() {
                     m.self_participant_id = Some(p.id.clone());
                 }
+                let mut cleared = false;
                 if p.audio_muted
                     && m.active_speaker_name
                         .as_deref()
                         .is_some_and(|s| s.eq_ignore_ascii_case(&p.display_name))
                 {
                     m.active_speaker_name = None;
-                    speaker_cleared = true;
+                    cleared = true;
                 }
-            }
+                (is_self, cleared)
+            };
+            let _ = &mut speaker_cleared;
             let build_updated_row = || {
-                let rw = make_participant_row(&p.display_name, &status_lbl);
+                let rw = crate::chat::make_participant_row_with_mute(
+                    &p.display_name,
+                    &status_lbl,
+                    p.audio_muted,
+                );
                 if can_moderate_for_loop.get() && !is_self {
                     attach_moderator_menu(
                         &rw,
                         &p.id,
                         p.in_lobby,
+                        p.audio_muted,
                         can_assign_pres_for_loop.get(),
                         &active_backend_for_loop,
                         &rt_for_media,
                         &tx_for_media,
+                        &ctx.session_gen,
                     );
                 }
                 rw
@@ -288,10 +359,11 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     roster_changed = true;
                 }
             }
+            participants_list.invalidate_sort();
             if roster_changed {
                 let (count, unread) = {
                     let m = media.borrow();
-                    (m.roster_participants.len(), m.unread_chat_count)
+                    (m.participant_meta.len(), m.unread_chat_count)
                 };
                 sync_chat_recipient_dropdown(
                     &chat_recipient_dd_for_loop,
@@ -360,7 +432,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     .local_preview_hand_badge
                     .set_visible(p.hand_raised);
                 if reaction_changed {
-                    let cur = media.borrow().self_reaction_emoji(&local_name);
+                    let cur = media.borrow().self_reaction_emoji(&p.display_name);
                     if let Some(em) = cur {
                         ctx.meeting.local_preview_reaction_badge.set_text(&em);
                         ctx.meeting.local_preview_reaction_badge.set_visible(true);
@@ -535,7 +607,9 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     m.stop_screen_audio_async(&rt_for_media);
                     m.fake_screen_sharing = false;
                     m.stop_screenshare_pipelines_async(&rt_for_media);
-                    m.rdp_active = false;
+                    if !m.stage_is_whiteboard {
+                        m.rdp_active = false;
+                    }
                     let unfs = std::mem::replace(&mut m.auto_fullscreened_for_share, false);
                     (m.presenter_window.clone(), m.webrtc_cmd_tx.clone(), unfs)
                 };
@@ -604,6 +678,15 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     if let Some(ref mic) = m.webrtc_mic {
                         mic.set_muted(true);
                     }
+                    // SfB 2019 audio runs on `m.srtp_audio` (not `webrtc_mic`): mute SRTP audio
+                    // immediately on host force-mute and stop any mixed desktop audio so live mic
+                    // audio never keeps transmitting while the UI shows red "Muted".
+                    if let Some(ref mut srtp) = m.srtp_audio {
+                        srtp.set_muted(true);
+                        if m.screen_audio_active {
+                            m.stop_screen_audio_async(&rt_for_media);
+                        }
+                    }
                     // When a moderator force-mutes us on a single-audio-track
                     // `MixIntoMainAudio` backend (CMS), stop mixed screen audio
                     // rather than fighting the moderator with `SetMicMuted(false)`.
@@ -620,23 +703,11 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 set_dock_btn_state(
                     &mic_btn_for_media,
                     "microphone-disabled-symbolic",
-                    "Muted",
+                    &tr("dock.muted"),
                     DockStyle::Danger,
                 );
                 status_pill.set_tooltip_text(Some("Microphone muted by moderator"));
-                let toast_gen = reaction_gen_for_loop.get().wrapping_add(1);
-                reaction_gen_for_loop.set(toast_gen);
-                reaction_toast_for_loop.set_text("Microphone muted by host");
-                reaction_toast_for_loop.set_visible(true);
-                let toast_w = reaction_toast_for_loop.downgrade();
-                let gen_ref = Rc::clone(&reaction_gen_for_loop);
-                glib::timeout_add_seconds_local_once(4, move || {
-                    if gen_ref.get() == toast_gen
-                        && let Some(lbl) = toast_w.upgrade()
-                    {
-                        lbl.set_visible(false);
-                    }
-                });
+                ctx.show_toast("Microphone muted by host", 4);
             }
         }
         ConferenceEvent::ServerInfo {
@@ -866,17 +937,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     status_pill.set_tooltip_text(Some(&err));
                 }
                 // Surface non-reconnecting errors visibly via the stage toast banner
-                reaction_toast_for_loop.set_text(&format!("⚠ {err}"));
-                reaction_toast_for_loop.set_visible(true);
-                let seq = reaction_gen_for_loop.get().wrapping_add(1);
-                reaction_gen_for_loop.set(seq);
-                let tl = reaction_toast_for_loop.clone();
-                let tg = Rc::clone(&reaction_gen_for_loop);
-                glib::timeout_add_seconds_local_once(5, move || {
-                    if tg.get() == seq {
-                        tl.set_visible(false);
-                    }
-                });
+                ctx.show_toast(&format!("⚠ {err}"), 5);
             }
         }
         _ => {}

@@ -498,6 +498,9 @@ pub enum ConferenceEvent {
     PresentationCleared,
     PollUpdated(Option<ConferencePoll>),
     CapabilitiesChanged(Capabilities),
+    /// Authoritative protocol-level participant ID for the local user (prevents display-name
+    /// collisions when another attendee shares the same name or the server rewrites self name).
+    SelfParticipantId(String),
     LocalAudioMuted(bool),
     ServerInfo {
         detail: String,

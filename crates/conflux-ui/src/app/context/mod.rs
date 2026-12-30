@@ -33,6 +33,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::Mutex;
 
+pub(crate) type BreakoutCapsSnapshot = (bool, bool, bool, bool, bool);
+
 pub(crate) type SharerFrameSlot = Arc<
     Mutex<
         Option<(
@@ -101,6 +103,9 @@ pub(crate) struct AppContext {
     pub(crate) can_breakout_duration: Rc<Cell<bool>>,
     pub(crate) can_breakout_free_join: Rc<Cell<bool>>,
     pub(crate) can_breakout_broadcast: Rc<Cell<bool>>,
+    /// Main-room breakout capability snapshot preserved while inside a breakout room so promoted
+    /// breakout presenters gain whiteboard/polls/screenshare without losing main-room breakout UI.
+    pub(crate) main_room_breakout_caps: Rc<Cell<BreakoutCapsSnapshot>>,
     pub(crate) can_screenshare: Rc<Cell<bool>>,
     pub(crate) main_session_scope: Rc<RefCell<Option<(String, String)>>>,
     pub(crate) active_slide_for_draw: Rc<RefCell<Option<conflux_core::PresentationSlide>>>,
@@ -309,16 +314,7 @@ impl AppContext {
         if !caps.whiteboard_draw {
             self.meeting.wb_draw_toggle_btn.set_active(false);
         }
-        let (wb_hidden, popped) = {
-            let m = self.media.borrow();
-            (m.hide_whiteboard, m.screen_popped_out)
-        };
-        self.meeting.whiteboard_draw_bar.set_visible(
-            caps.whiteboard_draw
-                && !wb_hidden
-                && !popped
-                && self.active_slide_for_draw.borrow().is_some(),
-        );
+        self.sync_whiteboard_toolbar_visibility();
         self.can_screenshare.set(caps.screenshare);
         if !caps.screenshare {
             let _ = self.stop_local_screen_share();
@@ -343,6 +339,15 @@ impl AppContext {
         self.can_breakout_duration.set(caps.breakout_duration);
         self.can_breakout_free_join.set(caps.breakout_free_join);
         self.can_breakout_broadcast.set(caps.breakout_broadcast);
+        if !self.in_breakout_mode.load(Ordering::SeqCst) {
+            self.main_room_breakout_caps.set((
+                caps.breakout_rooms,
+                caps.breakout_control,
+                caps.breakout_duration,
+                caps.breakout_free_join,
+                caps.breakout_broadcast,
+            ));
+        }
         self.sync_breakout_phase_visibility();
         self.meeting.polls_dock_btn.set_visible(caps.polls);
         self.meeting
@@ -365,16 +370,21 @@ impl AppContext {
             self.meeting.breakout_active_banner.set_visible(false);
         }
         if mod_changed {
-            let local_name = {
+            let (local_name, self_pid, muted_set, meta_snap) = {
                 let m = self.media.borrow();
                 let n = m.local_display_name.trim();
-                if n.is_empty() {
+                let ln = if n.is_empty() {
                     self.prejoin.name_entry.text().trim().to_string()
                 } else {
                     n.to_string()
-                }
+                };
+                (
+                    ln,
+                    m.self_participant_id.clone(),
+                    m.muted_participants.clone(),
+                    m.participant_meta.clone(),
+                )
             };
-            let meta_snap = self.media.borrow().participant_meta.clone();
             let mut child = self.meeting.participants_list.first_child();
             while let Some(w) = child {
                 let next = w.next_sibling();
@@ -382,16 +392,24 @@ impl AppContext {
                 if let Some((dname, status_lbl, in_lobby)) = meta_snap.get(&pid)
                     && let Ok(lbr) = w.clone().downcast::<gtk4::ListBoxRow>()
                 {
-                    let rw = crate::chat::make_participant_row(dname, status_lbl);
-                    if caps.moderator_controls && !dname.trim().eq_ignore_ascii_case(&local_name) {
+                    let is_muted = muted_set.contains(&pid);
+                    let is_self_row = self_pid.as_deref().map_or_else(
+                        || dname.trim().eq_ignore_ascii_case(&local_name),
+                        |sid| sid == pid.as_str(),
+                    );
+                    let rw =
+                        crate::chat::make_participant_row_with_mute(dname, status_lbl, is_muted);
+                    if caps.moderator_controls && !is_self_row {
                         attach_moderator_menu(
                             &rw,
                             &pid,
                             *in_lobby,
+                            is_muted,
                             caps.assign_presenter,
                             &self.active_backend,
                             &self.rt,
                             &self.ui_tx,
+                            &self.session_gen,
                         );
                     }
                     lbr.set_child(Some(&rw));
@@ -481,6 +499,10 @@ impl AppContext {
         );
         self.meeting.breakouts_dock_btn.remove_css_class("active");
         self.meeting.polls_dock_btn.remove_css_class("active");
+        self.meeting.more_btn.remove_css_class("dock-btn-unread");
+        self.meeting.chat_new_msgs_btn.set_visible(false);
+        self.main_room_breakout_caps
+            .set((false, false, false, false, false));
         self.header.show_sidebar_check.set_active(false);
         self.meeting.wb_draw_toggle_btn.set_active(false);
         self.meeting.whiteboard_draw_bar.set_visible(false);
@@ -818,7 +840,7 @@ impl AppContext {
                 let btn = gtk4::Button::builder()
                     .label(emoji)
                     .focus_on_click(false)
-                    .css_classes(["flat"])
+                    .css_classes(["flat", "reaction-emoji-btn"])
                     .build();
                 let backend_r = Arc::clone(&self.active_backend);
                 let tx_r = self.ui_tx.clone();

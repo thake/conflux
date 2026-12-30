@@ -365,5 +365,20 @@
   "view.opt_strip_left": "Strip Left",
   "view.enlarge_self": "Enlarge Self-View",
   "pip.enlarge_tooltip": "Enlarge self-view",
-  "pip.shrink_tooltip": "Shrink self-view"
+  "pip.shrink_tooltip": "Shrink self-view",
+  "people.search_placeholder": "Filter participants…",
+  "people.mute_all": "Mute All",
+  "people.mute_all_tooltip": "Mute all participants (except presenters)",
+  "people.mute_all_sent": "Muted all participants",
+  "breakouts.return_main": "Return to Main Room",
+  "breakouts.in_room": "In Room",
+  "breakouts.closed_toast": "Closing breakout rooms",
+  "breakouts.broadcast_sent": "Broadcast sent to breakout rooms",
+  "polls.vote_submitted": "Vote submitted",
+  "chat.to_label": "To:",
+  "chat.new_messages_single": "↓ New messages",
+  "chat.recipient_left": "Private recipient has left — select a new recipient before sending",
+  "dock.reactions_tooltip": "Send Reaction",
+  "stage.popout_nothing_shared": "No shared screen or whiteboard to pop out",
+  "media.camera_failed": "Camera unavailable: {err}"
 }

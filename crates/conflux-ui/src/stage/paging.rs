@@ -180,9 +180,9 @@ pub(crate) fn page_size_for_mode_and_strip(
     )
 }
 
-/// Computes the dynamic page capacity for remote video tiles under `mode`, reserving 1 slot for
-/// `rdp_inline` (shared screen / whiteboard) and 1 slot for `dock_self` (docked enlarged
-/// self-view tile) so total visible tiles per page strictly respect `max_videos_per_page`.
+/// Computes the dynamic page capacity for remote video tiles under `mode`, reserving slots for
+/// spotlight tiles / `rdp_inline` and `dock_self` (docked enlarged self-view tile) so total
+/// visible tiles per page strictly respect `max_videos_per_page`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn page_size_for_mode_and_strip_with_self(
     mode: LayoutMode,
@@ -194,17 +194,44 @@ pub(crate) fn page_size_for_mode_and_strip_with_self(
     horizontal_strip_h: i32,
     right_strip_w: i32,
 ) -> usize {
+    page_size_for_mode_and_strip_with_self_and_spotlight(
+        mode,
+        rdp_inline,
+        dock_self,
+        1,
+        stage_w,
+        stage_h,
+        max_videos_per_page,
+        horizontal_strip_h,
+        right_strip_w,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn page_size_for_mode_and_strip_with_self_and_spotlight(
+    mode: LayoutMode,
+    rdp_inline: bool,
+    dock_self: bool,
+    spotlight_slots: usize,
+    stage_w: u32,
+    stage_h: u32,
+    max_videos_per_page: usize,
+    horizontal_strip_h: i32,
+    right_strip_w: i32,
+) -> usize {
     let max_v = max_videos_per_page.clamp(MIN_VIDEOS_PER_PAGE, MAX_VIDEOS_PER_PAGE);
     let self_slot = usize::from(dock_self);
+    let spot_reserved = spotlight_slots.max(1);
     match mode {
         LayoutMode::Gallery => {
             let reserved = usize::from(rdp_inline) + self_slot;
             max_v.saturating_sub(reserved).max(1)
         }
         LayoutMode::Speaker | LayoutMode::TopStrip => {
-            // Reserve 1 slot for the spotlight video (and 1 when enlarged self-view is docked
-            // in the strip) so total visible video tiles stay within `max_videos_per_page`.
-            let strip_max = max_v.saturating_sub(1 + self_slot).max(1);
+            // Reserve `spot_reserved` slots for pinned/spotlight video(s) (and 1 when enlarged
+            // self-view is docked in the strip) so total visible video tiles stay within
+            // `max_videos_per_page`.
+            let strip_max = max_v.saturating_sub(spot_reserved + self_slot).max(1);
             let (tile_w, _) = horizontal_strip_tile_size(horizontal_strip_h);
             if stage_w == 0 {
                 let default_w = horizontal_strip_tile_size(DEFAULT_HORIZONTAL_STRIP_HEIGHT).0;
@@ -221,7 +248,7 @@ pub(crate) fn page_size_for_mode_and_strip_with_self(
             fit.saturating_sub(self_slot).clamp(1, strip_max)
         }
         LayoutMode::SideBySide | LayoutMode::StripLeft => {
-            let strip_max = max_v.saturating_sub(1 + self_slot).max(1);
+            let strip_max = max_v.saturating_sub(spot_reserved + self_slot).max(1);
             let (_, tile_h) = vertical_strip_tile_size(right_strip_w);
             if stage_h == 0 {
                 let default_h = vertical_strip_tile_size(DEFAULT_RIGHT_STRIP_WIDTH).1;

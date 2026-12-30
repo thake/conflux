@@ -261,7 +261,18 @@ impl MeetingClient {
                                     active.enable_audience_mute_lock_url = Some(ml);
                                 }
                                 if let Some(lp) = batch.discovered_local_participant_href {
-                                    active.local_participant_href = Some(lp);
+                                    active.local_participant_href = Some(lp.clone());
+                                    let existing_role = {
+                                        let g = participants.read().await;
+                                        g.iter()
+                                            .find(|x| x.id == lp)
+                                            .map(|x| x.role)
+                                            .unwrap_or(ParticipantRole::Attendee)
+                                    };
+                                    let _ = events_tx.send(MeetingEvent::LocalParticipantUpdated {
+                                        participant_id: lp,
+                                        role: existing_role,
+                                    });
                                 }
                                 if let Some(aav) = batch.discovered_add_audio_video_url {
                                     info!(add_audio_video_url = %aav, "Conference addAudioVideo endpoint ready");
@@ -316,8 +327,23 @@ impl MeetingClient {
                                         if changed {
                                             let updated = existing.clone();
                                             drop(guard);
-                                            let _ = events_tx
-                                                .send(MeetingEvent::ParticipantUpdated(updated));
+                                            let _ = events_tx.send(
+                                                MeetingEvent::ParticipantUpdated(updated.clone()),
+                                            );
+                                            if session
+                                                .read()
+                                                .await
+                                                .as_ref()
+                                                .and_then(|s| s.local_participant_href.as_deref())
+                                                == Some(updated.id.as_str())
+                                            {
+                                                let _ = events_tx.send(
+                                                    MeetingEvent::LocalParticipantUpdated {
+                                                        participant_id: updated.id,
+                                                        role: updated.role,
+                                                    },
+                                                );
+                                            }
                                         }
                                     } else {
                                         let needs_resolve =
@@ -327,6 +353,20 @@ impl MeetingClient {
                                         let resolve_lobby = p.in_lobby;
                                         guard.push(p.clone());
                                         drop(guard);
+                                        if session
+                                            .read()
+                                            .await
+                                            .as_ref()
+                                            .and_then(|s| s.local_participant_href.as_deref())
+                                            == Some(resolve_pid.as_str())
+                                        {
+                                            let _ = events_tx.send(
+                                                MeetingEvent::LocalParticipantUpdated {
+                                                    participant_id: resolve_pid.clone(),
+                                                    role: resolve_role,
+                                                },
+                                            );
+                                        }
                                         if needs_resolve
                                             && let Some(url) =
                                                 crate::ucwa::resolve_href(&origin, &resolve_pid)
@@ -392,6 +432,8 @@ impl MeetingClient {
                                     }
                                 }
                                 MeetingEvent::ParticipantUpdated(p) => {
+                                    let pid = p.id.clone();
+                                    let prole = p.role;
                                     let mut guard = participants.write().await;
                                     if let Some(existing) = guard.iter_mut().find(|x| x.id == p.id)
                                     {
@@ -399,7 +441,21 @@ impl MeetingClient {
                                     } else {
                                         guard.push(p.clone());
                                     }
+                                    drop(guard);
                                     let _ = events_tx.send(ev);
+                                    if session
+                                        .read()
+                                        .await
+                                        .as_ref()
+                                        .and_then(|s| s.local_participant_href.as_deref())
+                                        == Some(pid.as_str())
+                                    {
+                                        let _ =
+                                            events_tx.send(MeetingEvent::LocalParticipantUpdated {
+                                                participant_id: pid,
+                                                role: prole,
+                                            });
+                                    }
                                 }
                                 MeetingEvent::ParticipantAudioChanged {
                                     participant_id,

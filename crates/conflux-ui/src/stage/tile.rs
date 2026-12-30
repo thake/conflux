@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 /// Builds a bottom-left `"name-pill"` overlay showing an inline red crossed-mic icon to the left
 /// of `label` when `is_muted` is true (zero clutter when unmuted).
-pub(super) fn make_name_pill(
+pub(crate) fn make_name_pill(
     label: &str,
     is_muted: bool,
     margin: i32,

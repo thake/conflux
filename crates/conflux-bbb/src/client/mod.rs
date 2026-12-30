@@ -149,7 +149,12 @@ impl BbbClient {
     /// Returns a snapshot of the current participant roster for UI restoration (e.g. returning from breakout rooms).
     pub async fn participants(&self) -> Vec<BbbParticipant> {
         let s = self.shared.read().await;
-        let mut list: Vec<BbbParticipant> = s.participants.values().cloned().collect();
+        let mut list: Vec<BbbParticipant> = s
+            .participants
+            .values()
+            .chain(s.lobby_guests.values())
+            .cloned()
+            .collect();
         list.sort_by_key(|a| a.display_name.to_lowercase());
         list
     }

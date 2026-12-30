@@ -20,13 +20,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, broadcast};
 
 pub fn livekit_capabilities() -> Capabilities {
+    livekit_capabilities_for_permissions(true, true)
+}
+
+pub fn livekit_capabilities_for_permissions(
+    can_publish: bool,
+    can_publish_data: bool,
+) -> Capabilities {
     Capabilities {
-        audio: true,
-        video: true,
-        screenshare: true,
-        share_screen_audio: true,
-        chat: true,
-        private_chat: true,
+        audio: can_publish,
+        video: can_publish,
+        screenshare: can_publish,
+        share_screen_audio: can_publish,
+        chat: can_publish_data,
+        private_chat: can_publish_data,
         typing_indicator: false,
         breakout_rooms: false,
         breakout_control: false,
@@ -75,6 +82,8 @@ pub struct LiveKitBackend {
     session: Arc<Mutex<Option<Arc<LiveKitSession>>>>,
     participants: Arc<Mutex<HashMap<String, ConferenceParticipant>>>,
     sid_to_identity: Arc<Mutex<HashMap<String, String>>>,
+    local_display_name: Arc<std::sync::Mutex<String>>,
+    caps: Arc<std::sync::Mutex<Capabilities>>,
     events_tx: broadcast::Sender<ConferenceEvent>,
     event_task: Option<tokio::task::JoinHandle<()>>,
     media_tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
@@ -95,6 +104,8 @@ impl LiveKitBackend {
             session: Arc::new(Mutex::new(None)),
             participants: Arc::new(Mutex::new(HashMap::new())),
             sid_to_identity: Arc::new(Mutex::new(HashMap::new())),
+            local_display_name: Arc::new(std::sync::Mutex::new(String::new())),
+            caps: Arc::new(std::sync::Mutex::new(livekit_capabilities())),
             events_tx,
             event_task: None,
             media_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -174,7 +185,10 @@ impl MeetingBackend for LiveKitBackend {
     }
 
     fn capabilities(&self) -> Capabilities {
-        livekit_capabilities()
+        self.caps
+            .lock()
+            .map(|g| *g)
+            .unwrap_or_else(|_| livekit_capabilities())
     }
 
     fn subscribe(&self) -> broadcast::Receiver<ConferenceEvent> {
@@ -229,12 +243,38 @@ impl MeetingBackend for LiveKitBackend {
         let mut lk_rx = session.client.subscribe();
         let mut lk_data_rx = session.subscribe_data();
 
+        let mut effective_name = session.join_info.local_name.trim().to_string();
         if session.join_info.can_update_own_metadata
             && !display_name.trim().is_empty()
-            && display_name.trim() != session.join_info.local_name.trim()
+            && display_name.trim() != effective_name
+            && session
+                .client
+                .update_name(display_name.trim())
+                .await
+                .is_ok()
         {
-            let _ = session.client.update_name(display_name.trim()).await;
+            effective_name = display_name.trim().to_string();
         }
+        if effective_name.is_empty() {
+            effective_name = if !session.join_info.local_identity.trim().is_empty() {
+                session.join_info.local_identity.clone()
+            } else {
+                "You".to_string()
+            };
+        }
+        if let Ok(mut g) = self.local_display_name.lock() {
+            *g = effective_name;
+        }
+        let resolved_caps = livekit_capabilities_for_permissions(
+            session.join_info.can_publish,
+            session.join_info.can_publish_data,
+        );
+        if let Ok(mut g) = self.caps.lock() {
+            *g = resolved_caps;
+        }
+        let _ = self
+            .events_tx
+            .send(ConferenceEvent::CapabilitiesChanged(resolved_caps));
 
         {
             let mut roster = self.participants.lock().await;
@@ -518,13 +558,21 @@ impl MeetingBackend for LiveKitBackend {
             .clone()
             .ok_or_else(|| CoreError::Media("Not connected to a LiveKit room".into()))?;
         let id = session.send_chat_message(trimmed).await?;
-        let self_name = if !session.join_info.local_name.trim().is_empty() {
-            session.join_info.local_name.clone()
-        } else if !session.join_info.local_identity.trim().is_empty() {
-            session.join_info.local_identity.clone()
-        } else {
-            "You".to_string()
-        };
+        let self_name = self
+            .local_display_name
+            .lock()
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.clone())
+            .unwrap_or_else(|| {
+                if !session.join_info.local_name.trim().is_empty() {
+                    session.join_info.local_name.clone()
+                } else if !session.join_info.local_identity.trim().is_empty() {
+                    session.join_info.local_identity.clone()
+                } else {
+                    "You".to_string()
+                }
+            });
         let _ = self.events_tx.send(ConferenceEvent::ChatReceived(
             crate::protocol::ConferenceChatMessage {
                 id,

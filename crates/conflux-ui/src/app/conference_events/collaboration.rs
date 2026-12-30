@@ -8,7 +8,6 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
     let breakout_banner_for_loop = ctx.meeting.breakout_active_banner.clone();
     let breakout_label_for_loop = ctx.meeting.breakout_active_label.clone();
     let breakouts_list_for_loop = ctx.meeting.breakouts_list.clone();
-    let can_wb_draw_for_loop = Rc::clone(&ctx.can_whiteboard_draw);
     let chat_list = ctx.meeting.chat_list.clone();
     let chat_scroll_for_loop = ctx.meeting.chat_scroll.clone();
     let current_poll_id_for_loop = Rc::clone(&ctx.current_poll_id);
@@ -41,7 +40,6 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
     let tx_for_media = ctx.ui_tx.clone();
     let typing_label_for_loop = ctx.meeting.typing_label.clone();
     let video_picture = ctx.meeting.video_picture.clone();
-    let wb_draw_bar_for_loop = ctx.meeting.whiteboard_draw_bar.clone();
     let wb_draw_toggle_for_loop = ctx.meeting.wb_draw_toggle_btn.clone();
     let window_for_loop = ctx.window.clone();
     match ev {
@@ -76,6 +74,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
             );
             let appended_row = chat_list.last_child();
             if should_autoscroll {
+                ctx.meeting.chat_new_msgs_btn.set_visible(false);
                 let scroll_c = chat_scroll_for_loop.clone();
                 glib::idle_add_local_once(move || {
                     let adj = scroll_c.vadjustment();
@@ -95,6 +94,8 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                         adj.set_value((adj.upper() - adj.page_size()).max(0.0));
                     });
                 });
+            } else if chat_visible && !is_self {
+                ctx.meeting.chat_new_msgs_btn.set_visible(true);
             }
             let (count, unread) = {
                 let mut m = media.borrow_mut();
@@ -119,7 +120,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                         pw.sync_control_states(&m);
                     }
                 }
-                (m.roster_participants.len(), m.unread_chat_count)
+                (m.participant_meta.len(), m.unread_chat_count)
             };
             if !chat.is_self && !chat_visible {
                 let tab = sidebar_stack_for_loop
@@ -190,6 +191,13 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     &layout_btn_for_loop,
                 );
             }
+            // Mirror transient reaction in the People list row status label.
+            refresh_participant_row_reaction(
+                &ctx.meeting.participants_list,
+                &media.borrow(),
+                &participant_id,
+                &participant_name,
+            );
 
             let toast_gen = reaction_gen_for_loop.get().wrapping_add(1);
             reaction_gen_for_loop.set(toast_gen);
@@ -240,11 +248,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
             }
             *active_slide_for_loop.borrow_mut() = Some(slide.clone());
             crate::app::presentation_controls::sync_presentation_toolbar(ctx, &slide);
-            let (wb_hidden, popped) = {
-                let m = media.borrow();
-                (m.hide_whiteboard, m.screen_popped_out)
-            };
-            wb_draw_bar_for_loop.set_visible(can_wb_draw_for_loop.get() && !wb_hidden && !popped);
+            ctx.sync_whiteboard_toolbar_visibility();
             // Latest-only coalescing so rapid whiteboard drag strokes never pile up
             // redundant 3.68 MB Cairo rasterizations on the GTK main thread.
             *latest_presentation.borrow_mut() = Some(slide);
@@ -271,11 +275,24 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                         return;
                     }
                     if let Some(tex) = render_presentation_slide_texture(&slide) {
+                        // Never overwrite an active non-whiteboard RDP/VbSS screen share with
+                        // background presentation updates; the slide remains cached in
+                        // `active_slide_for_draw` for when sharing ends.
+                        let active_non_wb_rdp = {
+                            let m = media_p.borrow();
+                            m.rdp_active && !m.stage_is_whiteboard
+                        };
+                        if active_non_wb_rdp {
+                            return;
+                        }
                         video_pic_p.set_paintable(Some(&tex));
                         let needs_rebuild = {
                             let mut m = media_p.borrow_mut();
                             let was_wb = m.rdp_active && m.stage_is_whiteboard;
-                            let new_res = Some((slide.width as u32, slide.height as u32));
+                            let new_res = Some((
+                                crate::presentation::WHITEBOARD_TEX_W as u32,
+                                crate::presentation::WHITEBOARD_TEX_H as u32,
+                            ));
                             let res_changed = m.rdp_resolution != new_res;
                             m.rdp_active = true;
                             m.stage_is_whiteboard = true;
@@ -307,7 +324,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
             *active_slide_for_loop.borrow_mut() = None;
             crate::app::presentation_controls::reset_presentation_toolbar(ctx);
             wb_draw_toggle_for_loop.set_active(false);
-            wb_draw_bar_for_loop.set_visible(false);
+            ctx.sync_whiteboard_toolbar_visibility();
             *latest_presentation.borrow_mut() = None;
             clear_slide_pixbuf_cache();
             video_picture.set_paintable(None::<&gdk::Paintable>);
@@ -371,7 +388,9 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     info_col.set_hexpand(true);
                     let title = Label::builder()
                         .label(&room.name)
+                        .tooltip_text(&room.name)
                         .xalign(0.0)
+                        .ellipsize(gtk4::pango::EllipsizeMode::End)
                         .css_classes(["heading"])
                         .build();
                     let rem_secs = room
@@ -379,10 +398,12 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                         .or_else(|| (room.duration_secs > 0).then_some(room.duration_secs));
                     let deadline =
                         rem_secs.map(|s| now + std::time::Duration::from_secs(u64::from(s)));
-                    if first_deadline.is_none()
-                        || media.borrow().breakout_active_name.as_deref()
-                            == Some(room.name.as_str())
-                    {
+                    let is_current_room = media
+                        .borrow()
+                        .breakout_active_name
+                        .as_deref()
+                        .is_some_and(|active| active.eq_ignore_ascii_case(&room.name));
+                    if first_deadline.is_none() || is_current_room {
                         first_deadline = deadline;
                     }
                     let meta_text = super::super::breakout_templates::format_breakout_room_meta(
@@ -393,6 +414,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     let meta = Label::builder()
                         .label(meta_text)
                         .xalign(0.0)
+                        .ellipsize(gtk4::pango::EllipsizeMode::End)
                         .css_classes(["dim-label", "chat-time"])
                         .build();
                     timer_entries.push(BreakoutTimerEntry {
@@ -420,7 +442,15 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                         );
                     }
 
-                    let join_br_btn = Button::with_label(&tr("breakouts.join"));
+                    let join_br_btn = Button::builder()
+                        .label(if is_current_room {
+                            tr("breakouts.in_room")
+                        } else {
+                            tr("breakouts.join")
+                        })
+                        .sensitive(!is_current_room)
+                        .valign(gtk4::Align::Center)
+                        .build();
                     let rid = room.id.clone();
                     let br_slot = Arc::clone(&active_breakouts_for_loop);
                     let br_gen_click = Arc::clone(&session_gen_for_loop);
@@ -489,9 +519,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                 }
                 let mut m = media.borrow_mut();
                 m.breakout_timers = timer_entries;
-                if first_deadline.is_some() {
-                    m.breakout_active_deadline = first_deadline;
-                }
+                m.breakout_active_deadline = first_deadline;
             }
             super::super::breakout_templates::rebuild_breakout_room_name_rows(ctx);
             super::super::breakout_assign::rebuild_breakout_assignment_panel(ctx);
@@ -502,12 +530,23 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
             ..
         } => {
             if stack.visible_child_name().as_deref() == Some("meeting") {
-                if let Some(url) = join_url {
-                    super::super::breakouts::handle_switch_to_breakout_room(ctx, room_name, url);
-                } else if ctx
+                let in_br = ctx
                     .in_breakout_mode
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                {
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                let main_url_norm = ctx
+                    .active_conference_url
+                    .borrow()
+                    .as_deref()
+                    .map(|u| u.trim().trim_end_matches('/').to_ascii_lowercase());
+                let targets_main = join_url.as_deref().is_some_and(|u| {
+                    let norm = u.trim().trim_end_matches('/').to_ascii_lowercase();
+                    main_url_norm
+                        .as_deref()
+                        .is_some_and(|m| !m.is_empty() && norm == m)
+                });
+                if let Some(url) = join_url.filter(|_| !targets_main) {
+                    super::super::breakouts::handle_switch_to_breakout_room(ctx, room_name, url);
+                } else if in_br {
                     super::super::breakouts::handle_return_to_main_room(ctx);
                 }
             }
@@ -574,8 +613,15 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     } else {
                         opt.key.clone()
                     };
-                    let vote_btn = Button::builder()
+                    let vote_lbl = Label::builder()
                         .label(&btn_lbl)
+                        .wrap(true)
+                        .wrap_mode(gtk4::pango::WrapMode::WordChar)
+                        .xalign(0.0)
+                        .hexpand(true)
+                        .build();
+                    let vote_btn = Button::builder()
+                        .child(&vote_lbl)
                         .sensitive(!poll.ended)
                         .hexpand(true)
                         .build();
@@ -585,22 +631,35 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     let rt_p = Arc::clone(&rt_for_media);
                     let tx_p = tx_for_media.clone();
                     let vote_sgen = Arc::clone(&session_gen_for_loop);
-                    vote_btn.connect_clicked(move |_| {
+                    let opt_box_c = poll_options_for_loop.clone();
+                    let vote_lbl_c = vote_lbl.clone();
+                    let raw_lbl = btn_lbl.clone();
+                    vote_btn.connect_clicked(move |btn| {
+                        // Immediate local selection feedback even before results are published.
+                        let mut c = opt_box_c.first_child();
+                        while let Some(w) = c {
+                            w.remove_css_class("suggested-action");
+                            c = w.next_sibling();
+                        }
+                        btn.add_css_class("suggested-action");
+                        vote_lbl_c.set_text(&format!("✓ {raw_lbl}"));
                         let pid = pid.clone();
                         let polls_slot = Arc::clone(&polls_slot);
                         let tx_p = tx_p.clone();
                         let sgen = vote_sgen.load(std::sync::atomic::Ordering::SeqCst);
                         rt_p.spawn(async move {
-                            if let Some(ctrl) = polls_slot.lock().await.clone()
-                                && let Err(e) = ctrl.vote(&pid, vec![oid]).await
-                            {
-                                error!(error = %e, "Failed to submit poll vote");
+                            if let Some(ctrl) = polls_slot.lock().await.clone() {
+                                let msg = match ctrl.vote(&pid, vec![oid]).await {
+                                    Ok(()) => UiMsg::ActionStatusToast(tr("polls.vote_submitted")),
+                                    Err(e) => {
+                                        error!(error = %e, "Failed to submit poll vote");
+                                        UiMsg::ActionErrorToast(format!("Poll vote failed: {e}"))
+                                    }
+                                };
                                 let _ = tx_p
                                     .send(UiMsg::SessionScoped {
                                         session_gen: sgen,
-                                        msg: Box::new(UiMsg::ActionErrorToast(format!(
-                                            "Poll vote failed: {e}"
-                                        ))),
+                                        msg: Box::new(msg),
                                     })
                                     .await;
                             }
@@ -612,19 +671,22 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     && sidebar_stack_for_loop.visible_child_name().as_deref() == Some("polls");
                 if !poll.ended && !on_polls && is_new_poll {
                     media.borrow_mut().has_unread_poll = true;
+                    ctx.meeting.more_btn.add_css_class("dock-btn-unread");
+                    ctx.show_toast(&format!("{}: {q}", tr("dock.polls")), 6);
                     set_dock_btn_state(
                         &polls_dock_for_loop,
                         "view-list-symbolic",
-                        "Polls •",
+                        &format!("{} •", tr("dock.polls")),
                         DockStyle::Unread,
                     );
                 } else if poll.ended {
                     media.borrow_mut().has_unread_poll = false;
+                    ctx.meeting.more_btn.remove_css_class("dock-btn-unread");
                     if !on_polls {
                         set_dock_btn_state(
                             &polls_dock_for_loop,
                             "view-list-symbolic",
-                            "Polls",
+                            &tr("dock.polls"),
                             DockStyle::Normal,
                         );
                     }
@@ -632,6 +694,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
             } else {
                 *current_poll_id_for_loop.borrow_mut() = None;
                 media.borrow_mut().has_unread_poll = false;
+                ctx.meeting.more_btn.remove_css_class("dock-btn-unread");
                 poll_publish_for_loop.set_sensitive(false);
                 poll_cancel_for_loop.set_sensitive(false);
                 poll_question_for_loop.set_text(&tr("polls.no_active"));
@@ -641,7 +704,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                 set_dock_btn_state(
                     &polls_dock_for_loop,
                     "view-list-symbolic",
-                    "Polls",
+                    &tr("dock.polls"),
                     if on_polls {
                         DockStyle::Active
                     } else {
@@ -656,5 +719,42 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
             super::super::breakout_assign::rebuild_breakout_assignment_panel(ctx);
         }
         _ => {}
+    }
+}
+
+/// Refreshes the status subtitle of a matching People list row so transient reactions appear
+/// and clear in sync with stage tiles.
+pub(crate) fn refresh_participant_row_reaction(
+    participants_list: &gtk4::ListBox,
+    m: &crate::state::MediaState,
+    participant_id: &str,
+    participant_name: &str,
+) {
+    let mut child = participants_list.first_child();
+    while let Some(w) = child {
+        let next = w.next_sibling();
+        if let Ok(lbr) = w.clone().downcast::<gtk4::ListBoxRow>() {
+            let pid = lbr.widget_name();
+            let meta = m.participant_meta.get(pid.as_str());
+            let matches = (!participant_id.is_empty() && pid.as_str() == participant_id)
+                || meta.is_some_and(|(n, _, _)| n.eq_ignore_ascii_case(participant_name));
+            if matches
+                && let Some((dname, base_status, _)) = meta
+                && let Some(row_box) = lbr.child().and_downcast::<GtkBox>()
+                && let Some(text_col) = row_box
+                    .first_child()
+                    .and_then(|c| c.next_sibling())
+                    .and_downcast::<GtkBox>()
+                && let Some(sub_lbl) = text_col.last_child().and_downcast::<Label>()
+            {
+                let rx = m.reaction_for_participant(pid.as_str(), dname);
+                let combined = match rx {
+                    Some(em) if !base_status.contains(em) => format!("{base_status} · {em}"),
+                    _ => base_status.clone(),
+                };
+                sub_lbl.set_text(&combined);
+            }
+        }
+        child = next;
     }
 }

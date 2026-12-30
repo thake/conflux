@@ -53,6 +53,11 @@ pub enum MeetingEvent {
     ParticipantLeft {
         participant_id: String,
     },
+    /// Authoritative local participant href and conference role discovered from UCWA events.
+    LocalParticipantUpdated {
+        participant_id: String,
+        role: ParticipantRole,
+    },
     ParticipantVideoChanged {
         participant_id: String,
         display_name: Option<String>,

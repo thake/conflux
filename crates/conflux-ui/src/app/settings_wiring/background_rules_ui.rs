@@ -6,7 +6,7 @@ use crate::app::background_rules::{
 };
 use crate::app::context::AppContext;
 use crate::config::BackgroundRuleScope;
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_fmt};
 use conflux_media::{
     BackgroundEffect, BackgroundPreset, validate_background_image, validate_background_video,
 };
@@ -215,23 +215,29 @@ pub(crate) fn rebuild_bg_rules_list(ctx: &Rc<AppContext>) {
                 .build(),
         );
 
+        let up_tip = tr("settings.bg_rule_move_up");
         let up_btn = Button::builder()
             .icon_name("go-up-symbolic")
-            .tooltip_text(tr("settings.bg_rule_move_up"))
+            .tooltip_text(&up_tip)
             .sensitive(idx > 0)
             .valign(gtk4::Align::Center)
             .build();
+        up_btn.update_property(&[gtk4::accessible::Property::Label(&up_tip)]);
+        let down_tip = tr("settings.bg_rule_move_down");
         let down_btn = Button::builder()
             .icon_name("go-down-symbolic")
-            .tooltip_text(tr("settings.bg_rule_move_down"))
+            .tooltip_text(&down_tip)
             .sensitive(idx + 1 < total)
             .valign(gtk4::Align::Center)
             .build();
+        down_btn.update_property(&[gtk4::accessible::Property::Label(&down_tip)]);
+        let del_tip = tr("settings.bg_rule_delete");
         let del_btn = Button::builder()
             .icon_name("user-trash-symbolic")
-            .tooltip_text(tr("settings.bg_rule_delete"))
+            .tooltip_text(&del_tip)
             .valign(gtk4::Align::Center)
             .build();
+        del_btn.update_property(&[gtk4::accessible::Property::Label(&del_tip)]);
 
         {
             let ctx_c = Rc::clone(ctx);
@@ -349,31 +355,55 @@ pub(crate) fn wire_bg_rules_ui(ctx: &Rc<AppContext>) {
                 ctx_c.window.clone().upcast()
             };
             dialog.open(Some(&parent_win), gio::Cancellable::NONE, move |res| {
+                let mut validation_err: Option<String> = None;
                 let valid = if let Ok(file) = res
                     && let Some(path) = file.path()
                 {
-                    let ok = if is_video {
-                        validate_background_video(&path).is_ok()
+                    let check = if is_video {
+                        validate_background_video(&path)
                     } else {
-                        validate_background_image(&path).is_ok()
+                        validate_background_image(&path)
                     };
-                    if ok {
-                        let fname = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(if is_video { "video" } else { "image" })
-                            .to_string();
-                        *ctx_cb.settings.bg_rules.pending_custom_image.borrow_mut() = Some(path);
-                        ctx_cb.settings.bg_rules.custom_path_lbl.set_text(&fname);
-                        ctx_cb.settings.bg_rules.custom_path_lbl.set_visible(true);
-                        true
-                    } else {
-                        false
+                    match check {
+                        Ok(_) => {
+                            let fname = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(if is_video { "video" } else { "image" })
+                                .to_string();
+                            *ctx_cb.settings.bg_rules.pending_custom_image.borrow_mut() =
+                                Some(path);
+                            ctx_cb
+                                .settings
+                                .bg_rules
+                                .custom_path_lbl
+                                .remove_css_class("error");
+                            ctx_cb.settings.bg_rules.custom_path_lbl.set_text(&fname);
+                            ctx_cb.settings.bg_rules.custom_path_lbl.set_visible(true);
+                            true
+                        }
+                        Err(e) => {
+                            let key = if is_video {
+                                "settings.bg_invalid_video"
+                            } else {
+                                "settings.bg_invalid_image"
+                            };
+                            validation_err = Some(tr_fmt(key, &[("err", &e)]));
+                            false
+                        }
                     }
                 } else {
                     false
                 };
-                if !valid
+                if let Some(err_msg) = validation_err {
+                    ctx_cb
+                        .settings
+                        .bg_rules
+                        .custom_path_lbl
+                        .add_css_class("error");
+                    ctx_cb.settings.bg_rules.custom_path_lbl.set_text(&err_msg);
+                    ctx_cb.settings.bg_rules.custom_path_lbl.set_visible(true);
+                } else if !valid
                     && ctx_cb
                         .settings
                         .bg_rules

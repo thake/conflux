@@ -327,10 +327,11 @@ pub(crate) fn rebuild_breakout_assignment_panel(ctx: &Rc<AppContext>) {
             let sgen_ref = Arc::clone(&ctx.session_gen);
             let tids = Rc::clone(&target_ids);
             let uid_c = uid.clone();
-            let prev_idx = std::cell::Cell::new(cur_idx);
+            let prev_idx = Rc::new(std::cell::Cell::new(cur_idx));
             dd.connect_selected_notify(move |d| {
                 let sel = d.selected();
-                if sel == prev_idx.get() {
+                let old_idx = prev_idx.get();
+                if sel == old_idx {
                     return;
                 }
                 prev_idx.set(sel);
@@ -341,10 +342,15 @@ pub(crate) fn rebuild_breakout_assignment_panel(ctx: &Rc<AppContext>) {
                 let tx_err = tx_err.clone();
                 let sgen = sgen_ref.load(std::sync::atomic::Ordering::SeqCst);
                 let uid_bg = uid_c.clone();
+                let dd_w = d.downgrade();
+                let prev_c = Rc::clone(&prev_idx);
+                let (res_tx, res_rx) = tokio::sync::oneshot::channel::<bool>();
                 rt_c.spawn(async move {
+                    let mut ok = true;
                     if let Some(ctrl) = br_slot.lock().await.clone()
                         && let Err(e) = ctrl.move_participant(&uid_bg, &target_id).await
                     {
+                        ok = false;
                         error!(error = %e, user_id = %uid_bg, target_room = %target_id, "Failed to move breakout attendee");
                         let _ = tx_err
                             .send(UiMsg::SessionScoped {
@@ -355,6 +361,15 @@ pub(crate) fn rebuild_breakout_assignment_panel(ctx: &Rc<AppContext>) {
                                 ))),
                             })
                             .await;
+                    }
+                    let _ = res_tx.send(ok);
+                });
+                gtk4::glib::spawn_future_local(async move {
+                    if !res_rx.await.unwrap_or(true)
+                        && let Some(dd_rev) = dd_w.upgrade()
+                    {
+                        prev_c.set(old_idx);
+                        dd_rev.set_selected(old_idx);
                     }
                 });
             });

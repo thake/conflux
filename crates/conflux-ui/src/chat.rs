@@ -73,6 +73,10 @@ pub(crate) fn sync_drawer_ui(
 }
 
 pub(crate) fn make_participant_row(name: &str, role: &str) -> GtkBox {
+    make_participant_row_with_mute(name, role, false)
+}
+
+pub(crate) fn make_participant_row_with_mute(name: &str, role: &str, is_muted: bool) -> GtkBox {
     let row = GtkBox::builder()
         .orientation(Orientation::Horizontal)
         .spacing(10)
@@ -106,6 +110,16 @@ pub(crate) fn make_participant_row(name: &str, role: &str) -> GtkBox {
     info_col.append(&role_lbl);
     row.append(&avatar);
     row.append(&info_col);
+    if is_muted {
+        let mute_icon = gtk4::Image::builder()
+            .icon_name("microphone-disabled-symbolic")
+            .pixel_size(14)
+            .valign(gtk4::Align::Center)
+            .tooltip_text(crate::i18n::tr("dock.muted"))
+            .css_classes(["tile-mute-icon"])
+            .build();
+        row.append(&mute_icon);
+    }
     row
 }
 

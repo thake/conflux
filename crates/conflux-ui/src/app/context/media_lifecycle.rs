@@ -243,6 +243,7 @@ impl AppContext {
         }
         if let Ok(mon) = conflux_media::MicLevelMonitor::new_raw(m.selected_mic.as_deref()) {
             m.mic_monitor = Some(mon);
+            m.mic_monitor_is_auto_prejoin = true;
         }
     }
 
@@ -596,6 +597,81 @@ impl AppContext {
                 // Keep Conflux visible on the non-shared monitor without calling `present()`,
                 // avoiding raising Conflux over the shared application.
             }
+        }
+    }
+
+    /// Synchronizes whiteboard toolbar visibility, slide-dependent button states (keeping Upload
+    /// accessible even before a slide is loaded), and strip-aware margins so TopStrip/StripLeft
+    /// participant tiles are never obscured.
+    pub(crate) fn sync_whiteboard_toolbar_visibility(&self) {
+        let can_draw = self.can_whiteboard_draw.get();
+        let has_slide = self.active_slide_for_draw.borrow().is_some();
+        let (wb_hidden, popped, has_webrtc_ss, mode, h_strip, r_strip) = {
+            let m = self.media.borrow();
+            let has_ss = m
+                .remote_tiles
+                .iter()
+                .any(|t| crate::state::is_screen_share_tile(t.ssrc, &t.label));
+            (
+                m.hide_whiteboard,
+                m.screen_popped_out,
+                has_ss,
+                m.layout_mode,
+                m.horizontal_strip_height,
+                m.right_strip_width,
+            )
+        };
+        let in_meeting = self.stack.visible_child_name().as_deref() == Some("meeting");
+        let show_bar =
+            in_meeting && can_draw && has_slide && !wb_hidden && !popped && !has_webrtc_ss;
+        self.meeting.whiteboard_draw_bar.set_visible(show_bar);
+        self.meeting.wb_draw_toggle_btn.set_sensitive(has_slide);
+        self.meeting.wb_color_btn.set_sensitive(has_slide);
+        self.meeting.wb_clear_btn.set_sensitive(has_slide);
+        if !has_slide {
+            self.meeting.wb_draw_toggle_btn.set_active(false);
+        }
+        let (mt, ms) = match mode {
+            LayoutMode::TopStrip => (h_strip + 18, 14),
+            LayoutMode::StripLeft => (14, r_strip + 18),
+            _ => (14, 14),
+        };
+        self.meeting.whiteboard_draw_bar.set_margin_top(mt);
+        self.meeting.whiteboard_draw_bar.set_margin_start(ms);
+    }
+
+    /// Unified reset of active poll card, unread indicators (including `⋮` More button badge),
+    /// and optionally the poll composer rows/question across Lobby, Breakout, and Exit transitions.
+    pub(crate) fn reset_poll_ui(self: &Rc<Self>, clear_composer: bool) {
+        *self.current_poll_id.borrow_mut() = None;
+        self.media.borrow_mut().has_unread_poll = false;
+        self.meeting.more_btn.remove_css_class("dock-btn-unread");
+        self.meeting.poll_publish_btn.set_sensitive(false);
+        self.meeting.poll_cancel_btn.set_sensitive(false);
+        self.meeting
+            .poll_question_label
+            .set_text(&tr("polls.no_active"));
+        self.meeting
+            .poll_status_label
+            .set_text(&tr("polls.waiting_hint"));
+        while let Some(child) = self.meeting.poll_options_box.first_child() {
+            self.meeting.poll_options_box.remove(&child);
+        }
+        let on_polls = self.header.show_sidebar_check.is_active()
+            && self.meeting.sidebar_stack.visible_child_name().as_deref() == Some("polls");
+        set_dock_btn_state(
+            &self.meeting.polls_dock_btn,
+            "view-list-symbolic",
+            &tr("dock.polls"),
+            if on_polls {
+                DockStyle::Active
+            } else {
+                DockStyle::Normal
+            },
+        );
+        if clear_composer {
+            self.meeting.poll_question_entry.set_text("");
+            crate::app::polls_composer::reset_poll_composer_options(self);
         }
     }
 }

@@ -8,7 +8,7 @@ mod cards;
 mod layout;
 mod paging;
 mod strip_resize;
-mod tile;
+pub(crate) mod tile;
 mod viewport;
 
 pub(crate) use cards::{
@@ -18,7 +18,8 @@ use cards::{make_avatar_tile, make_compact_audio_chip, make_screen_card};
 use layout::{StageTileInput, compute_stage_plan_for_strip_with_self};
 pub(crate) use paging::{
     DEFAULT_HORIZONTAL_STRIP_HEIGHT, DEFAULT_RIGHT_STRIP_WIDTH, optimal_grid_columns,
-    page_size_for_mode_and_strip_with_self, spotlight_available_size,
+    page_size_for_mode_and_strip_with_self, page_size_for_mode_and_strip_with_self_and_spotlight,
+    spotlight_available_size,
 };
 use paging::{
     GALLERY_AVATAR_PAGE_SIZE, MIN_HORIZONTAL_STRIP_HEIGHT, MIN_RIGHT_STRIP_WIDTH, build_pager_bar,
@@ -60,9 +61,13 @@ pub(crate) fn rebuild_stage(
         let mut m = media.borrow_mut();
         m.docked_self_tile = None;
         let dock_self = m.should_dock_self_view(self_paintable.is_some());
+        let has_webrtc_screenshare = m
+            .remote_tiles
+            .iter()
+            .any(|t| crate::state::is_screen_share_tile(t.ssrc, &t.label));
         let rdp_inline = m.rdp_active
             && m.popout_window.is_none()
-            && !(m.stage_is_whiteboard && m.hide_whiteboard);
+            && !(m.stage_is_whiteboard && (m.hide_whiteboard || has_webrtc_screenshare));
         let audio_only: Vec<String> = if m.hide_non_video {
             Vec::new()
         } else {

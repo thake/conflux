@@ -44,7 +44,7 @@ pub fn matrix_capabilities() -> Capabilities {
         reaction_palette: crate::protocol::ReactionPalette::ElementCall,
         polls: true,
         poll_control: true,
-        poll_publish: true,
+        poll_publish: false,
         poll_cancel: true,
         moderator_controls: false,
         assign_presenter: false,
@@ -430,6 +430,7 @@ impl MeetingBackend for MatrixBackend {
         // are carried via Matrix `m.room.member`), so do not issue `UpdateParticipantMetadata`.
         // Immediately hydrate LiveKit-authoritative media flags for already-present participants
         // and push `ParticipantUpdated` so the UI never displays stale `/sync` fallback badges.
+        let self_uid = self.client.user_id().await;
         let mut hydrated_updates: Vec<(String, String, bool, bool, bool)> = Vec::new();
         {
             if let Ok(mut cache) = self.lk_media_state.lock()
@@ -439,7 +440,7 @@ impl MeetingBackend for MatrixBackend {
                 sids.clear();
                 for p in &lk_session.join_info.other_participants {
                     let uid = normalize_matrix_speaker_key(&p.identity);
-                    if !uid.is_empty() {
+                    if !uid.is_empty() && (self_uid.is_empty() || uid != self_uid) {
                         let state = extract_lk_media_state(p);
                         cache.insert(uid.clone(), state);
                         if !p.sid.is_empty() {

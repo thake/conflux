@@ -161,7 +161,7 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                 set_dock_btn_state(
                     &raise_hand_for_loop,
                     "conflux-hand-symbolic",
-                    "Raise Hand",
+                    &tr("dock.raise_hand"),
                     DockStyle::Normal,
                 );
                 sync_chat_recipient_dropdown(
@@ -174,6 +174,7 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                 *latest_presentation.borrow_mut() = None;
                 wb_draw_toggle_for_loop.set_active(false);
                 wb_draw_bar_for_loop.set_visible(false);
+                ctx.reset_poll_ui(false);
                 let lobby_tab = sidebar_stack_for_loop
                     .visible_child_name()
                     .map(|s| s.to_string())

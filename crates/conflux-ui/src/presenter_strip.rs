@@ -102,6 +102,68 @@ pub(crate) fn select_presenter_strip_page(
     }
 }
 
+pub(crate) fn make_presenter_audio_chip(
+    name: &str,
+    is_speaking: bool,
+    is_muted: bool,
+    hand_raised: bool,
+    reaction_emoji: Option<&str>,
+) -> gtk4::Box {
+    use crate::theme::{avatar_color_class, initials_for};
+    use gtk4::prelude::*;
+    use gtk4::{Box as GtkBox, Label, Orientation};
+
+    let chip = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(8)
+        .hexpand(true)
+        .css_classes(if is_speaking {
+            &["audio-chip", "audio-chip-speaking"][..]
+        } else {
+            &["audio-chip"][..]
+        })
+        .build();
+    let avatar = Label::builder()
+        .label(initials_for(name))
+        .halign(gtk4::Align::Center)
+        .valign(gtk4::Align::Center)
+        .css_classes(["avatar-mini", avatar_color_class(name)])
+        .build();
+    let lbl = Label::builder()
+        .label(name)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .css_classes(["audio-chip-name"])
+        .build();
+    chip.append(&avatar);
+    if is_muted && !is_speaking {
+        chip.append(
+            &gtk4::Image::builder()
+                .icon_name("microphone-disabled-symbolic")
+                .pixel_size(13)
+                .css_classes(["tile-mute-icon"])
+                .build(),
+        );
+    }
+    chip.append(&lbl);
+    if hand_raised {
+        chip.append(
+            &Label::builder()
+                .label("✋")
+                .css_classes(["hand-chip-badge"])
+                .build(),
+        );
+    }
+    if let Some(emoji) = reaction_emoji.map(str::trim).filter(|s| !s.is_empty()) {
+        chip.append(
+            &Label::builder()
+                .label(emoji)
+                .css_classes(["hand-chip-badge"])
+                .build(),
+        );
+    }
+    chip
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

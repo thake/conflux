@@ -41,12 +41,34 @@ pub(crate) fn sync_popout_window(
     layout_btn: &MenuButton,
     popout_check: &CheckButton,
 ) {
-    let (should_popout, existing_win) = {
+    let (popout_target, existing_win) = {
         let mut m = media.borrow_mut();
-        let want =
-            m.screen_popped_out && m.rdp_active && !(m.stage_is_whiteboard && m.hide_whiteboard);
-        let existing = if !want { m.popout_window.take() } else { None };
-        (want, existing)
+        let webrtc_ss = m
+            .remote_tiles
+            .iter()
+            .find(|t| crate::state::is_screen_share_tile(t.ssrc, &t.label))
+            .map(|t| (t.paintable.clone(), t.label.clone()));
+        let rdp_eligible = m.rdp_active && !(m.stage_is_whiteboard && m.hide_whiteboard);
+        let target = if !m.screen_popped_out {
+            None
+        } else if let Some((paintable, lbl)) = webrtc_ss {
+            Some((Some(paintable), format!("{lbl} — Conflux")))
+        } else if rdp_eligible {
+            let title = if m.stage_is_whiteboard {
+                format!("{} — Conflux", tr("stage.whiteboard"))
+            } else {
+                tr("stage.shared_screen_title")
+            };
+            Some((None, title))
+        } else {
+            None
+        };
+        let existing = if target.is_none() {
+            m.popout_window.take()
+        } else {
+            None
+        };
+        (target, existing)
     };
 
     if let Some(w) = existing_win {
@@ -54,17 +76,27 @@ pub(crate) fn sync_popout_window(
         w.destroy();
     }
 
-    if should_popout {
+    if let Some((webrtc_paintable_opt, pop_title)) = popout_target {
         let needs_window = media.borrow().popout_window.is_none();
         if needs_window {
-            detach_picture(screen_picture);
-            // Reset any inline zoom minimum size so the pop-out window remains freely resizable
-            screen_picture.set_size_request(-1, -1);
+            let pop_pic = if let Some(paintable) = webrtc_paintable_opt {
+                let p = Picture::for_paintable(&paintable);
+                p.set_can_shrink(true);
+                p.set_content_fit(gtk4::ContentFit::Contain);
+                p.set_hexpand(true);
+                p.set_vexpand(true);
+                p
+            } else {
+                detach_picture(screen_picture);
+                // Reset any inline zoom minimum size so the pop-out window remains freely resizable
+                screen_picture.set_size_request(-1, -1);
+                screen_picture.clone()
+            };
             let pop = Window::builder()
-                .title(tr("stage.shared_screen_title"))
+                .title(&pop_title)
                 .default_width(1024)
                 .default_height(640)
-                .child(screen_picture)
+                .child(&pop_pic)
                 .build();
             let use_dark = stage_container
                 .root()
@@ -279,9 +311,10 @@ pub(super) fn make_screen_card(
     let zoom_bar = GtkBox::builder()
         .orientation(Orientation::Horizontal)
         .spacing(2)
-        .halign(gtk4::Align::Center)
-        .valign(gtk4::Align::Start)
-        .margin_top(14)
+        .halign(gtk4::Align::End)
+        .valign(gtk4::Align::End)
+        .margin_end(10)
+        .margin_bottom(10)
         .visible(zoom > 1.05)
         .css_classes(["zoom-pill"])
         .build();
@@ -367,6 +400,26 @@ pub(super) fn make_screen_card(
     card.set_measure_overlay(&pill, false);
     card.add_overlay(&zoom_bar);
     card.set_measure_overlay(&zoom_bar, false);
+
+    // Reveal zoom controls on pointer hover even at 100% Fit (and keep visible while zoomed).
+    {
+        let motion = gtk4::EventControllerMotion::new();
+        let zb_enter = zoom_bar.clone();
+        motion.connect_enter(move |_, _, _| {
+            zb_enter.set_visible(true);
+        });
+        let zb_leave = zoom_bar.clone();
+        let media_l = Rc::downgrade(media);
+        motion.connect_leave(move |_| {
+            let zoomed = media_l
+                .upgrade()
+                .is_some_and(|m| m.borrow().screen_zoom > 1.05);
+            if !zoomed {
+                zb_leave.set_visible(false);
+            }
+        });
+        card.add_controller(motion);
+    }
 
     // Ctrl + Scroll wheel zooming on the shared screen / whiteboard card:
     // resizes in-place when staying on the same side of the 105% ScrolledWindow threshold

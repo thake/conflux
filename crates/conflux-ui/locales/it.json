@@ -365,5 +365,20 @@
   "view.opt_strip_left": "Fascia a sinistra",
   "view.enlarge_self": "Ingrandisci anteprima personale",
   "pip.enlarge_tooltip": "Ingrandisci anteprima personale",
-  "pip.shrink_tooltip": "Riduci anteprima personale"
+  "pip.shrink_tooltip": "Riduci anteprima personale",
+  "people.search_placeholder": "Filtra partecipanti…",
+  "people.mute_all": "Disattiva tutti i microfoni",
+  "people.mute_all_tooltip": "Disattiva l'audio di tutti i partecipanti (tranne i relatori)",
+  "people.mute_all_sent": "Tutti i partecipanti sono stati silenziati",
+  "breakouts.return_main": "Torna alla stanza principale",
+  "breakouts.in_room": "Nella stanza",
+  "breakouts.closed_toast": "Chiusura delle stanze separate",
+  "breakouts.broadcast_sent": "Messaggio inviato alle stanze separate",
+  "polls.vote_submitted": "Voto inviato",
+  "chat.to_label": "A:",
+  "chat.new_messages_single": "↓ Nuovi messaggi",
+  "chat.recipient_left": "Il destinatario privato è uscito — seleziona un nuovo destinatario prima di inviare",
+  "dock.reactions_tooltip": "Invia reazione",
+  "stage.popout_nothing_shared": "Nessuno schermo condiviso o lavagna da aprire in finestra separata",
+  "media.camera_failed": "Fotocamera non disponibile: {err}"
 }

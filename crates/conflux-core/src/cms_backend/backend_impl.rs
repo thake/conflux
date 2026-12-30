@@ -145,6 +145,7 @@ impl MeetingBackend for CmsBackend {
                     },
                     CmsEvent::ParticipantUpsert(p) => {
                         if !self_guid.is_empty() && p.guid == self_guid {
+                            let _ = tx.send(ConferenceEvent::SelfParticipantId(self_guid.clone()));
                             let is_mod = p.has_host_privileges();
                             let prev_mod = is_mod_bg.swap(is_mod, Ordering::Relaxed);
                             if is_mod != prev_mod {

@@ -365,5 +365,20 @@
   "view.opt_strip_left": "Leiste links",
   "view.enlarge_self": "Eigenansicht vergrößern",
   "pip.enlarge_tooltip": "Eigenansicht vergrößern",
-  "pip.shrink_tooltip": "Eigenansicht verkleinern"
+  "pip.shrink_tooltip": "Eigenansicht verkleinern",
+  "people.search_placeholder": "Teilnehmende filtern…",
+  "people.mute_all": "Alle stummschalten",
+  "people.mute_all_tooltip": "Alle Teilnehmenden stummschalten (außer Präsentierende)",
+  "people.mute_all_sent": "Alle Teilnehmenden wurden stummgeschaltet",
+  "breakouts.return_main": "Zurück zum Hauptraum",
+  "breakouts.in_room": "Im Raum",
+  "breakouts.closed_toast": "Breakout-Räume werden geschlossen",
+  "breakouts.broadcast_sent": "Nachricht an Breakout-Räume gesendet",
+  "polls.vote_submitted": "Stimme abgegeben",
+  "chat.to_label": "An:",
+  "chat.new_messages_single": "↓ Neue Nachrichten",
+  "chat.recipient_left": "Empfänger hat das Meeting verlassen — bitte neuen Empfänger wählen",
+  "dock.reactions_tooltip": "Reaktion senden",
+  "stage.popout_nothing_shared": "Kein geteilter Bildschirm oder Whiteboard zum Auslagern",
+  "media.camera_failed": "Kamera nicht verfügbar: {err}"
 }

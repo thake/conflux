@@ -86,7 +86,6 @@ pub(crate) fn handle_switch_to_breakout_room(
     let chat_list = ctx.meeting.chat_list.clone();
     let chat_recipient_dd_for_loop = ctx.meeting.chat_recipient_dropdown.clone();
     let chat_recipients_for_loop = Rc::clone(&ctx.chat_recipients);
-    let current_poll_id_for_loop = Rc::clone(&ctx.current_poll_id);
     let in_breakout_for_loop = Arc::clone(&ctx.in_breakout_mode);
     let media = Rc::clone(&ctx.media);
     let mic_bar_for_loop = ctx.settings.mic_level_bar.clone();
@@ -94,12 +93,6 @@ pub(crate) fn handle_switch_to_breakout_room(
     let parked_main_for_loop = Arc::clone(&ctx.parked_main_backend);
     let participants_list = ctx.meeting.participants_list.clone();
     let people_dock_for_loop = ctx.meeting.people_dock_btn.clone();
-    let poll_cancel_for_loop = ctx.meeting.poll_cancel_btn.clone();
-    let poll_options_for_loop = ctx.meeting.poll_options_box.clone();
-    let poll_publish_for_loop = ctx.meeting.poll_publish_btn.clone();
-    let poll_question_for_loop = ctx.meeting.poll_question_label.clone();
-    let poll_status_for_loop = ctx.meeting.poll_status_label.clone();
-    let polls_dock_for_loop = ctx.meeting.polls_dock_btn.clone();
     let popout_check_for_loop = ctx.header.popout_screen_check.clone();
     let prejoin_mic_bar_for_loop = ctx.prejoin.prejoin_mic_bar.clone();
     let prejoin_mic_test_for_loop = ctx.prejoin.prejoin_mic_test_btn.clone();
@@ -174,27 +167,7 @@ pub(crate) fn handle_switch_to_breakout_room(
     wb_draw_toggle_for_loop.set_active(false);
     wb_draw_bar_for_loop.set_visible(false);
     popout_check_for_loop.set_active(false);
-    *current_poll_id_for_loop.borrow_mut() = None;
-    media.borrow_mut().has_unread_poll = false;
-    poll_publish_for_loop.set_sensitive(false);
-    poll_cancel_for_loop.set_sensitive(false);
-    poll_question_for_loop.set_text(&tr("polls.no_active"));
-    poll_status_for_loop.set_text(&tr("polls.waiting_hint"));
-    while let Some(child) = poll_options_for_loop.first_child() {
-        poll_options_for_loop.remove(&child);
-    }
-    let on_polls = show_sidebar_for_loop.is_active()
-        && sidebar_stack_for_loop.visible_child_name().as_deref() == Some("polls");
-    set_dock_btn_state(
-        &polls_dock_for_loop,
-        "view-list-symbolic",
-        &tr("dock.polls"),
-        if on_polls {
-            DockStyle::Active
-        } else {
-            DockStyle::Normal
-        },
-    );
+    ctx.reset_poll_ui(true);
     fn enable_br_buttons(w: &gtk4::Widget) {
         if let Ok(b) = w.clone().downcast::<gtk4::Button>() {
             b.set_sensitive(true);
@@ -270,6 +243,7 @@ pub(crate) fn handle_switch_to_breakout_room(
             }
         }
     };
+    let main_br_caps = ctx.main_room_breakout_caps.get();
     rt_for_media.spawn(async move {
     if !can_commit_breakout_transition(
         &br_gen_ref,
@@ -415,9 +389,28 @@ pub(crate) fn handle_switch_to_breakout_room(
                             | ConferenceState::Idle
                             | ConferenceState::Left,
                         ) => {}
-                        // Keep main-room breakout controls & banner authoritative
-                        ConferenceEvent::BreakoutRoomsUpdated(_)
-                        | ConferenceEvent::CapabilitiesChanged(_) => {}
+                        // Keep main-room breakout controls & banner authoritative, while merging
+                        // breakout room collaboration capabilities (e.g. BBB promotes viewers to
+                        // Moderator+Presenter inside breakouts for whiteboard, polls, screenshare).
+                        ConferenceEvent::BreakoutRoomsUpdated(_) => {}
+                        ConferenceEvent::CapabilitiesChanged(mut br_caps) => {
+                            br_caps.breakout_rooms = main_br_caps.0;
+                            br_caps.breakout_control = main_br_caps.1;
+                            br_caps.breakout_duration = main_br_caps.2;
+                            br_caps.breakout_free_join = main_br_caps.3;
+                            br_caps.breakout_broadcast = main_br_caps.4;
+                            if tx_ev
+                                .send(UiMsg::BreakoutScoped {
+                                    session_gen: expected_br_gen,
+                                    breakout_gen: my_br_op_gen,
+                                    msg: Box::new(UiMsg::CapabilitiesUpdated(br_caps)),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
                         other => {
                             if tx_ev
                                 .send(UiMsg::BreakoutScoped {
@@ -541,19 +534,12 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
     let chat_list = ctx.meeting.chat_list.clone();
     let chat_recipient_dd_for_loop = ctx.meeting.chat_recipient_dropdown.clone();
     let chat_recipients_for_loop = Rc::clone(&ctx.chat_recipients);
-    let current_poll_id_for_loop = Rc::clone(&ctx.current_poll_id);
     let in_breakout_for_loop = Arc::clone(&ctx.in_breakout_mode);
     let media = Rc::clone(&ctx.media);
     let mic_bar_for_loop = ctx.settings.mic_level_bar.clone();
     let parked_main_for_loop = Arc::clone(&ctx.parked_main_backend);
     let participants_list = ctx.meeting.participants_list.clone();
     let people_dock_for_loop = ctx.meeting.people_dock_btn.clone();
-    let poll_cancel_for_loop = ctx.meeting.poll_cancel_btn.clone();
-    let poll_options_for_loop = ctx.meeting.poll_options_box.clone();
-    let poll_publish_for_loop = ctx.meeting.poll_publish_btn.clone();
-    let poll_question_for_loop = ctx.meeting.poll_question_label.clone();
-    let poll_status_for_loop = ctx.meeting.poll_status_label.clone();
-    let polls_dock_for_loop = ctx.meeting.polls_dock_btn.clone();
     let popout_check_for_loop = ctx.header.popout_screen_check.clone();
     let prejoin_mic_bar_for_loop = ctx.prejoin.prejoin_mic_bar.clone();
     let prejoin_mic_test_for_loop = ctx.prejoin.prejoin_mic_test_btn.clone();
@@ -623,27 +609,7 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
     wb_draw_toggle_for_loop.set_active(false);
     wb_draw_bar_for_loop.set_visible(false);
     popout_check_for_loop.set_active(false);
-    *current_poll_id_for_loop.borrow_mut() = None;
-    media.borrow_mut().has_unread_poll = false;
-    poll_publish_for_loop.set_sensitive(false);
-    poll_cancel_for_loop.set_sensitive(false);
-    poll_question_for_loop.set_text(&tr("polls.no_active"));
-    poll_status_for_loop.set_text(&tr("polls.waiting_hint"));
-    while let Some(child) = poll_options_for_loop.first_child() {
-        poll_options_for_loop.remove(&child);
-    }
-    let on_polls = show_sidebar_for_loop.is_active()
-        && sidebar_stack_for_loop.visible_child_name().as_deref() == Some("polls");
-    set_dock_btn_state(
-        &polls_dock_for_loop,
-        "view-list-symbolic",
-        &tr("dock.polls"),
-        if on_polls {
-            DockStyle::Active
-        } else {
-            DockStyle::Normal
-        },
-    );
+    ctx.reset_poll_ui(true);
     fn enable_br_buttons(w: &gtk4::Widget) {
         if let Ok(b) = w.clone().downcast::<gtk4::Button>() {
             b.set_sensitive(true);
@@ -827,6 +793,7 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
                 media_res = main_backend.start_webrtc_media().await;
             }
         }
+        let main_caps = main_backend.capabilities();
         // Commit main_backend inside `active_slot.lock()` BEFORE awaiting `tx_ret.send(...).await`
         // so a concurrent Leave or breakout switch can never leave `main_backend` overwriting the
         // newer transition or orphaned without `leave()`.
@@ -854,6 +821,13 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
             repark_or_leave(&parked_slot, &ret_gen_ref, expected_ret_gen, stale_b).await;
             return;
         }
+        let _ = tx_ret
+            .send(UiMsg::BreakoutScoped {
+                session_gen: expected_ret_gen,
+                breakout_gen: my_ret_op_gen,
+                msg: Box::new(UiMsg::CapabilitiesUpdated(main_caps)),
+            })
+            .await;
         match media_res {
             Ok(Some(bridge)) => {
                 let _ = tx_ret
