@@ -208,6 +208,7 @@ struct SharedJitsiState {
     hand_raised_ts: Option<i64>,
     participants: HashMap<String, JitsiParticipant>,
     last_jingle_offer: Option<JingleStanza>,
+    accepted_jingle_sid: Option<String>,
     pending_source_adds: Vec<JingleStanza>,
     stun_urls: Vec<String>,
     lobby_room_jid: Option<String>,
@@ -305,6 +306,48 @@ impl JitsiClient {
 
     pub async fn last_jingle_offer(&self) -> Option<JingleStanza> {
         self.shared.read().await.last_jingle_offer.clone()
+    }
+
+    pub async fn mark_jingle_offer_accepted(&self, sid: &str) {
+        self.shared.write().await.accepted_jingle_sid = Some(sid.to_string());
+    }
+
+    pub async fn last_accepted_jingle_sid(&self) -> Option<String> {
+        self.shared.read().await.accepted_jingle_sid.clone()
+    }
+
+    /// Cycles MUC presence (`unavailable` -> fresh join `<presence>`) so Jicofo allocates a
+    /// fresh JVB endpoint and sends a new `session-initiate` when resuming a parked main room
+    /// after returning from a breakout room.
+    pub async fn renegotiate_muc_media(&self) -> Result<()> {
+        let (rjid, lnick, dname, room_pw, am, vm, hr) = {
+            let mut s = self.shared.write().await;
+            s.last_jingle_offer = None;
+            s.accepted_jingle_sid = None;
+            s.pending_source_adds.clear();
+            (
+                s.room_jid.clone(),
+                s.local_nick.clone(),
+                s.display_name.clone(),
+                s.url.as_ref().and_then(|u| u.password.clone()),
+                s.audio_muted,
+                s.video_muted,
+                s.hand_raised_ts,
+            )
+        };
+        if rjid.is_empty() || lnick.is_empty() {
+            return Ok(());
+        }
+        let unavail = format!(
+            "<presence to='{}/{}' type='unavailable' xmlns='jabber:client'/>",
+            xml_escape_attr(&rjid),
+            xml_escape_attr(&lnick)
+        );
+        self.send_raw(unavail).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let rejoin =
+            build_muc_presence_with_password(&rjid, &lnick, &dname, am, vm, hr, room_pw.as_deref());
+        self.send_raw(rejoin).await
     }
 
     pub async fn pending_source_adds(&self) -> Vec<JingleStanza> {
@@ -502,5 +545,50 @@ impl JitsiClient {
                 server_reachable: reachable,
             },
         ))
+    }
+}
+
+pub(super) enum SelfMucExit {
+    Kicked,
+    Destroyed(Option<String>),
+}
+
+/// Inspects a self `type='unavailable'` MUC `<presence>` for XEP-0045 `<destroy/>` room
+/// destruction or moderator kick/ban status codes (`307`, `301`, `321`, `322`).
+pub(super) fn check_self_muc_unavailable(root: roxmltree::Node<'_, '_>) -> Option<SelfMucExit> {
+    if let Some(destroy_el) = root
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "destroy")
+    {
+        let reason = destroy_el
+            .descendants()
+            .find(|n| n.is_element() && n.tag_name().name() == "reason")
+            .and_then(|n| n.text())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        return Some(SelfMucExit::Destroyed(reason));
+    }
+    let kicked = root.descendants().any(|n| {
+        n.is_element()
+            && n.tag_name().name() == "status"
+            && matches!(n.attribute("code"), Some("307" | "301" | "321" | "322"))
+    });
+    kicked.then_some(SelfMucExit::Kicked)
+}
+
+pub(super) fn emit_self_muc_exit(exit: SelfMucExit, events_tx: &broadcast::Sender<JitsiEvent>) {
+    match exit {
+        SelfMucExit::Kicked => {
+            let _ = events_tx.send(JitsiEvent::StateChanged(JitsiState::Denied(
+                "You were removed from the meeting by a moderator.".into(),
+            )));
+        }
+        SelfMucExit::Destroyed(reason) => {
+            if let Some(r) = reason {
+                let _ = events_tx.send(JitsiEvent::Error(format!("Meeting ended: {r}")));
+            }
+            let _ = events_tx.send(JitsiEvent::StateChanged(JitsiState::Left));
+        }
     }
 }

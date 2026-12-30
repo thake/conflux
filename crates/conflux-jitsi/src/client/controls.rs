@@ -1,7 +1,7 @@
 use super::*;
 
 impl JitsiClient {
-    async fn send_raw(&self, stanza: String) -> Result<()> {
+    pub(super) async fn send_raw(&self, stanza: String) -> Result<()> {
         let guard = self.conn.lock().await;
         let Some(conn) = guard.as_ref() else {
             return Err(JitsiError::NotConnected);

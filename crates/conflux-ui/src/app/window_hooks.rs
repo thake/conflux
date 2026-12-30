@@ -145,13 +145,13 @@ pub(crate) fn wire_window_focus_and_chat_visibility_hooks(ctx: &Rc<AppContext>) 
                         };
                         if had {
                             more_c.remove_css_class("dock-btn-unread");
-                            crate::theme::set_dock_btn_state(
-                                &polls_c,
-                                "view-list-symbolic",
-                                &crate::i18n::tr("dock.polls"),
-                                crate::theme::DockStyle::Active,
-                            );
                         }
+                        crate::theme::set_dock_btn_state(
+                            &polls_c,
+                            "view-list-symbolic",
+                            &crate::i18n::tr("dock.polls"),
+                            crate::theme::DockStyle::Active,
+                        );
                     }
                 });
             }

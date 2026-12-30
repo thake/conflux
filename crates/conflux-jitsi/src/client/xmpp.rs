@@ -16,7 +16,10 @@ impl JitsiClient {
         let muc_domain = parsed
             .muc_domain_override
             .as_deref()
-            .filter(|d| d.starts_with("breakout.") && d.ends_with(&format!(".{}", cfg.domain)))
+            .filter(|d| {
+                d.starts_with("breakout.")
+                    && d.ends_with(&format!(".{}", cfg.domain.to_ascii_lowercase()))
+            })
             .unwrap_or(&cfg.muc_domain);
         let room_jid = format!("{}@{}", parsed.room, muc_domain);
         let name_clean = if display_name.trim().is_empty() {
@@ -36,6 +39,7 @@ impl JitsiClient {
             s.joined_muc = false;
             s.participants.clear();
             s.last_jingle_offer = None;
+            s.accepted_jingle_sid = None;
             s.pending_source_adds.clear();
             s.audio_muted = true;
             s.video_muted = true;
@@ -512,6 +516,9 @@ impl JitsiClient {
                                         let dname = {
                                             let mut s = shared.write().await;
                                             s.lobby_room_jid = Some(ljid.clone());
+                                            s.last_jingle_offer = None;
+                                            s.accepted_jingle_sid = None;
+                                            s.pending_source_adds.clear();
                                             s.display_name.clone()
                                         };
                                         info!(lobby = %ljid, "Jitsi Prosody Lobby required; entering waiting room");
@@ -560,25 +567,10 @@ impl JitsiClient {
                                         let _ = events_tx.send(JitsiEvent::ParticipantLeft {
                                             nick: nick.to_string(),
                                         });
-                                    } else {
-                                        let kicked = root.descendants().any(|n| {
-                                            n.is_element()
-                                                && n.tag_name().name() == "status"
-                                                && matches!(
-                                                    n.attribute("code"),
-                                                    Some("307" | "301" | "321" | "322")
-                                                )
-                                        });
-                                        if kicked {
-                                            let _ = events_tx.send(JitsiEvent::StateChanged(
-                                                JitsiState::Denied(
-                                                    "You were removed from the meeting by a moderator."
-                                                        .into(),
-                                                ),
-                                            ));
-                                            terminal_state_sent = true;
-                                            break;
-                                        }
+                                    } else if let Some(exit) = check_self_muc_unavailable(root) {
+                                        emit_self_muc_exit(exit, &events_tx);
+                                        terminal_state_sent = true;
+                                        break;
                                     }
                                     continue;
                                 }

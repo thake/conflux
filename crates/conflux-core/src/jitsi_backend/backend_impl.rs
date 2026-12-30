@@ -202,28 +202,39 @@ impl MeetingBackend for JitsiBackend {
         // Partition pre-existing participants' sources out of `session-initiate` (late-join) so
         // they receive dedicated Unified Plan m-sections and `mid_to_owner` entries immediately.
         if let Some(existing_offer) = self.client.last_jingle_offer().await {
-            let (stripped_base, initial_remotes) =
-                partition_jingle_session_initiate(&existing_offer);
-            *base_offer.lock().await = Some(stripped_base.clone());
+            if self.client.last_accepted_jingle_sid().await.as_deref()
+                == Some(existing_offer.sid.as_str())
             {
-                let mut tracks = remote_tracks.lock().await;
-                let mut owner_map = mid_to_owner.lock().await;
-                merge_jingle_sources_into_tracks(&initial_remotes, &mut tracks, &mut owner_map);
-            }
-            if let Err(e) = accept_jingle_offer(&media_ctx, &stripped_base, Some(false)).await {
-                warn!(error = %e, "Initial Jitsi Jingle session-initiate accept failed");
+                // Resuming a parked Jitsi backend (e.g. Return to Main Room after breakout):
+                // cycle MUC presence so Jicofo allocates a fresh JVB endpoint + new `session-initiate`
+                // instead of replaying a duplicate `session-accept` on an already-accepted `sid`.
+                if let Err(e) = self.client.renegotiate_muc_media().await {
+                    warn!(error = %e, "Jitsi MUC media renegotiation failed on resume");
+                }
             } else {
-                for sa in self.client.pending_source_adds().await {
-                    apply_jingle_source_add(
-                        &sa,
-                        &base_offer,
-                        &remote_tracks,
-                        &mid_to_owner,
-                        &media_ctx.active_peer,
-                        &media_ctx.simulcast_rids,
-                        Some(false),
-                    )
-                    .await;
+                let (stripped_base, initial_remotes) =
+                    partition_jingle_session_initiate(&existing_offer);
+                *base_offer.lock().await = Some(stripped_base.clone());
+                {
+                    let mut tracks = remote_tracks.lock().await;
+                    let mut owner_map = mid_to_owner.lock().await;
+                    merge_jingle_sources_into_tracks(&initial_remotes, &mut tracks, &mut owner_map);
+                }
+                if let Err(e) = accept_jingle_offer(&media_ctx, &stripped_base, Some(false)).await {
+                    warn!(error = %e, "Initial Jitsi Jingle session-initiate accept failed");
+                } else {
+                    for sa in self.client.pending_source_adds().await {
+                        apply_jingle_source_add(
+                            &sa,
+                            &base_offer,
+                            &remote_tracks,
+                            &mid_to_owner,
+                            &media_ctx.active_peer,
+                            &media_ctx.simulcast_rids,
+                            Some(false),
+                        )
+                        .await;
+                    }
                 }
             }
         }

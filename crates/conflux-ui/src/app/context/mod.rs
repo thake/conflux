@@ -751,7 +751,7 @@ impl AppContext {
         let as_init_slot = Arc::clone(&self.as_init_task);
         let msis_slot = Arc::clone(&self.active_video_msis);
         let labels_slot = Arc::clone(&self.slot_labels);
-        self.rt.spawn(async move {
+        let cleanup_handle = self.rt.spawn(async move {
             if !abort_and_clear_session_slots(
                 &gen_ref,
                 expected_gen,
@@ -773,29 +773,25 @@ impl AppContext {
             {
                 return;
             }
-            let act_to_leave = {
-                let mut guard = active_slot.lock().await;
+            let (act_to_leave, main_to_leave) = {
+                let mut parked_g = parked_slot.lock().await;
+                let mut active_g = active_slot.lock().await;
                 if gen_ref.load(Ordering::SeqCst) == expected_gen {
-                    guard.take()
+                    (active_g.take(), parked_g.take())
                 } else {
-                    None
+                    (None, None)
                 }
             };
             if let Some(mut act) = act_to_leave {
                 let _ = act.leave().await;
             }
-            let main_to_leave = {
-                let mut guard = parked_slot.lock().await;
-                if gen_ref.load(Ordering::SeqCst) == expected_gen {
-                    guard.take()
-                } else {
-                    None
-                }
-            };
             if let Some(mut main_b) = main_to_leave {
                 let _ = main_b.leave().await;
             }
         });
+        if let Ok(mut slot) = self.pending_leave_task.lock() {
+            *slot = Some(cleanup_handle);
+        }
     }
 
     /// User-initiated leave (Leave Meeting button or Lobby Cancel button).

@@ -712,6 +712,7 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
             repark_or_leave(&parked_slot, &ret_gen_ref, expected_ret_gen, main_backend).await;
             return;
         }
+        *ret_polls_slot.lock().await = main_backend.polls();
         let main_caps = main_backend.capabilities();
         let _ = tx_ret
             .send(UiMsg::BreakoutScoped {

@@ -152,6 +152,7 @@ pub(super) async fn accept_jingle_offer(
         .send_jingle_xml(accept_xml)
         .await
         .map_err(|e| CoreError::Protocol(e.to_string()))?;
+    ctx.client.mark_jingle_offer_accepted(&offer.sid).await;
 
     // If JVB advertised a Colibri WebSocket URL, connect and wire dynamic Receiver/Sender constraints
     let (init_default_h, init_last_n) = if ctx.publish_only { (0, 0) } else { (720, 12) };

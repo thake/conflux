@@ -257,6 +257,8 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
             ctx_rb.rebuild_rooms();
             let sfb_slot_ref = Arc::clone(&sfb_slot_join);
             let backend_slot = Arc::clone(&backend_slot);
+            let parked_slot_ref = Arc::clone(&ctx_rb.parked_main_backend);
+            let br_task_slot_ref = Arc::clone(&ctx_rb.breakout_event_task);
             let main_task_slot = Arc::clone(&main_task_join);
             let in_br_flag = Arc::clone(&in_br_join);
             let breakouts_slot = Arc::clone(&breakouts_slot);
@@ -286,11 +288,22 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
                     return;
                 }
                 in_br_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                if let Some(prev) = br_task_slot_ref.lock().await.take() {
+                    prev.abort();
+                }
                 if let Some(prev) = main_task_slot.lock().await.take() {
                     prev.abort();
                 }
-                if let Some(mut prev_b) = backend_slot.lock().await.take() {
+                let (prev_act, prev_parked) = {
+                    let mut parked_g = parked_slot_ref.lock().await;
+                    let mut active_g = backend_slot.lock().await;
+                    (active_g.take(), parked_g.take())
+                };
+                if let Some(mut prev_b) = prev_act {
                     let _ = prev_b.leave().await;
+                }
+                if let Some(mut prev_m) = prev_parked {
+                    let _ = prev_m.leave().await;
                 }
                 if let Ok(mut g) = sfb_slot_ref.lock() {
                     *g = None;
