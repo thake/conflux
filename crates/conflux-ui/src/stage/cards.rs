@@ -48,12 +48,13 @@ pub(crate) fn sync_popout_window(
             .iter()
             .find(|t| crate::state::is_screen_share_tile(t.ssrc, &t.label))
             .map(|t| (t.paintable.clone(), t.label.clone()));
-        let rdp_eligible = m.stage_content_active && !(m.stage_is_whiteboard && m.hide_whiteboard);
+        let stage_content_eligible =
+            m.stage_content_active && !(m.stage_is_whiteboard && m.hide_whiteboard);
         let target = if !m.screen_popped_out {
             None
         } else if let Some((paintable, lbl)) = webrtc_ss {
             Some((Some(paintable), format!("{lbl} — Conflux")))
-        } else if rdp_eligible {
+        } else if stage_content_eligible {
             let title = if m.stage_is_whiteboard {
                 format!("{} — Conflux", tr("stage.whiteboard"))
             } else {
@@ -420,7 +421,7 @@ pub(super) fn make_screen_card(
         .css_classes(["video-tile"])
         .build();
     if zoom > 1.05 {
-        let (rdp_w, rdp_h) = media
+        let (content_w, content_h) = media
             .borrow()
             .stage_content_resolution
             .unwrap_or((1280, 720));
@@ -428,8 +429,8 @@ pub(super) fn make_screen_card(
         // 125%–150%+ always enlarges visibly even on maximized 1080p/1440p/4K displays.
         let stage_w = stage_container.width().max(0) as u32;
         let stage_h = stage_container.height().max(0) as u32;
-        let base_w = rdp_w.max(stage_w);
-        let base_h = rdp_h.max(stage_h);
+        let base_w = content_w.max(stage_w);
+        let base_h = content_h.max(stage_h);
         screen_picture.set_width_request(((base_w as f64) * zoom).round() as i32);
         screen_picture.set_height_request(((base_h as f64) * zoom).round() as i32);
         let scroller = ScrolledWindow::builder()

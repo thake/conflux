@@ -811,7 +811,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     }
                 }
             };
-            info!(%participant_id, ?display_name, ?video_msi, active, "UCWA ParticipantVideoChanged");
+            info!(%participant_id, ?display_name, ?video_msi, active, "Participant video state changed");
             if let Some(msi) = video_msi {
                 let name = display_name.unwrap_or_else(|| format!("Participant {msi}"));
                 let is_self_video = match media.borrow().self_participant_id.as_deref() {

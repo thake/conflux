@@ -231,37 +231,13 @@ pub(crate) async fn repark_or_leave(
     }
 }
 
-/// Validates a server-supplied breakout `join_url` before switching backends.
-///
-/// Prevents SSRF and cross-protocol pivots by rejecting link-local/unspecified hosts globally
-/// and enforcing exact origin + `protocol_id` parity whenever `main_scope` is recorded.
+/// Validates a server-supplied breakout `join_url` via `ProtocolRegistry` before switching
+/// backends (rejects link-local/unspecified hosts and enforces origin + protocol parity).
 pub(crate) fn validate_breakout_join_url(
-    main_scope: Option<&(String, String)>,
+    main_url: Option<&str>,
     join_url: &str,
 ) -> Result<(), String> {
-    let parsed_origin = conflux_common::derive_http_origin(join_url)
-        .ok_or_else(|| "Refused invalid breakout room URL".to_string())?;
-    let authority = parsed_origin.split("://").nth(1).unwrap_or("");
-    let host = if let Some(rest) = authority.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    if conflux_common::is_link_local_or_unspecified_host(host) {
-        return Err("Refused unsafe breakout room host".to_string());
-    }
-    if let Some((main_origin, main_proto)) = main_scope {
-        if !conflux_common::is_same_origin(main_origin, &parsed_origin) {
-            return Err("Refused cross-origin breakout room URL".to_string());
-        }
-        let detected = crate::registry::default_registry()
-            .detect(join_url)
-            .map(|p| p.protocol_id());
-        if detected != Some(main_proto.as_str()) {
-            return Err("Refused cross-protocol breakout room URL".to_string());
-        }
-    }
-    Ok(())
+    crate::registry::default_registry().validate_breakout_join_url(main_url, join_url)
 }
 
 #[cfg(test)]
@@ -273,42 +249,36 @@ mod r18_tests {
 
     #[test]
     fn rejects_cross_origin_and_cross_protocol_breakout_urls() {
-        let scope = ("https://bbb.example.org".to_string(), "bbb".to_string());
-        let jitsi_scope = (
-            conflux_common::derive_http_origin("jitsi://meet.example.com/standup").unwrap(),
-            "jitsi".to_string(),
-        );
+        let bbb_main = "https://bbb.example.org/b/main-room";
+        let jitsi_main = "jitsi://meet.example.com/standup";
         assert!(
-            validate_breakout_join_url(
-                Some(&jitsi_scope),
-                "jitsi://meet.example.com/room1?jwt=abc"
-            )
-            .is_ok(),
+            validate_breakout_join_url(Some(jitsi_main), "jitsi://meet.example.com/room1?jwt=abc")
+                .is_ok(),
             "custom-domain jitsi:// breakout URL on the same host must be accepted"
         );
         assert!(
             validate_breakout_join_url(
-                Some(&scope),
+                Some(bbb_main),
                 "https://bbb.example.org/html5client/join?sessionToken=abc"
             )
             .is_ok()
         );
         assert!(
             validate_breakout_join_url(
-                Some(&scope),
+                Some(bbb_main),
                 "http://127.0.0.1:8080/html5client/join?sessionToken=abc"
             )
             .is_err()
         );
         assert!(
             validate_breakout_join_url(
-                Some(&scope),
+                Some(bbb_main),
                 "https://evil.example.org/html5client/join?sessionToken=abc"
             )
             .is_err()
         );
         assert!(
-            validate_breakout_join_url(Some(&scope), "https://bbb.example.org/invited.sf?id=123")
+            validate_breakout_join_url(Some(bbb_main), "https://bbb.example.org/invited.sf?id=123")
                 .is_err()
         );
         assert!(

@@ -131,8 +131,8 @@ pub(crate) fn spotlight_available_size(
 /// Returns the default page capacity for remote video tiles under `mode` when stage pixel
 /// dimensions are not yet measured (`stage_w == 0 || stage_h == 0`).
 #[cfg(test)]
-pub(crate) fn page_size_for_mode(mode: LayoutMode, rdp_inline: bool) -> usize {
-    page_size_for_mode_and_size(mode, rdp_inline, 0, 0, GALLERY_PAGE_SIZE)
+pub(crate) fn page_size_for_mode(mode: LayoutMode, stage_content_inline: bool) -> usize {
+    page_size_for_mode_and_size(mode, stage_content_inline, 0, 0, GALLERY_PAGE_SIZE)
 }
 
 /// Computes the dynamic page capacity for remote video tiles under `mode` using default strip
@@ -140,14 +140,14 @@ pub(crate) fn page_size_for_mode(mode: LayoutMode, rdp_inline: bool) -> usize {
 #[allow(dead_code)]
 pub(crate) fn page_size_for_mode_and_size(
     mode: LayoutMode,
-    rdp_inline: bool,
+    stage_content_inline: bool,
     stage_w: u32,
     stage_h: u32,
     max_videos_per_page: usize,
 ) -> usize {
     page_size_for_mode_and_strip(
         mode,
-        rdp_inline,
+        stage_content_inline,
         stage_w,
         stage_h,
         max_videos_per_page,
@@ -161,7 +161,7 @@ pub(crate) fn page_size_for_mode_and_size(
 /// `right_strip_w`), and configured `max_videos_per_page` (default 9, clamped `1..=25`).
 pub(crate) fn page_size_for_mode_and_strip(
     mode: LayoutMode,
-    rdp_inline: bool,
+    stage_content_inline: bool,
     stage_w: u32,
     stage_h: u32,
     max_videos_per_page: usize,
@@ -170,7 +170,7 @@ pub(crate) fn page_size_for_mode_and_strip(
 ) -> usize {
     page_size_for_mode_and_strip_with_self(
         mode,
-        rdp_inline,
+        stage_content_inline,
         false,
         stage_w,
         stage_h,
@@ -181,12 +181,12 @@ pub(crate) fn page_size_for_mode_and_strip(
 }
 
 /// Computes the dynamic page capacity for remote video tiles under `mode`, reserving slots for
-/// spotlight tiles / `rdp_inline` and `dock_self` (docked enlarged self-view tile) so total
+/// spotlight tiles / `stage_content_inline` and `dock_self` (docked enlarged self-view tile) so total
 /// visible tiles per page strictly respect `max_videos_per_page`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn page_size_for_mode_and_strip_with_self(
     mode: LayoutMode,
-    rdp_inline: bool,
+    stage_content_inline: bool,
     dock_self: bool,
     stage_w: u32,
     stage_h: u32,
@@ -196,7 +196,7 @@ pub(crate) fn page_size_for_mode_and_strip_with_self(
 ) -> usize {
     page_size_for_mode_and_strip_with_self_and_spotlight(
         mode,
-        rdp_inline,
+        stage_content_inline,
         dock_self,
         1,
         stage_w,
@@ -210,7 +210,7 @@ pub(crate) fn page_size_for_mode_and_strip_with_self(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn page_size_for_mode_and_strip_with_self_and_spotlight(
     mode: LayoutMode,
-    rdp_inline: bool,
+    stage_content_inline: bool,
     dock_self: bool,
     spotlight_slots: usize,
     stage_w: u32,
@@ -224,7 +224,7 @@ pub(crate) fn page_size_for_mode_and_strip_with_self_and_spotlight(
     let spot_reserved = spotlight_slots.max(1);
     match mode {
         LayoutMode::Gallery => {
-            let reserved = usize::from(rdp_inline) + self_slot;
+            let reserved = usize::from(stage_content_inline) + self_slot;
             max_v.saturating_sub(reserved).max(1)
         }
         LayoutMode::Speaker | LayoutMode::TopStrip => {

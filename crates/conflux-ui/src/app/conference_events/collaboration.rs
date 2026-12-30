@@ -282,11 +282,11 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                         // Never overwrite an active non-whiteboard RDP/VbSS screen share with
                         // background presentation updates; the slide remains cached in
                         // `active_slide_for_draw` for when sharing ends.
-                        let active_non_wb_rdp = {
+                        let active_non_wb_stage_content = {
                             let m = media_p.borrow();
                             m.stage_content_active && !m.stage_is_whiteboard
                         };
-                        if active_non_wb_rdp {
+                        if active_non_wb_stage_content {
                             return;
                         }
                         video_pic_p.set_paintable(Some(&tex));

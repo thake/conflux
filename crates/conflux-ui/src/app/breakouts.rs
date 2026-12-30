@@ -58,7 +58,7 @@ pub(crate) fn handle_switch_to_breakout_room(
     join_url: String,
 ) {
     if let Err(reason) =
-        validate_breakout_join_url(ctx.main_session_scope.borrow().as_ref(), &join_url)
+        validate_breakout_join_url(ctx.active_conference_url.borrow().as_deref(), &join_url)
     {
         tracing::warn!(
             url = %conflux_common::redact_url_query(&join_url),

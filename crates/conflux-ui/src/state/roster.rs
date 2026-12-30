@@ -31,7 +31,7 @@ impl MediaState {
     }
 
     /// Computes the number of spotlight slots reserved in Strip modes, matching `stage/layout.rs`.
-    pub(crate) fn effective_strip_spotlight_slots(&self, rdp_inline: bool) -> usize {
+    pub(crate) fn effective_strip_spotlight_slots(&self, stage_content_inline: bool) -> usize {
         if matches!(
             self.layout_mode,
             crate::state::LayoutMode::Gallery | crate::state::LayoutMode::Focus
@@ -45,7 +45,7 @@ impl MediaState {
             .filter(|&&s| popped_ssrc != Some(s) && self.remote_tiles.iter().any(|t| t.ssrc == s))
             .count();
         if pinned_visible > 0 {
-            pinned_visible + usize::from(rdp_inline)
+            pinned_visible + usize::from(stage_content_inline)
         } else {
             1
         }

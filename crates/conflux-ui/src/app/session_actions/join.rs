@@ -213,12 +213,6 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
             test_vid_btn_j.set_label(&tr("settings.test_video"));
             let safe_url = redact_url_secrets(&url);
             info!(url = %safe_url, %name, "Join button clicked");
-            *ctx_rb.main_session_scope.borrow_mut() =
-                conflux_common::derive_http_origin(&url).and_then(|origin| {
-                    default_registry()
-                        .detect(&url)
-                        .map(|p| (origin, p.protocol_id().to_string()))
-                });
             let updated_recent = {
                 let mut m = media_join.borrow_mut();
                 m.local_display_name = name.clone();

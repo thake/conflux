@@ -378,7 +378,6 @@ pub fn build_ui(
         can_audio: Rc::new(Cell::new(true)),
         can_video: Rc::new(Cell::new(true)),
         can_screenshare: Rc::new(Cell::new(true)),
-        main_session_scope: Rc::new(RefCell::new(None)),
         active_slide_for_draw: Rc::new(RefCell::new(None)),
         wb_color_idx: Rc::new(Cell::new(0)),
         reaction_toast_gen: Rc::new(Cell::new(0)),

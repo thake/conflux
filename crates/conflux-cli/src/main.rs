@@ -312,10 +312,6 @@ async fn run_unified_probe(raw_url: String) -> Result<(), Box<dyn std::error::Er
                 .join(", ")
         )
     })?;
-    #[cfg(feature = "protocol-sfb")]
-    if provider.protocol_id() == "sfb" {
-        return probe::run_probe(url).await;
-    }
     let backend = provider.create_backend()?;
     let report = backend.probe(&url).await?;
     println!("=== Meeting Probe Report ===");

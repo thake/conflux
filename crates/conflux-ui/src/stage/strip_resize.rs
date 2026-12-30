@@ -375,16 +375,16 @@ fn schedule_strip_settle(ctx: &StripSettleCtx, delay_ms: u64) {
             let m = media_c.borrow();
             let sw = stage_c.width().max(0) as u32;
             let sh = stage_c.height().max(0) as u32;
-            let rdp_inline = m.is_stage_content_inline();
+            let stage_content_inline = m.is_stage_content_inline();
             let dock_self = m
                 .docked_self_tile
                 .as_ref()
                 .and_then(|w| w.upgrade())
                 .is_some();
-            let spotlight_slots = m.effective_strip_spotlight_slots(rdp_inline);
+            let spotlight_slots = m.effective_strip_spotlight_slots(stage_content_inline);
             let new_cap = super::paging::page_size_for_mode_and_strip_with_self_and_spotlight(
                 m.layout_mode,
-                rdp_inline,
+                stage_content_inline,
                 dock_self,
                 spotlight_slots,
                 sw,

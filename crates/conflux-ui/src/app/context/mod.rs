@@ -99,7 +99,6 @@ pub(crate) struct AppContext {
     pub(crate) can_audio: Rc<Cell<bool>>,
     pub(crate) can_video: Rc<Cell<bool>>,
     pub(crate) can_screenshare: Rc<Cell<bool>>,
-    pub(crate) main_session_scope: Rc<RefCell<Option<(String, String)>>>,
     pub(crate) active_slide_for_draw: Rc<RefCell<Option<conflux_core::PresentationSlide>>>,
     pub(crate) wb_color_idx: Rc<Cell<usize>>,
     pub(crate) reaction_toast_gen: Rc<Cell<u64>>,
@@ -612,7 +611,6 @@ impl AppContext {
         self.meeting.breakout_template_name_entry.set_text("");
         self.breakout_room_names.borrow_mut().clear();
         self.can_screenshare.set(true);
-        *self.main_session_scope.borrow_mut() = None;
         sync_chat_recipient_dropdown(
             &self.meeting.chat_recipient_dropdown,
             &self.chat_recipients,

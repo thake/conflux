@@ -173,6 +173,41 @@ impl ProtocolRegistry {
                 .iter()
                 .any(|p| p.error_requests_passcode(err))
     }
+
+    /// Validates a server-supplied breakout `join_url` before switching backends.
+    ///
+    /// Prevents SSRF and cross-protocol pivots by rejecting link-local/unspecified hosts
+    /// globally and enforcing exact origin + detected-provider parity whenever `main_url` is set.
+    pub fn validate_breakout_join_url(
+        &self,
+        main_url: Option<&str>,
+        join_url: &str,
+    ) -> Result<(), String> {
+        let parsed_origin = conflux_common::derive_http_origin(join_url)
+            .ok_or_else(|| "Refused invalid breakout room URL".to_string())?;
+        let authority = parsed_origin.split("://").nth(1).unwrap_or("");
+        let host = if let Some(rest) = authority.strip_prefix('[') {
+            rest.split(']').next().unwrap_or("")
+        } else {
+            authority.split(':').next().unwrap_or("")
+        };
+        if conflux_common::is_link_local_or_unspecified_host(host) {
+            return Err("Refused unsafe breakout room host".to_string());
+        }
+        if let Some(main) = main_url
+            && let Some(main_origin) = conflux_common::derive_http_origin(main)
+        {
+            if !conflux_common::is_same_origin(&main_origin, &parsed_origin) {
+                return Err("Refused cross-origin breakout room URL".to_string());
+            }
+            let main_proto = self.detect(main).map(|p| p.protocol_id());
+            let join_proto = self.detect(join_url).map(|p| p.protocol_id());
+            if main_proto.is_some() && join_proto != main_proto {
+                return Err("Refused cross-protocol breakout room URL".to_string());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Redacts SDES-SRTP master keys (`a=crypto:`), ICE passwords (`a=ice-pwd:`), and DTLS

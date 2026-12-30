@@ -194,18 +194,19 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
                     if !drag_active {
                         let sw = stage_vp.width().max(0) as u32;
                         let sh = stage_vp.height().max(0) as u32;
-                        let rdp_inline = m.is_stage_content_inline();
+                        let stage_content_inline = m.is_stage_content_inline();
                         let cap_changed = if is_strip_mode {
                             let dock_self = m
                                 .docked_self_tile
                                 .as_ref()
                                 .and_then(|w| w.upgrade())
                                 .is_some();
-                            let spotlight_slots = m.effective_strip_spotlight_slots(rdp_inline);
+                            let spotlight_slots =
+                                m.effective_strip_spotlight_slots(stage_content_inline);
                             let new_cap =
                                 crate::stage::page_size_for_mode_and_strip_with_self_and_spotlight(
                                     m.layout_mode,
-                                    rdp_inline,
+                                    stage_content_inline,
                                     dock_self,
                                     spotlight_slots,
                                     sw,

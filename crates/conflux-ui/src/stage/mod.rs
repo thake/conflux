@@ -40,7 +40,7 @@ pub(crate) fn rebuild_stage(
     let (
         mode,
         pinned,
-        rdp_inline,
+        stage_content_inline,
         stage_is_whiteboard,
         tiles,
         audio_only_names,
@@ -60,7 +60,7 @@ pub(crate) fn rebuild_stage(
         let mut m = media.borrow_mut();
         m.docked_self_tile = None;
         let dock_self = m.should_dock_self_view(self_paintable.is_some());
-        let rdp_inline = m.is_stage_content_inline();
+        let stage_content_inline = m.is_stage_content_inline();
         let audio_only: Vec<String> = if m.hide_non_video {
             Vec::new()
         } else {
@@ -90,7 +90,7 @@ pub(crate) fn rebuild_stage(
         (
             m.layout_mode,
             m.pinned_ssrcs.clone(),
-            rdp_inline,
+            stage_content_inline,
             m.stage_is_whiteboard,
             stage_tiles,
             audio_only,
@@ -141,7 +141,7 @@ pub(crate) fn rebuild_stage(
     let stage_h = stage_container.height().max(0) as u32;
     let plan = compute_stage_plan_for_strip_with_self(
         mode,
-        rdp_inline,
+        stage_content_inline,
         dock_self,
         &pinned,
         stage_page,
@@ -161,7 +161,7 @@ pub(crate) fn rebuild_stage(
         }
     }
 
-    if rdp_inline || !popout_open {
+    if stage_content_inline || !popout_open {
         detach_picture(screen_picture);
     }
     while let Some(child) = stage_container.first_child() {
@@ -244,17 +244,17 @@ pub(crate) fn rebuild_stage(
     // Build primary spotlight widget directly from `plan.spotlight_indices` without cloning tiles.
     let build_spotlight_widget = || -> Option<gtk4::Widget> {
         let spot_count = plan.spotlight_indices.len();
-        if rdp_inline && spot_count == 0 {
+        if stage_content_inline && spot_count == 0 {
             return Some(make_stage_screen_card().upcast());
         }
-        if !rdp_inline && spot_count == 1 {
+        if !stage_content_inline && spot_count == 1 {
             let t = &tiles[plan.spotlight_indices[0]];
             return Some(make_tile(t, pinned.contains(&t.ssrc), None).upcast());
         }
         if spot_count > 0 {
             let mut spot_items: Vec<gtk4::Widget> =
-                Vec::with_capacity(spot_count + usize::from(rdp_inline));
-            if rdp_inline {
+                Vec::with_capacity(spot_count + usize::from(stage_content_inline));
+            if stage_content_inline {
                 spot_items.push(make_stage_screen_card().upcast());
             }
             for &idx in &plan.spotlight_indices {
@@ -403,7 +403,8 @@ pub(crate) fn rebuild_stage(
         Some((row, tile_widgets))
     };
 
-    let has_anything = rdp_inline || !tiles.is_empty() || !audio_only_names.is_empty() || dock_self;
+    let has_anything =
+        stage_content_inline || !tiles.is_empty() || !audio_only_names.is_empty() || dock_self;
     let (stage_is_wb, pip_drag_active) = {
         let mut m = media.borrow_mut();
         m.last_stage_grid_cols = 0;
@@ -450,7 +451,7 @@ pub(crate) fn rebuild_stage(
                 stage_container.append(&empty_placeholder());
             } else {
                 let mut video_items: Vec<gtk4::Widget> = Vec::new();
-                if rdp_inline {
+                if stage_content_inline {
                     video_items.push(make_stage_screen_card().upcast());
                 }
                 for &idx in &plan.visible_gallery_indices {

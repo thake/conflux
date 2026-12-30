@@ -63,7 +63,7 @@ pub(crate) fn compute_focus_order(tiles: &[StageTileInput]) -> Vec<usize> {
 #[cfg(test)]
 pub(crate) fn compute_stage_plan(
     mode: LayoutMode,
-    rdp_inline: bool,
+    stage_content_inline: bool,
     pinned: &[u32],
     stage_page: usize,
     tiles: &[StageTileInput],
@@ -71,7 +71,7 @@ pub(crate) fn compute_stage_plan(
 ) -> StagePlan {
     compute_stage_plan_for_size(
         mode,
-        rdp_inline,
+        stage_content_inline,
         pinned,
         stage_page,
         tiles,
@@ -86,7 +86,7 @@ pub(crate) fn compute_stage_plan(
 #[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn compute_stage_plan_for_size(
     mode: LayoutMode,
-    rdp_inline: bool,
+    stage_content_inline: bool,
     pinned: &[u32],
     stage_page: usize,
     tiles: &[StageTileInput],
@@ -97,7 +97,7 @@ pub(crate) fn compute_stage_plan_for_size(
 ) -> StagePlan {
     compute_stage_plan_for_strip(
         mode,
-        rdp_inline,
+        stage_content_inline,
         pinned,
         stage_page,
         tiles,
@@ -110,13 +110,13 @@ pub(crate) fn compute_stage_plan_for_size(
     )
 }
 
-/// Computes the deterministic [`StagePlan`] for `mode`, `rdp_inline`, `pinned`, `stage_page`,
+/// Computes the deterministic [`StagePlan`] for `mode`, `stage_content_inline`, `pinned`, `stage_page`,
 /// `tiles`, `audio_only_count`, live `(stage_w, stage_h)` pixel dimensions, user-dragged strip
 /// sizes, and the configured `max_videos_per_page`.
 #[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn compute_stage_plan_for_strip(
     mode: LayoutMode,
-    rdp_inline: bool,
+    stage_content_inline: bool,
     pinned: &[u32],
     stage_page: usize,
     tiles: &[StageTileInput],
@@ -129,7 +129,7 @@ pub(crate) fn compute_stage_plan_for_strip(
 ) -> StagePlan {
     compute_stage_plan_for_strip_with_self(
         mode,
-        rdp_inline,
+        stage_content_inline,
         false,
         pinned,
         stage_page,
@@ -149,7 +149,7 @@ pub(crate) fn compute_stage_plan_for_strip(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_stage_plan_for_strip_with_self(
     mode: LayoutMode,
-    rdp_inline: bool,
+    stage_content_inline: bool,
     dock_self: bool,
     pinned: &[u32],
     stage_page: usize,
@@ -168,13 +168,13 @@ pub(crate) fn compute_stage_plan_for_strip_with_self(
     let spotlight_slots = if mode == LayoutMode::Gallery || mode == LayoutMode::Focus {
         1
     } else if pinned_visible_count > 0 {
-        pinned_visible_count + usize::from(rdp_inline)
+        pinned_visible_count + usize::from(stage_content_inline)
     } else {
         1
     };
     let page_size = page_size_for_mode_and_strip_with_self_and_spotlight(
         mode,
-        rdp_inline,
+        stage_content_inline,
         dock_self,
         spotlight_slots,
         stage_w,
@@ -185,7 +185,7 @@ pub(crate) fn compute_stage_plan_for_strip_with_self(
     );
     match mode {
         LayoutMode::Gallery => {
-            let (clamped_page, total_pages) = if tiles.is_empty() && !rdp_inline {
+            let (clamped_page, total_pages) = if tiles.is_empty() && !stage_content_inline {
                 clamp_page(stage_page, audio_only_count, GALLERY_AVATAR_PAGE_SIZE)
             } else {
                 clamp_page(stage_page, tiles.len(), page_size)
@@ -239,7 +239,7 @@ pub(crate) fn compute_stage_plan_for_strip_with_self(
                     let (cp, tp) = clamp_page(stage_page, strip_len, page_size);
                     (pinned_indices, cp, tp)
                 }
-            } else if rdp_inline {
+            } else if stage_content_inline {
                 if mode == LayoutMode::Focus {
                     (Vec::new(), 0, 1)
                 } else {

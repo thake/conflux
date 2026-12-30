@@ -14,7 +14,7 @@ pub(crate) fn compute_remote_tile_viewports(
     stage_w: u32,
     stage_h: u32,
     scale_factor: u32,
-    rdp_inline: bool,
+    stage_content_inline: bool,
     pinned: &[u32],
     screen_share_ssrc: Option<u32>,
     active_speaker_ssrc: Option<u32>,
@@ -29,7 +29,7 @@ pub(crate) fn compute_remote_tile_viewports(
         stage_w,
         stage_h,
         scale_factor,
-        rdp_inline,
+        stage_content_inline,
         pinned,
         screen_share_ssrc,
         active_speaker_ssrc,
@@ -49,7 +49,7 @@ pub(crate) fn compute_remote_tile_viewports_with_strip(
     stage_w: u32,
     stage_h: u32,
     scale_factor: u32,
-    rdp_inline: bool,
+    stage_content_inline: bool,
     pinned: &[u32],
     screen_share_ssrc: Option<u32>,
     active_speaker_ssrc: Option<u32>,
@@ -66,7 +66,7 @@ pub(crate) fn compute_remote_tile_viewports_with_strip(
         stage_w,
         stage_h,
         scale_factor,
-        rdp_inline,
+        stage_content_inline,
         false,
         pinned,
         screen_share_ssrc,
@@ -87,7 +87,7 @@ pub(crate) fn compute_remote_tile_viewports_with_strip_and_self(
     stage_w: u32,
     stage_h: u32,
     scale_factor: u32,
-    rdp_inline: bool,
+    stage_content_inline: bool,
     dock_self: bool,
     pinned: &[u32],
     screen_share_ssrc: Option<u32>,
@@ -109,7 +109,7 @@ pub(crate) fn compute_remote_tile_viewports_with_strip_and_self(
         stage_w,
         stage_h,
         f64::from(scale_factor.max(1)),
-        rdp_inline,
+        stage_content_inline,
         dock_self,
         pinned,
         active_speaker_ssrc,
@@ -129,7 +129,7 @@ pub(crate) fn compute_remote_tile_viewports_detailed(
     stage_w: u32,
     stage_h: u32,
     scale_factor: f64,
-    rdp_inline: bool,
+    stage_content_inline: bool,
     dock_self: bool,
     pinned: &[u32],
     active_speaker_ssrc: Option<u32>,
@@ -179,7 +179,7 @@ pub(crate) fn compute_remote_tile_viewports_detailed(
         .collect();
     let plan = super::layout::compute_stage_plan_for_strip_with_self(
         mode,
-        rdp_inline,
+        stage_content_inline,
         dock_self,
         pinned,
         stage_page,
@@ -198,7 +198,7 @@ pub(crate) fn compute_remote_tile_viewports_detailed(
             let visible_set: std::collections::HashSet<usize> =
                 plan.visible_gallery_indices.iter().copied().collect();
             let visible_count = plan.visible_gallery_indices.len()
-                + usize::from(rdp_inline)
+                + usize::from(stage_content_inline)
                 + usize::from(dock_self);
             let cols =
                 super::paging::optimal_grid_columns(visible_count, sw as i32, sh as i32) as u32;
@@ -231,7 +231,7 @@ pub(crate) fn compute_remote_tile_viewports_detailed(
                 plan.visible_strip_indices.iter().copied().collect();
             let has_strip =
                 mode != LayoutMode::Focus && (!plan.all_strip_indices.is_empty() || dock_self);
-            let spot_n = (plan.spotlight_indices.len() + usize::from(rdp_inline)).max(1);
+            let spot_n = (plan.spotlight_indices.len() + usize::from(stage_content_inline)).max(1);
             let (h_tile_w, h_tile_h) =
                 super::paging::horizontal_strip_tile_size(horizontal_strip_h);
             let (r_tile_w, r_tile_h) = super::paging::vertical_strip_tile_size(right_strip_w);
@@ -313,7 +313,7 @@ pub(crate) fn sync_remote_video_viewports(
     let Some(cmd_tx) = m.webrtc_cmd_tx.clone() else {
         return;
     };
-    let rdp_inline = m.is_stage_content_inline();
+    let stage_content_inline = m.is_stage_content_inline();
     let popped_ss_ssrc = m.popped_webrtc_screenshare_ssrc();
     let popped_ss_mid = popped_ss_ssrc.and_then(|s| {
         m.remote_tiles
@@ -378,7 +378,7 @@ pub(crate) fn sync_remote_video_viewports(
         stage_w,
         stage_h,
         frac_scale,
-        rdp_inline,
+        stage_content_inline,
         dock_self,
         &m.pinned_ssrcs,
         active_speaker_ssrc,

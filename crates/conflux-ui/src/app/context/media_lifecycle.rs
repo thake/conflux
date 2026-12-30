@@ -520,7 +520,7 @@ impl AppContext {
     pub(crate) fn sync_whiteboard_toolbar_visibility(&self) {
         let can_draw = self.can_whiteboard_draw.get();
         let has_slide = self.active_slide_for_draw.borrow().is_some();
-        let (wb_hidden, popped, has_webrtc_ss, non_wb_rdp, mode, pip_strip) = {
+        let (wb_hidden, popped, has_webrtc_ss, non_wb_stage_content, mode, pip_strip) = {
             let m = self.media.borrow();
             let has_ss = m
                 .remote_tiles
@@ -542,7 +542,7 @@ impl AppContext {
             && !wb_hidden
             && !popped
             && !has_webrtc_ss
-            && !non_wb_rdp;
+            && !non_wb_stage_content;
         self.meeting.whiteboard_draw_bar.set_visible(show_bar);
         self.meeting.wb_draw_toggle_btn.set_sensitive(has_slide);
         self.meeting.wb_color_btn.set_sensitive(has_slide);

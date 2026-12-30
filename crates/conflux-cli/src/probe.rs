@@ -17,60 +17,6 @@ use tokio::io::{self, AsyncBufReadExt, BufReader};
 use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
 
-pub(crate) async fn run_probe(url: String) -> Result<(), Box<dyn std::error::Error>> {
-    let client = MeetingClient::new()?;
-    let report = client.probe(&url).await?;
-    let parsed = &report.meeting_url;
-    let info = &report.launcher;
-    println!("=== Parsed Meeting URL ===");
-    println!("  Host:           {}", parsed.host);
-    println!("  Organizer:      {}", parsed.organizer);
-    println!(
-        "  Meeting ID:     {}",
-        parsed.meeting_id.as_deref().unwrap_or("<missing>")
-    );
-    println!("  Launcher URL:   {}", parsed.launcher_url());
-    println!("\n=== Server Join Launcher Response ===");
-    println!("  HTTP Status:    {}", info.http_status);
-    println!(
-        "  Server FQDN:    {}",
-        info.server_fqdn.as_deref().unwrap_or("<none>")
-    );
-    println!(
-        "  Server Build:   {}",
-        info.server_build.as_deref().unwrap_or("<unknown>")
-    );
-    println!("  Valid Meeting:  {}", info.valid_meeting);
-    println!("  Web App (LWA):  {}", info.is_lwa_enabled);
-    if let Some(on_prem) = info.is_on_prem {
-        println!("  On-Premises:    {on_prem}");
-    }
-    if let Some(uri) = &info.conference_uri {
-        println!("  Conference URI: {uri}");
-    }
-    if info.conference_key.is_some() {
-        println!("  Conference Key: [REDACTED]");
-    }
-    if let Some(ucwa) = &info.ucwa_public_url {
-        println!("  UCWA Public:    {ucwa}");
-    }
-    if let Some(reach) = &info.reach_url {
-        println!("  ReachClient:    {reach}");
-    }
-    if let Some(oauth) = &report.oauth_challenge {
-        println!("\n=== UCWA Anonymous OAuth Discovery ===");
-        println!("  Token URL:      {}", oauth.token_url);
-        println!("  Grant Type:     {}", oauth.grant_type);
-    }
-    if let Some(code) = &info.error_code {
-        println!("  Error Code:     {code}");
-    }
-    if let Some(diag) = &info.diag_info {
-        println!("  Diagnostics:    {diag}");
-    }
-    Ok(())
-}
-
 pub(crate) async fn run_turn_probe(url: String) -> Result<(), Box<dyn std::error::Error>> {
     let mut client = MeetingClient::new()?;
     client.join(&url, "Turn Probe").await?;
