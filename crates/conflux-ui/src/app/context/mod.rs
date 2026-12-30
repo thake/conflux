@@ -725,9 +725,10 @@ impl AppContext {
             .poll_start_yn_btn
             .set_label(&tr("polls.start_yn"));
         self.meeting.breakout_template_name_entry.set_text("");
-        self.meeting
-            .breakout_template_save_btn
-            .set_label(&tr("breakouts.template_save"));
+        crate::ui_helpers::set_ellipsizing_button_text(
+            &self.meeting.breakout_template_save_btn,
+            &tr("breakouts.template_save"),
+        );
         self.meeting.breakout_template_save_btn.set_sensitive(false);
         self.programmatic_breakout_tpl.set(false);
         let (def_rooms, def_mins) = {

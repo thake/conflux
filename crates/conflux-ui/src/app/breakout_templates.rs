@@ -210,13 +210,14 @@ pub(crate) fn sync_template_save_button_state(ctx: &AppContext) {
     ctx.meeting
         .breakout_template_save_btn
         .set_sensitive(sensitive);
-    ctx.meeting
-        .breakout_template_save_btn
-        .set_label(&tr(if is_update {
+    crate::ui_helpers::set_ellipsizing_button_text(
+        &ctx.meeting.breakout_template_save_btn,
+        &tr(if is_update {
             "breakouts.template_update"
         } else {
             "breakouts.template_save"
-        }));
+        }),
+    );
 }
 
 /// Rebuilds the saved-templates `DropDown` from `media.borrow().settings.breakout_templates`.

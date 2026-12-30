@@ -566,6 +566,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     .map(|(_, n)| n.clone());
                 m.roster_participants.retain(|(pid, _)| pid != &id);
                 m.participant_meta.remove(&id);
+                m.pending_participant_row_swaps.remove(&id);
                 m.raised_hands.remove(&id);
                 m.muted_participants.remove(&id);
                 m.clear_active_reaction(&id, name.as_deref().unwrap_or(""));

@@ -506,6 +506,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     let rt_p = Arc::clone(&rt_for_media);
                     let tx_p = tx_for_media.clone();
                     let vote_sgen = Arc::clone(&session_gen_for_loop);
+                    let current_poll_id_vote = Rc::clone(&current_poll_id_for_loop);
                     let opt_box_c = poll_options_for_loop.clone();
                     let vote_lbl_c = vote_lbl.clone();
                     let raw_lbl = btn_lbl.clone();
@@ -565,6 +566,8 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                         let polls_slot = Arc::clone(&polls_slot);
                         let tx_p = tx_p.clone();
                         let sgen = vote_sgen.load(std::sync::atomic::Ordering::SeqCst);
+                        let vote_sgen_err = Arc::clone(&vote_sgen);
+                        let current_poll_id_err = Rc::clone(&current_poll_id_vote);
                         let opt_box_err = opt_box_c.downgrade();
                         let media_err = Rc::clone(&media_vote);
                         let (res_tx, res_rx) = tokio::sync::oneshot::channel::<bool>();
@@ -590,6 +593,12 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                         });
                         glib::spawn_future_local(async move {
                             if !res_rx.await.unwrap_or(true) {
+                                if vote_sgen_err.load(std::sync::atomic::Ordering::SeqCst) != sgen
+                                    || current_poll_id_err.borrow().as_deref()
+                                        != Some(pid_err.as_str())
+                                {
+                                    return;
+                                }
                                 let still_current = {
                                     let mut m = media_err.borrow_mut();
                                     let matches = if expected_ids.is_empty() {

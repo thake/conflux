@@ -469,6 +469,17 @@ pub(crate) fn format_compact_protocol_badge(detail: &str) -> String {
     trimmed.chars().take(28).collect()
 }
 
+/// Updates the visible text and tooltip of a [`Button`] whose child is a custom ellipsizing
+/// [`gtk4::Label`] without replacing the child widget (which `Button::set_label` would do).
+pub(crate) fn set_ellipsizing_button_text(btn: &Button, text: &str) {
+    if let Some(lbl) = btn.child().and_downcast::<gtk4::Label>() {
+        lbl.set_text(text);
+    } else {
+        btn.set_label(text);
+    }
+    btn.set_tooltip_text(Some(text));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

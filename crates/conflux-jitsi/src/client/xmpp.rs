@@ -118,13 +118,15 @@ impl JitsiClient {
                                 ));
                                 break;
                             }
-                            let ping_id = format!("ping-{}", Uuid::new_v4().simple());
-                            let ping_iq = format!(
-                                "<iq id='{ping_id}' to='{}' type='get' xmlns='jabber:client'><ping xmlns='urn:xmpp:ping'/></iq>",
-                                xml_escape_attr(&domain)
-                            );
-                            if sink.send(Message::Text(ping_iq.into())).await.is_err() {
-                                break;
+                            if bound {
+                                let ping_id = format!("ping-{}", Uuid::new_v4().simple());
+                                let ping_iq = format!(
+                                    "<iq id='{ping_id}' to='{}' type='get' xmlns='jabber:client'><ping xmlns='urn:xmpp:ping'/></iq>",
+                                    xml_escape_attr(&domain)
+                                );
+                                if sink.send(Message::Text(ping_iq.into())).await.is_err() {
+                                    break;
+                                }
                             }
                         }
                         Some(internal) = internal_rx.recv() => {
@@ -814,6 +816,7 @@ impl JitsiClient {
                     connected_emitted = false;
                     last_is_moderator = None;
                     last_rx = tokio::time::Instant::now();
+                    ping_iv.reset();
                     continue 'outer;
                 }
                 break 'outer;

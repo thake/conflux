@@ -578,6 +578,8 @@ impl PresenterWindow {
 
     pub(crate) fn hide(&self) {
         self.clear_tiles();
+        self.title_lbl.set_tooltip_text(None);
+        self.window.set_title(Some(&tr("presenter.window_title")));
         self.window.set_visible(false);
     }
 

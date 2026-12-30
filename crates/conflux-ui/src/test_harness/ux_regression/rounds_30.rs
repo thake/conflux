@@ -244,7 +244,14 @@ pub(super) async fn run_rounds_30(
         h.breakout_template_save_btn.emit_clicked();
         tick().await;
         let saved_count = h.media.borrow().settings.breakout_templates.len();
-        let label_is_update = h.breakout_template_save_btn.label().as_deref() == Some("Update");
+        let label_is_update = h
+            .breakout_template_save_btn
+            .child()
+            .and_downcast::<gtk4::Label>()
+            .is_some_and(|l| {
+                l.text().as_str() == "Update" && l.ellipsize() == gtk4::pango::EllipsizeMode::End
+            })
+            && h.breakout_template_save_btn.tooltip_text().as_deref() == Some("Update");
 
         // Duplicate selected template -> creates "🚀 Sprint Workshop (Copy)" and selects it
         h.breakout_template_duplicate_btn.emit_clicked();

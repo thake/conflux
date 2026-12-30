@@ -647,8 +647,10 @@ pub(crate) fn spawn_snapshot_capture(w: SnapshotWidgets, dir: PathBuf) {
         w.breakout_template_delete_btn.set_sensitive(true);
         w.breakout_template_name_entry
             .set_text("🚀 Sprint Workshop");
-        w.breakout_template_save_btn
-            .set_label(&tr("breakouts.template_update"));
+        crate::ui_helpers::set_ellipsizing_button_text(
+            &w.breakout_template_save_btn,
+            &tr("breakouts.template_update"),
+        );
         w.breakout_template_save_btn.set_sensitive(true);
         w.breakouts_list.set_visible(false);
         w.breakout_setup_box.set_visible(true);

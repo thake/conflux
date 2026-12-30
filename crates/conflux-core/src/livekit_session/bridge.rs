@@ -109,7 +109,7 @@ pub(crate) async fn spawn_livekit_media_bridge<H: LiveKitBridgeHooks>(
     let label = hooks.label();
     let outbound_tx = match session.publisher_outbound_tx().await {
         Some(tx) => tx,
-        None if !session.join_info.can_publish => {
+        None if !session.can_publish_now() => {
             // Subscribe-only LiveKit token: keep the permanent `ResilientOutboundPump` channel
             // open so a mid-call `can_publish: false -> true` permission promotion activates
             // outbound Mic/Camera/ScreenShare immediately without re-bridging the UI.
