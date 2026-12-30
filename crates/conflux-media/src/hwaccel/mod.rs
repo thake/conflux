@@ -432,13 +432,23 @@ pub fn preferred_auto_video_codec() -> VideoCodec {
     if !is_hw_accel_enabled() {
         return VideoCodec::Vp8;
     }
-    preferred_hw_encode_codec(probe_capabilities(), true)
+    let caps = probe_capabilities();
+    if caps.h264_enc.is_some() && gst::ElementFactory::find("h264parse").is_none() {
+        // WebRTC H.264 publishing requires `h264parse` (`gst-plugins-bad`) for AU alignment &
+        // SPS/PPS insertion; skip H.264 auto-selection so VP9/VP8/AV1 HW or CPU VP8 is chosen.
+        let mut without_h264 = caps.clone();
+        without_h264.h264_enc = None;
+        return preferred_hw_encode_codec(&without_h264, true);
+    }
+    preferred_hw_encode_codec(caps, true)
 }
 
 /// Returns `true` when hardware H.264 encoding is both enabled and verified working on this GPU.
 /// Used by WebRTC backends to prefer H.264 (with VP8 fallback) over software VP8.
 pub fn should_prefer_h264_encode() -> bool {
-    is_hw_accel_enabled() && probe_capabilities().h264_enc.is_some()
+    is_hw_accel_enabled()
+        && probe_capabilities().h264_enc.is_some()
+        && gst::ElementFactory::find("h264parse").is_some()
 }
 
 /// Returns `true` when at least one usable local GStreamer AV1 **encoder** is available
@@ -455,6 +465,9 @@ pub fn has_av1_encode_support() -> bool {
 /// Returns `true` when at least one usable local GStreamer AV1 **decoder** is available
 /// (honoring `--no-hw-accel` / Settings toggle and live-verified GPU capabilities).
 pub fn has_av1_decode_support() -> bool {
+    if gst::ElementFactory::find("av1parse").is_none() {
+        return false;
+    }
     if gst::ElementFactory::find("dav1ddec").is_some()
         || gst::ElementFactory::find("av1dec").is_some()
     {
@@ -469,8 +482,12 @@ pub fn has_av1_support() -> bool {
 }
 
 /// Returns `true` when at least one usable local GStreamer H.264 **encoder** is available
-/// (honoring `--no-hw-accel` / Settings toggle and live-verified GPU capabilities).
+/// for WebRTC publishing (honoring `--no-hw-accel` / Settings toggle, live-verified GPU
+/// capabilities, and required `h264parse` AU framing element).
 pub fn has_h264_encode_support() -> bool {
+    if gst::ElementFactory::find("h264parse").is_none() {
+        return false;
+    }
     if gst::ElementFactory::find("x264enc").is_some()
         || gst::ElementFactory::find("openh264enc").is_some()
     {
