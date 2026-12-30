@@ -380,5 +380,9 @@
   "chat.recipient_left": "Le destinataire privé est parti — choisissez un autre destinataire avant d'envoyer",
   "dock.reactions_tooltip": "Envoyer une réaction",
   "stage.popout_nothing_shared": "Aucun écran partagé ni tableau blanc à détacher",
-  "media.camera_failed": "Caméra indisponible : {err}"
+  "media.camera_failed": "Caméra indisponible : {err}",
+  "dock.fullscreen": "Plein écran",
+  "dock.exit_fullscreen": "Quitter le plein écran",
+  "dock.exit_fullscreen_tooltip": "Quitter le plein écran (F11)",
+  "media.mic_switch_failed": "Microphone indisponible après le changement de périphérique"
 }

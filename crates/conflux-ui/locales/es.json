@@ -380,5 +380,9 @@
   "chat.recipient_left": "El destinatario privado salió — selecciona un nuevo destinatario antes de enviar",
   "dock.reactions_tooltip": "Enviar reacción",
   "stage.popout_nothing_shared": "No hay pantalla compartida ni pizarra para separar",
-  "media.camera_failed": "Cámara no disponible: {err}"
+  "media.camera_failed": "Cámara no disponible: {err}",
+  "dock.fullscreen": "Pantalla completa",
+  "dock.exit_fullscreen": "Salir de pantalla completa",
+  "dock.exit_fullscreen_tooltip": "Salir de pantalla completa (F11)",
+  "media.mic_switch_failed": "Micrófono no disponible tras el cambio de dispositivo"
 }

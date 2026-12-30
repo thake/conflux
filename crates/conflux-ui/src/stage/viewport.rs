@@ -301,8 +301,7 @@ pub(crate) fn sync_remote_video_viewports(
     let Some(cmd_tx) = m.webrtc_cmd_tx.clone() else {
         return;
     };
-    let rdp_inline =
-        m.rdp_active && m.popout_window.is_none() && !(m.stage_is_whiteboard && m.hide_whiteboard);
+    let rdp_inline = m.is_rdp_inline();
     let presenter_strip_indices: Vec<usize> =
         if let Some(pw) = m.presenter_window.as_ref().filter(|pw| pw.is_visible()) {
             let cam_labels: Vec<(usize, &str)> = m

@@ -82,7 +82,6 @@ pub(crate) fn handle_switch_to_breakout_room(
     let breakout_gen_for_loop = Arc::clone(&ctx.breakout_gen);
     let breakout_label_for_loop = ctx.meeting.breakout_active_label.clone();
     let breakout_task_for_loop = Arc::clone(&ctx.breakout_event_task);
-    let breakouts_list_for_loop = ctx.meeting.breakouts_list.clone();
     let chat_list = ctx.meeting.chat_list.clone();
     let chat_recipient_dd_for_loop = ctx.meeting.chat_recipient_dropdown.clone();
     let chat_recipients_for_loop = Rc::clone(&ctx.chat_recipients);
@@ -168,17 +167,9 @@ pub(crate) fn handle_switch_to_breakout_room(
     wb_draw_bar_for_loop.set_visible(false);
     popout_check_for_loop.set_active(false);
     ctx.reset_poll_ui(true);
-    fn enable_br_buttons(w: &gtk4::Widget) {
-        if let Ok(b) = w.clone().downcast::<gtk4::Button>() {
-            b.set_sensitive(true);
-        }
-        let mut c = w.first_child();
-        while let Some(child) = c {
-            enable_br_buttons(&child);
-            c = child.next_sibling();
-        }
-    }
-    enable_br_buttons(breakouts_list_for_loop.upcast_ref());
+    ctx.meeting.participants_search.set_text("");
+    ctx.meeting.chat_new_msgs_btn.set_visible(false);
+    super::conference_events::collaboration::sync_breakout_room_button_states(ctx);
     sync_chat_recipient_dropdown(
         &chat_recipient_dd_for_loop,
         &chat_recipients_for_loop,
@@ -189,7 +180,7 @@ pub(crate) fn handle_switch_to_breakout_room(
     set_dock_btn_state(
         &raise_hand_for_loop,
         "conflux-hand-symbolic",
-        "Raise Hand",
+        &tr("dock.raise_hand"),
         DockStyle::Normal,
     );
     while let Some(child) = participants_list.first_child() {
@@ -530,7 +521,6 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
     let breakout_banner_for_loop = ctx.meeting.breakout_active_banner.clone();
     let breakout_gen_for_loop = Arc::clone(&ctx.breakout_gen);
     let breakout_task_for_loop = Arc::clone(&ctx.breakout_event_task);
-    let breakouts_list_for_loop = ctx.meeting.breakouts_list.clone();
     let chat_list = ctx.meeting.chat_list.clone();
     let chat_recipient_dd_for_loop = ctx.meeting.chat_recipient_dropdown.clone();
     let chat_recipients_for_loop = Rc::clone(&ctx.chat_recipients);
@@ -610,17 +600,9 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
     wb_draw_bar_for_loop.set_visible(false);
     popout_check_for_loop.set_active(false);
     ctx.reset_poll_ui(true);
-    fn enable_br_buttons(w: &gtk4::Widget) {
-        if let Ok(b) = w.clone().downcast::<gtk4::Button>() {
-            b.set_sensitive(true);
-        }
-        let mut c = w.first_child();
-        while let Some(child) = c {
-            enable_br_buttons(&child);
-            c = child.next_sibling();
-        }
-    }
-    enable_br_buttons(breakouts_list_for_loop.upcast_ref());
+    ctx.meeting.participants_search.set_text("");
+    ctx.meeting.chat_new_msgs_btn.set_visible(false);
+    super::conference_events::collaboration::sync_breakout_room_button_states(ctx);
     sync_chat_recipient_dropdown(
         &chat_recipient_dd_for_loop,
         &chat_recipients_for_loop,
@@ -631,7 +613,7 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
     set_dock_btn_state(
         &raise_hand_for_loop,
         "conflux-hand-symbolic",
-        "Raise Hand",
+        &tr("dock.raise_hand"),
         DockStyle::Normal,
     );
     while let Some(child) = participants_list.first_child() {

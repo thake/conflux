@@ -380,5 +380,9 @@
   "chat.recipient_left": "O destinatário privado saiu — selecione um novo destinatário antes de enviar",
   "dock.reactions_tooltip": "Enviar reação",
   "stage.popout_nothing_shared": "Nenhuma tela compartilhada ou quadro branco para destacar",
-  "media.camera_failed": "Câmera indisponível: {err}"
+  "media.camera_failed": "Câmera indisponível: {err}",
+  "dock.fullscreen": "Tela cheia",
+  "dock.exit_fullscreen": "Sair da tela cheia",
+  "dock.exit_fullscreen_tooltip": "Sair da tela cheia (F11)",
+  "media.mic_switch_failed": "Microfone indisponível após a troca de dispositivo"
 }

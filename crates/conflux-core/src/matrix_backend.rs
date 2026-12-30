@@ -220,6 +220,9 @@ impl MatrixBackend {
                                 let _ = tx.send(ConferenceEvent::StateChanged(m));
                             }
                         }
+                        MatrixEvent::SelfUserId(uid) => {
+                            let _ = tx.send(ConferenceEvent::SelfParticipantId(uid));
+                        }
                         MatrixEvent::ParticipantJoined(p) => {
                             let _ = tx.send(ConferenceEvent::ParticipantJoined(
                                 map_participant_with_lk(p, &lk_media_bg),
@@ -581,13 +584,14 @@ impl MeetingBackend for MatrixBackend {
         self.abort_media_tasks();
         let lk_events = session.client.subscribe();
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        let self_user_id = self.client.user_id().await;
         // Populate any missing entries from `join_info` without overwriting newer state.
         if let Ok(mut cache) = self.lk_media_state.lock()
             && let Ok(mut sids) = self.lk_sid_to_user.lock()
         {
             for p in &session.join_info.other_participants {
                 let uid = normalize_matrix_speaker_key(&p.identity);
-                if !uid.is_empty() {
+                if !uid.is_empty() && (self_user_id.is_empty() || uid != self_user_id) {
                     cache
                         .entry(uid.clone())
                         .or_insert_with(|| extract_lk_media_state(p));
@@ -602,7 +606,6 @@ impl MeetingBackend for MatrixBackend {
             .publish_audio_and_video("", cam_w as u32, cam_h as u32, bind_addr)
             .await?;
 
-        let self_user_id = self.client.user_id().await;
         let local_sid = session.join_info.local_sid.clone();
         let local_identity = session.join_info.local_identity.clone();
 

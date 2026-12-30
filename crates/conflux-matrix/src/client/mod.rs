@@ -70,6 +70,7 @@ pub struct MatrixChatMessage {
 #[derive(Debug, Clone)]
 pub enum MatrixEvent {
     StateChanged(MatrixState),
+    SelfUserId(String),
     ParticipantJoined(MatrixParticipant),
     ParticipantUpdated(MatrixParticipant),
     ParticipantLeft {
@@ -471,6 +472,11 @@ impl MatrixClient {
             s.polls.clear();
             s.poll_voters.clear();
             s.typing_users.clear();
+        }
+        if !user_id.is_empty() {
+            let _ = self
+                .events_tx
+                .send(MatrixEvent::SelfUserId(user_id.clone()));
         }
 
         // 3. Initial /sync + best-effort MSC4143 /_matrix/client/v1/rtc/transports discovery

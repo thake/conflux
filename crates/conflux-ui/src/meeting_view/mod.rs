@@ -44,6 +44,7 @@ pub(crate) struct MeetingView {
     pub(crate) typing_label: Label,
     pub(crate) mod_controls_bar: GtkBox,
     pub(crate) mod_mute_all_btn: Button,
+    pub(crate) participants_search: gtk4::SearchEntry,
     pub(crate) participants_list: ListBox,
     pub(crate) reaction_toast_label: Label,
     pub(crate) reactions_btn: MenuButton,
@@ -53,6 +54,7 @@ pub(crate) struct MeetingView {
     pub(crate) pres_page_label: Label,
     pub(crate) pres_next_btn: Button,
     pub(crate) pres_upload_btn: Button,
+    pub(crate) pres_more_upload_btn: Button,
     pub(crate) wb_draw_toggle_btn: gtk4::ToggleButton,
     pub(crate) wb_color_btn: Button,
     pub(crate) wb_clear_btn: Button,
@@ -502,6 +504,7 @@ impl MeetingView {
         let typing_label = drawer.typing_label;
         let mod_controls_bar = drawer.mod_controls_bar;
         let mod_mute_all_btn = drawer.mod_mute_all_btn;
+        let participants_search = drawer.participants_search;
         let participants_list = drawer.participants_list;
         let breakouts_list = drawer.breakouts_list;
         let breakout_setup_box = drawer.breakout_setup_box;
@@ -699,11 +702,19 @@ impl MeetingView {
             .margin_end(8)
             .width_request(180)
             .build();
+        let pres_more_upload_btn = make_dock_button(
+            "document-open-symbolic",
+            &tr("presentation.upload_dialog_title"),
+            &tr("presentation.upload_slides"),
+            DockStyle::Normal,
+        );
+        pres_more_upload_btn.set_visible(false);
         for btn in [
             &speaker_btn,
             &people_dock_btn,
             &breakouts_dock_btn,
             &polls_dock_btn,
+            &pres_more_upload_btn,
         ] {
             btn.set_hexpand(true);
             let pop = more_popover.clone();
@@ -795,6 +806,7 @@ impl MeetingView {
             typing_label,
             mod_controls_bar,
             mod_mute_all_btn,
+            participants_search,
             participants_list,
             reaction_toast_label,
             reactions_btn,
@@ -804,6 +816,7 @@ impl MeetingView {
             pres_page_label,
             pres_next_btn,
             pres_upload_btn,
+            pres_more_upload_btn,
             wb_draw_toggle_btn,
             wb_color_btn,
             wb_clear_btn,

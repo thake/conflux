@@ -380,5 +380,9 @@
   "chat.recipient_left": "Odbiorca prywatny opuścił spotkanie — wybierz nowego odbiorcę przed wysłaniem",
   "dock.reactions_tooltip": "Wyślij reakcję",
   "stage.popout_nothing_shared": "Brak udostępnionego ekranu ani tablicy do odłączenia",
-  "media.camera_failed": "Kamera niedostępna: {err}"
+  "media.camera_failed": "Kamera niedostępna: {err}",
+  "dock.fullscreen": "Pełny ekran",
+  "dock.exit_fullscreen": "Wyjdź z pełnego ekranu",
+  "dock.exit_fullscreen_tooltip": "Wyjdź z pełnego ekranu (F11)",
+  "media.mic_switch_failed": "Mikrofon niedostępny po zmianie urządzenia"
 }

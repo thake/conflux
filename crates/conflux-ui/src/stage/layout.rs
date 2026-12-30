@@ -22,6 +22,7 @@ pub(crate) struct StageTileInput {
 /// receive-side simulcast / BBB 3.0 SFU viewport reporting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StagePlan {
+    pub(crate) page_size: usize,
     pub(crate) clamped_page: usize,
     pub(crate) total_pages: usize,
     /// Indices into `tiles` promoted to the spotlight / primary stage area.
@@ -205,6 +206,7 @@ pub(crate) fn compute_stage_plan_for_strip_with_self(
             let visible_gallery_indices: Vec<usize> =
                 gallery_order[page_range(clamped_page, gallery_order.len(), page_size)].to_vec();
             StagePlan {
+                page_size,
                 clamped_page,
                 total_pages,
                 spotlight_indices: Vec::new(),
@@ -276,6 +278,7 @@ pub(crate) fn compute_stage_plan_for_strip_with_self(
             };
 
             StagePlan {
+                page_size,
                 clamped_page,
                 total_pages,
                 spotlight_indices,

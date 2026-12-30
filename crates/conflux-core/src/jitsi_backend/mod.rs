@@ -420,6 +420,9 @@ impl JitsiBackend {
                             };
                             let _ = tx.send(ConferenceEvent::StateChanged(mapped));
                         }
+                        JitsiEvent::SelfNick(nick) => {
+                            let _ = tx.send(ConferenceEvent::SelfParticipantId(nick));
+                        }
                         JitsiEvent::ParticipantJoined(p) => {
                             let _ = tx.send(ConferenceEvent::ParticipantJoined(map_participant(p)));
                         }

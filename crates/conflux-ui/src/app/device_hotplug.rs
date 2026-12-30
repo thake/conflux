@@ -89,11 +89,21 @@ pub(crate) fn handle_devices_changed(ctx: &AppContext, snapshot: DeviceSnapshot)
         if mic_res.fell_back_to_default {
             m.selected_mic = None;
             if m.mic_monitor.is_some() {
+                let was_auto = m.mic_monitor_is_auto_prejoin;
                 m.mic_monitor = None;
-                match MicLevelMonitor::new_with_dsp(None, Arc::clone(&m.audio_dsp)) {
-                    Ok(mon) => m.mic_monitor = Some(mon),
+                let mon_res = if was_auto {
+                    MicLevelMonitor::new_raw(None)
+                } else {
+                    MicLevelMonitor::new_with_dsp(None, Arc::clone(&m.audio_dsp))
+                };
+                match mon_res {
+                    Ok(mon) => {
+                        m.mic_monitor = Some(mon);
+                        m.mic_monitor_is_auto_prejoin = was_auto;
+                    }
                     Err(e) => {
                         error!(error = %e, "Failed to restart mic monitor on default device");
+                        m.mic_monitor_is_auto_prejoin = false;
                         ctx.settings.mic_level_bar.set_fraction(0.0);
                         ctx.prejoin.prejoin_mic_bar.set_fraction(0.0);
                         ctx.settings
@@ -105,8 +115,24 @@ pub(crate) fn handle_devices_changed(ctx: &AppContext, snapshot: DeviceSnapshot)
                     }
                 }
             }
-            let _ = hot_switch_audio_devices_selective(&mut m, true, false);
-            fallback_messages.push(tr("devices.mic_unplugged"));
+            if !hot_switch_audio_devices_selective(&mut m, true, false)
+                && m.webrtc_mic.is_none()
+                && m.srtp_audio.is_none()
+            {
+                m.stop_screen_audio_async(&ctx.rt);
+                set_dock_btn_state(
+                    &ctx.meeting.mic_btn,
+                    "microphone-disabled-symbolic",
+                    &tr("dock.muted"),
+                    DockStyle::Danger,
+                );
+                if let Some(ref pw) = m.presenter_window {
+                    pw.sync_control_states(&m);
+                }
+                fallback_messages.push(tr("media.mic_switch_failed"));
+            } else {
+                fallback_messages.push(tr("devices.mic_unplugged"));
+            }
         }
 
         if spk_res.fell_back_to_default {
@@ -170,7 +196,7 @@ pub(crate) fn handle_devices_changed(ctx: &AppContext, snapshot: DeviceSnapshot)
                 set_dock_btn_state(
                     &ctx.meeting.cam_btn,
                     "camera-disabled-symbolic",
-                    "Camera",
+                    &tr("dock.camera"),
                     DockStyle::Danger,
                 );
                 if let Some(ref pw) = m.presenter_window {

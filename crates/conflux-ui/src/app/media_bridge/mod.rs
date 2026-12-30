@@ -136,6 +136,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                     &media,
                     &layout_btn_for_loop,
                 );
+                ctx.sync_whiteboard_toolbar_visibility();
             }
         }
         UiMsg::GalleryStreamAnnounced { ssrc, mid, label } => {
@@ -194,6 +195,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                     &media,
                     &layout_btn_for_loop,
                 );
+                ctx.sync_whiteboard_toolbar_visibility();
             }
         }
         UiMsg::GalleryStreamLabeledAdded { stream, mid, label } => {
@@ -244,13 +246,29 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                 ctx.sync_layout_radio(target_layout);
             }
             if changed {
-                rebuild_stage(
-                    &stage_container,
-                    &video_picture,
-                    &local_preview_for_loop,
-                    &media,
-                    &layout_btn_for_loop,
-                );
+                let has_popout = {
+                    let m = media.borrow();
+                    m.popout_window.is_some() || m.screen_popped_out
+                };
+                if has_popout {
+                    sync_popout_window(
+                        &stage_container,
+                        &video_picture,
+                        &local_preview_for_loop,
+                        &media,
+                        &layout_btn_for_loop,
+                        &popout_check_for_loop,
+                    );
+                } else {
+                    rebuild_stage(
+                        &stage_container,
+                        &video_picture,
+                        &local_preview_for_loop,
+                        &media,
+                        &layout_btn_for_loop,
+                    );
+                }
+                ctx.sync_whiteboard_toolbar_visibility();
             }
         }
         UiMsg::GalleryStreamRemoved(ssrc) => {
@@ -272,13 +290,29 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
             }
             if removed {
                 info!(ssrc, "Removed ended remote WebRTC video tile");
-                rebuild_stage(
-                    &stage_container,
-                    &video_picture,
-                    &local_preview_for_loop,
-                    &media,
-                    &layout_btn_for_loop,
-                );
+                let has_popout = {
+                    let m = media.borrow();
+                    m.popout_window.is_some() || m.screen_popped_out
+                };
+                if has_popout {
+                    sync_popout_window(
+                        &stage_container,
+                        &video_picture,
+                        &local_preview_for_loop,
+                        &media,
+                        &layout_btn_for_loop,
+                        &popout_check_for_loop,
+                    );
+                } else {
+                    rebuild_stage(
+                        &stage_container,
+                        &video_picture,
+                        &local_preview_for_loop,
+                        &media,
+                        &layout_btn_for_loop,
+                    );
+                }
+                ctx.sync_whiteboard_toolbar_visibility();
             }
         }
         UiMsg::WebRtcMediaReady { start_gen, bridge } => {
@@ -339,7 +373,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                     set_dock_btn_state(
                         &cam_btn_for_media,
                         "camera-disabled-symbolic",
-                        "Camera",
+                        &tr("dock.camera"),
                         DockStyle::Danger,
                     );
                     if let Some(ref pw) = m.presenter_window {
@@ -623,6 +657,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                     &layout_btn_for_loop,
                     &popout_check_for_loop,
                 );
+                ctx.sync_whiteboard_toolbar_visibility();
             }
         }
         UiMsg::VbssMediaReady {
@@ -684,6 +719,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                         error!(error = %e, "Failed to start SRTP audio");
                     } else {
                         m.srtp_audio = Some(transport);
+                        let mic_lbl = tr(if join_muted { "dock.muted" } else { "dock.mic" });
                         set_dock_btn_state(
                             &mic_btn_for_media,
                             if join_muted {
@@ -691,7 +727,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                             } else {
                                 "audio-input-microphone-symbolic"
                             },
-                            if join_muted { "Muted" } else { "Mic" },
+                            &mic_lbl,
                             if join_muted {
                                 DockStyle::Danger
                             } else {

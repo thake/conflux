@@ -216,6 +216,7 @@ pub(crate) fn handle_rdp_screen_stopped(ctx: &Rc<AppContext>) {
         &ctx.media,
         &ctx.header.layout_btn,
     );
+    ctx.sync_whiteboard_toolbar_visibility();
     ctx.header
         .status_pill
         .set_tooltip_text(Some("Connected to meeting"));
@@ -607,6 +608,7 @@ pub(crate) fn handle_vbss_media_ready(
                         &ctx.header.layout_btn,
                         &ctx.header.popout_screen_check,
                     );
+                    ctx.sync_whiteboard_toolbar_visibility();
                 }
                 Err(e) => {
                     error!(error = %e, "Failed to create VbSS screen-share receiver");

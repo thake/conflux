@@ -380,5 +380,9 @@
   "chat.recipient_left": "Il destinatario privato è uscito — seleziona un nuovo destinatario prima di inviare",
   "dock.reactions_tooltip": "Invia reazione",
   "stage.popout_nothing_shared": "Nessuno schermo condiviso o lavagna da aprire in finestra separata",
-  "media.camera_failed": "Fotocamera non disponibile: {err}"
+  "media.camera_failed": "Fotocamera non disponibile: {err}",
+  "dock.fullscreen": "Schermo intero",
+  "dock.exit_fullscreen": "Esci da schermo intero",
+  "dock.exit_fullscreen_tooltip": "Esci da schermo intero (F11)",
+  "media.mic_switch_failed": "Microfono non disponibile dopo il cambio dispositivo"
 }

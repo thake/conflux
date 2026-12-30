@@ -196,7 +196,11 @@ impl JitsiClient {
                                         {
                                             s.local_nick = prefix.to_ascii_lowercase();
                                         }
-                                        info!(local_jid = %jid_trimmed, local_nick = %s.local_nick, "Jitsi XMPP resource bound");
+                                        let bound_nick = s.local_nick.clone();
+                                        info!(local_jid = %jid_trimmed, local_nick = %bound_nick, "Jitsi XMPP resource bound");
+                                        if !bound_nick.is_empty() {
+                                            let _ = events_tx.send(JitsiEvent::SelfNick(bound_nick));
+                                        }
                                     }
                                     bound = true;
                                     // Send Jicofo conference allocation IQ first (matching lib-jitsi-meet);

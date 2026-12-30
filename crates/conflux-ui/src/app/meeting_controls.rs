@@ -8,7 +8,6 @@ use gtk4::EventControllerKey;
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
-use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use tracing::error;
@@ -17,7 +16,6 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
     let active_backend = Arc::clone(&ctx.active_backend);
     let active_breakouts = Arc::clone(&ctx.active_breakouts);
     let active_polls = Arc::clone(&ctx.active_polls);
-    let active_slide_for_draw = Rc::clone(&ctx.active_slide_for_draw);
     let breakout_broadcast_btn = ctx.meeting.breakout_broadcast_btn.clone();
     let breakout_broadcast_entry = ctx.meeting.breakout_broadcast_entry.clone();
     let breakout_close_all_btn = ctx.meeting.breakout_close_all_btn.clone();
@@ -25,7 +23,6 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
     let breakout_leave_btn = ctx.meeting.breakout_leave_btn.clone();
     let breakout_room_count_spin = ctx.meeting.breakout_room_count_spin.clone();
     let breakouts_dock_btn = ctx.meeting.breakouts_dock_btn.clone();
-    let can_whiteboard_draw = Rc::clone(&ctx.can_whiteboard_draw);
     let chat_buffer = ctx.meeting.chat_buffer.clone();
     let chat_list = ctx.meeting.chat_list.clone();
     let chat_recipient_dropdown = ctx.meeting.chat_recipient_dropdown.clone();
@@ -52,11 +49,6 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
     let sidebar_stack = ctx.meeting.sidebar_stack.clone();
     let sidebar_title = ctx.meeting.sidebar_title.clone();
     let ui_tx = ctx.ui_tx.clone();
-    let video_picture = ctx.meeting.video_picture.clone();
-    let wb_clear_btn = ctx.meeting.wb_clear_btn.clone();
-    let wb_color_btn = ctx.meeting.wb_color_btn.clone();
-    let wb_color_idx = Rc::clone(&ctx.wb_color_idx);
-    let wb_draw_toggle_btn = ctx.meeting.wb_draw_toggle_btn.clone();
 
     // --- Button Handlers ---
     // Wire Raise Hand dock button (capability-driven via MeetingBackend::set_raise_hand)
@@ -320,7 +312,11 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
                 if let Some(b) = btn_w.upgrade() {
                     b.set_sensitive(true);
                 }
-                if ok && let Some(c) = ctx_w.upgrade() {
+                if ok
+                    && let Some(c) = ctx_w.upgrade()
+                    && c.session_gen.load(std::sync::atomic::Ordering::SeqCst) == sgen
+                    && c.stack.visible_child_name().as_deref() == Some("meeting")
+                {
                     c.show_toast(&tr("breakouts.extended_toast"), 3);
                 }
             });
@@ -626,6 +622,9 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
             let recips_prune = Rc::clone(&chat_recipients);
             let media_prune = Rc::clone(&media);
             chat_recipient_dropdown.connect_selected_notify(move |dd| {
+                if crate::ui_helpers::is_syncing_chat_recipients() {
+                    return;
+                }
                 let idx = dd.selected() as usize;
                 let has_sentinel = recips_prune
                     .borrow()
@@ -743,185 +742,6 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
                     }
                 });
             });
-        }
-
-        // Wire Presenter Interactive Whiteboard Drawing toolbar & drag gesture
-        {
-            let wb_colors = [
-                ("● Red", conflux_core::WhiteboardColor::RED),
-                ("● Blue", conflux_core::WhiteboardColor::BLUE),
-                ("● Black", conflux_core::WhiteboardColor::BLACK),
-            ];
-            let color_idx_btn = Rc::clone(&wb_color_idx);
-            wb_color_btn.connect_clicked(move |btn| {
-                let next = (color_idx_btn.get() + 1) % wb_colors.len();
-                color_idx_btn.set(next);
-                btn.set_label(wb_colors[next].0);
-            });
-
-            let slide_for_clear = Rc::clone(&active_slide_for_draw);
-            let backend_clear = Arc::clone(&active_backend);
-            let tx_clear = ui_tx.clone();
-            let sgen_wb_c = Arc::clone(&session_gen);
-            let rt_clear = Arc::clone(&rt);
-            wb_clear_btn.connect_clicked(move |_| {
-                let info = slide_for_clear.borrow().as_ref().map(|sl| {
-                    let ids: Vec<String> = sl.annotations.iter().map(|a| a.id.clone()).collect();
-                    (sl.page_id.clone(), ids)
-                });
-                if let Some((page_id, ids)) = info
-                    && !ids.is_empty()
-                {
-                    let b = Arc::clone(&backend_clear);
-                    let tx_clear = tx_clear.clone();
-                    let sgen = sgen_wb_c.load(std::sync::atomic::Ordering::SeqCst);
-                    rt_clear.spawn(async move {
-                        if let Some(backend) = b.lock().await.as_ref()
-                            && let Some(wb) = backend.whiteboard()
-                            && let Err(e) = wb.delete_annotations(&page_id, ids).await
-                        {
-                            error!(error = %e, "Failed to clear whiteboard annotations");
-                            let _ = tx_clear
-                                .send(UiMsg::SessionScoped {
-                                    session_gen: sgen,
-                                    msg: Box::new(UiMsg::ActionErrorToast(format!(
-                                        "Clear whiteboard failed: {e}"
-                                    ))),
-                                })
-                                .await;
-                        }
-                    });
-                }
-            });
-
-            let drag = gtk4::GestureDrag::new();
-            let stroke_pts: Rc<RefCell<Vec<(f64, f64)>>> = Rc::new(RefCell::new(Vec::new()));
-            let stroke_origin: Rc<RefCell<(f64, f64)>> = Rc::new(RefCell::new((0.0, 0.0)));
-            let draw_toggle_b = wb_draw_toggle_btn.clone();
-            let can_draw_b = Rc::clone(&can_whiteboard_draw);
-            let media_draw_b = Rc::clone(&media);
-            let vid_pic_b = video_picture.clone();
-            let pts_begin = Rc::clone(&stroke_pts);
-            let orig_begin = Rc::clone(&stroke_origin);
-            drag.connect_drag_begin(move |_, sx, sy| {
-                pts_begin.borrow_mut().clear();
-                if !draw_toggle_b.is_active()
-                    || !can_draw_b.get()
-                    || media_draw_b.borrow().hide_whiteboard
-                {
-                    return;
-                }
-                let w = vid_pic_b.width().max(1) as f64;
-                let h = vid_pic_b.height().max(1) as f64;
-                *orig_begin.borrow_mut() = (sx, sy);
-                pts_begin
-                    .borrow_mut()
-                    .push(crate::presentation::map_widget_point_to_whiteboard(
-                        sx, sy, w, h,
-                    ));
-            });
-            let draw_toggle_u = wb_draw_toggle_btn.clone();
-            let can_draw_u = Rc::clone(&can_whiteboard_draw);
-            let media_draw_u = Rc::clone(&media);
-            let vid_pic_u = video_picture.clone();
-            let pts_upd = Rc::clone(&stroke_pts);
-            let orig_upd = Rc::clone(&stroke_origin);
-            drag.connect_drag_update(move |_, ox, oy| {
-                if !draw_toggle_u.is_active()
-                    || !can_draw_u.get()
-                    || media_draw_u.borrow().hide_whiteboard
-                {
-                    return;
-                }
-                let (sx, sy) = *orig_upd.borrow();
-                let w = vid_pic_u.width().max(1) as f64;
-                let h = vid_pic_u.height().max(1) as f64;
-                let mut pts = pts_upd.borrow_mut();
-                if pts.len() < 512 {
-                    pts.push(crate::presentation::map_widget_point_to_whiteboard(
-                        sx + ox,
-                        sy + oy,
-                        w,
-                        h,
-                    ));
-                }
-            });
-            let draw_toggle_e = wb_draw_toggle_btn.clone();
-            let can_draw_e = Rc::clone(&can_whiteboard_draw);
-            let media_draw_e = Rc::clone(&media);
-            let slide_end = Rc::clone(&active_slide_for_draw);
-            let pts_end = Rc::clone(&stroke_pts);
-            let color_idx_end = Rc::clone(&wb_color_idx);
-            let backend_draw = Arc::clone(&active_backend);
-            let tx_draw = ui_tx.clone();
-            let sgen_wb_d = Arc::clone(&session_gen);
-            let rt_draw = Arc::clone(&rt);
-            drag.connect_drag_end(move |_, _, _| {
-                if !draw_toggle_e.is_active()
-                    || !can_draw_e.get()
-                    || media_draw_e.borrow().hide_whiteboard
-                {
-                    return;
-                }
-                let points = std::mem::take(&mut *pts_end.borrow_mut());
-                if points.len() < 2 {
-                    return;
-                }
-                let Some(page_id) = slide_end.borrow().as_ref().map(|s| s.page_id.clone()) else {
-                    return;
-                };
-                let color = match color_idx_end.get() % 3 {
-                    1 => conflux_core::WhiteboardColor::BLUE,
-                    2 => conflux_core::WhiteboardColor::BLACK,
-                    _ => conflux_core::WhiteboardColor::RED,
-                };
-                // Standard tldraw-compatible 21-character shape ID (`shape:<21 chars>`).
-                let shape_id = {
-                    use std::hash::{BuildHasher, Hasher};
-                    const ALPHABET: &[u8] =
-                        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
-                    let mut out = String::with_capacity(27);
-                    out.push_str("shape:");
-                    let mut acc: u128 = 0;
-                    for _ in 0..2 {
-                        let h = std::collections::hash_map::RandomState::new()
-                            .build_hasher()
-                            .finish();
-                        acc = (acc << 64) | u128::from(h);
-                    }
-                    for _ in 0..21 {
-                        out.push(ALPHABET[(acc & 63) as usize] as char);
-                        acc >>= 6;
-                    }
-                    out
-                };
-                let shape = conflux_core::WhiteboardShape {
-                    id: shape_id,
-                    color,
-                    stroke_width: 3.5,
-                    kind: conflux_core::WhiteboardShapeKind::Polyline { points },
-                };
-                let b = Arc::clone(&backend_draw);
-                let tx_draw = tx_draw.clone();
-                let sgen = sgen_wb_d.load(std::sync::atomic::Ordering::SeqCst);
-                rt_draw.spawn(async move {
-                    if let Some(backend) = b.lock().await.as_ref()
-                        && let Some(wb) = backend.whiteboard()
-                        && let Err(e) = wb.submit_annotation(&page_id, shape).await
-                    {
-                        error!(error = %e, "Failed to submit whiteboard drawing stroke");
-                        let _ = tx_draw
-                            .send(UiMsg::SessionScoped {
-                                session_gen: sgen,
-                                msg: Box::new(UiMsg::ActionErrorToast(format!(
-                                    "Whiteboard stroke failed: {e}"
-                                ))),
-                            })
-                            .await;
-                    }
-                });
-            });
-            video_picture.add_controller(drag);
         }
 
         // Enter sends immediately; Shift+Enter inserts a newline in the multi-line composer.

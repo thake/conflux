@@ -380,5 +380,9 @@
   "chat.recipient_left": "Privé-ontvanger is vertrokken — kies een nieuwe ontvanger voordat je verzendt",
   "dock.reactions_tooltip": "Reactie sturen",
   "stage.popout_nothing_shared": "Geen gedeeld scherm of whiteboard om los te koppelen",
-  "media.camera_failed": "Camera niet beschikbaar: {err}"
+  "media.camera_failed": "Camera niet beschikbaar: {err}",
+  "dock.fullscreen": "Volledig scherm",
+  "dock.exit_fullscreen": "Volledig scherm sluiten",
+  "dock.exit_fullscreen_tooltip": "Volledig scherm sluiten (F11)",
+  "media.mic_switch_failed": "Microfoon niet beschikbaar na apparaatwissel"
 }

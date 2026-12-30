@@ -380,5 +380,9 @@
   "chat.recipient_left": "Private recipient has left — select a new recipient before sending",
   "dock.reactions_tooltip": "Send Reaction",
   "stage.popout_nothing_shared": "No shared screen or whiteboard to pop out",
-  "media.camera_failed": "Camera unavailable: {err}"
+  "media.camera_failed": "Camera unavailable: {err}",
+  "dock.fullscreen": "Fullscreen",
+  "dock.exit_fullscreen": "Exit Fullscreen",
+  "dock.exit_fullscreen_tooltip": "Exit fullscreen (F11)",
+  "media.mic_switch_failed": "Microphone unavailable after device change"
 }

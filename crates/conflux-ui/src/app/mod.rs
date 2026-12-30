@@ -297,6 +297,8 @@ pub fn build_ui(
         can_breakout_free_join: Rc::new(Cell::new(false)),
         can_breakout_broadcast: Rc::new(Cell::new(false)),
         main_room_breakout_caps: Rc::new(Cell::new((false, false, false, false, false))),
+        can_audio: Rc::new(Cell::new(true)),
+        can_video: Rc::new(Cell::new(true)),
         can_screenshare: Rc::new(Cell::new(true)),
         main_session_scope: Rc::new(RefCell::new(None)),
         active_slide_for_draw: Rc::new(RefCell::new(None)),
@@ -340,7 +342,8 @@ pub fn build_ui(
             }));
     }
 
-    // Sort Participants list by actionable priority: Lobby -> Raised Hand -> Moderator/Presenter -> Alphabetical.
+    // Sort & filter Participants list by actionable priority + direct metadata matching
+    // (skipping avatar initials and hidden moderator popover menu labels).
     {
         let media_sort = Rc::clone(&ctx.media);
         ctx.meeting.participants_list.set_sort_func(move |a, b| {
@@ -369,6 +372,22 @@ pub fn build_ui(
                 std::cmp::Ordering::Less => gtk4::Ordering::Smaller,
                 std::cmp::Ordering::Equal => gtk4::Ordering::Equal,
                 std::cmp::Ordering::Greater => gtk4::Ordering::Larger,
+            }
+        });
+        let media_filter = Rc::clone(&ctx.media);
+        let search_filter = ctx.meeting.participants_search.clone();
+        ctx.meeting.participants_list.set_filter_func(move |row| {
+            let query = search_filter.text().trim().to_ascii_lowercase();
+            if query.is_empty() {
+                return true;
+            }
+            let id = row.widget_name();
+            let m = media_filter.borrow();
+            if let Some((name, status, _)) = m.participant_meta.get(id.as_str()) {
+                name.to_ascii_lowercase().contains(&query)
+                    || status.to_ascii_lowercase().contains(&query)
+            } else {
+                false
             }
         });
     }

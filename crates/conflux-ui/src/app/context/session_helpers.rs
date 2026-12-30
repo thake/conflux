@@ -1,5 +1,74 @@
 use super::*;
 
+impl AppContext {
+    /// Rebuilds the quick-reaction popover buttons to match the active protocol's official
+    /// client emoji palette (`Capabilities::reaction_emojis`), arranging up to 6 emojis per row.
+    pub(crate) fn rebuild_reaction_buttons(&self, emojis: &[&str]) {
+        while let Some(child) = self.meeting.reactions_grid.first_child() {
+            self.meeting.reactions_grid.remove(&child);
+        }
+        for chunk in emojis.chunks(6) {
+            let row = gtk4::Box::builder()
+                .orientation(gtk4::Orientation::Horizontal)
+                .spacing(4)
+                .build();
+            for &emoji in chunk {
+                let btn = gtk4::Button::builder()
+                    .label(emoji)
+                    .focus_on_click(false)
+                    .css_classes(["flat", "reaction-emoji-btn"])
+                    .build();
+                let backend_r = Arc::clone(&self.active_backend);
+                let tx_r = self.ui_tx.clone();
+                let sgen_r = Arc::clone(&self.session_gen);
+                let rt_r = Arc::clone(&self.rt);
+                let reactions_pop_btn = self.meeting.reactions_btn.clone();
+                let media_r = Rc::clone(&self.media);
+                let self_rx_badge = self.meeting.local_preview_reaction_badge.clone();
+                let name_r = self.prejoin.name_entry.clone();
+                let em = emoji.to_string();
+                btn.connect_clicked(move |_| {
+                    reactions_pop_btn.popdown();
+                    let local_name = name_r.text().trim().to_string();
+                    {
+                        let mut m = media_r.borrow_mut();
+                        let sid = m.self_participant_id.clone().unwrap_or_default();
+                        let resolved_name = if local_name.is_empty() {
+                            m.local_display_name.clone()
+                        } else {
+                            local_name
+                        };
+                        m.set_active_reaction(&sid, &resolved_name, &em, false);
+                    }
+                    self_rx_badge.set_text(&em);
+                    self_rx_badge.set_visible(true);
+                    let b = Arc::clone(&backend_r);
+                    let tx_r = tx_r.clone();
+                    let em = em.clone();
+                    let sgen = sgen_r.load(Ordering::SeqCst);
+                    rt_r.spawn(async move {
+                        if let Some(backend) = b.lock().await.as_ref()
+                            && let Err(e) = backend.send_reaction(&em).await
+                        {
+                            tracing::error!(error = %e, "Failed to send reaction");
+                            let _ = tx_r
+                                .send(UiMsg::SessionScoped {
+                                    session_gen: sgen,
+                                    msg: Box::new(UiMsg::ActionErrorToast(format!(
+                                        "Failed to send reaction: {e}"
+                                    ))),
+                                })
+                                .await;
+                        }
+                    });
+                });
+                row.append(&btn);
+            }
+            self.meeting.reactions_grid.append(&row);
+        }
+    }
+}
+
 pub(crate) async fn cleanup_failed_join_forwarder(
     fwd_abort: &tokio::task::AbortHandle,
     main_task_slot: &tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,

@@ -358,15 +358,18 @@ pub(super) fn reduce_lobby_guests(data: &Value, s: &mut SharedBbbState) -> Vec<B
         let Some(uid) = g.get("userId").and_then(Value::as_str) else {
             continue;
         };
-        if g.get("loggedOut").and_then(Value::as_bool).unwrap_or(false)
+        if g.get("isAllowed").and_then(Value::as_bool).unwrap_or(false)
+            || g.get("isDenied").and_then(Value::as_bool).unwrap_or(false)
+            || g.get("isWaiting").and_then(Value::as_bool) == Some(false)
+            || g.get("loggedOut").and_then(Value::as_bool).unwrap_or(false)
             || g.get("approved").and_then(Value::as_bool).is_some()
         {
             continue;
         }
         let name = g
-            .get("name")
+            .pointer("/user/name")
             .and_then(Value::as_str)
-            .or_else(|| g.pointer("/user/name").and_then(Value::as_str))
+            .or_else(|| g.get("name").and_then(Value::as_str))
             .unwrap_or("Guest")
             .to_string();
         new_guests.insert(
@@ -522,8 +525,9 @@ mod tests {
         let evs1 = reduce_lobby_guests(
             &json!({
                 "user_guest": [
-                    { "userId": "g_1", "name": "Waiting Alice", "loggedOut": false, "approved": null },
-                    { "userId": "g_2", "name": "Approved Bob", "loggedOut": false, "approved": true }
+                    { "userId": "g_1", "isWaiting": true, "isAllowed": false, "isDenied": false, "user": { "name": "Waiting Alice" } },
+                    { "userId": "g_2", "isWaiting": false, "isAllowed": true, "isDenied": false, "user": { "name": "Approved Bob" } },
+                    { "userId": "g_3", "isWaiting": true, "isAllowed": false, "isDenied": true, "user": { "name": "Denied Carl" } }
                 ]
             }),
             &mut s,
@@ -531,7 +535,7 @@ mod tests {
         assert_eq!(evs1.len(), 1);
         assert!(matches!(
             &evs1[0],
-            BbbEvent::ParticipantJoined(p) if p.id == "g_1" && p.in_lobby
+            BbbEvent::ParticipantJoined(p) if p.id == "g_1" && p.display_name == "Waiting Alice" && p.in_lobby
         ));
         let evs2 = reduce_lobby_guests(&json!({ "user_guest": [] }), &mut s);
         assert!(matches!(&evs2[0], BbbEvent::ParticipantLeft { id } if id == "g_1"));

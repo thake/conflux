@@ -5,6 +5,38 @@ use super::MediaState;
 use std::collections::{HashMap, HashSet};
 
 impl MediaState {
+    /// Returns `true` when the inline RDP/VbSS or whiteboard surface should occupy a stage slot
+    /// (suppressed when popped out, hidden whiteboard, or overridden by an active WebRTC screen share).
+    pub(crate) fn is_rdp_inline(&self) -> bool {
+        let has_webrtc_ss = self
+            .remote_tiles
+            .iter()
+            .any(|t| crate::state::is_screen_share_tile(t.ssrc, &t.label));
+        self.rdp_active
+            && self.popout_window.is_none()
+            && !(self.stage_is_whiteboard && (self.hide_whiteboard || has_webrtc_ss))
+    }
+
+    /// Computes the number of spotlight slots reserved in Strip modes, matching `stage/layout.rs`.
+    pub(crate) fn effective_strip_spotlight_slots(&self, rdp_inline: bool) -> usize {
+        if matches!(
+            self.layout_mode,
+            crate::state::LayoutMode::Gallery | crate::state::LayoutMode::Focus
+        ) {
+            return 1;
+        }
+        let pinned_visible = self
+            .pinned_ssrcs
+            .iter()
+            .filter(|&&s| self.remote_tiles.iter().any(|t| t.ssrc == s))
+            .count();
+        if pinned_visible > 0 {
+            pinned_visible + usize::from(rdp_inline)
+        } else {
+            1
+        }
+    }
+
     /// Returns `true` whenever the local user is actively sharing their screen via any
     /// transport (Wayland PipeWire WebRTC, VbSS SRTP, Legacy RDP, or headless test share).
     pub(crate) fn is_local_screen_sharing(&self) -> bool {

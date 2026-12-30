@@ -450,7 +450,7 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
         let from_inline_u = Rc::clone(&secret_from_inline);
         let prog_pp_u = Rc::clone(&prog_pp_set);
         let last_e2ee_room: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-        let last_passcode_room: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let last_room_key: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
         let join_status_u = join_status.clone();
         let probe_gen_u = Arc::clone(&ctx.probe_gen);
         let apply_url_passphrase_detection = move |raw_url: &str| {
@@ -462,11 +462,12 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
                 .unwrap_or("")
                 .trim_end_matches('/')
                 .to_ascii_lowercase();
+            let prev_room_key =
+                std::mem::replace(&mut *last_room_key.borrow_mut(), room_key.clone());
             let detected = detect_url_passphrase_mode(&normalized);
             match detected {
                 PassphraseMode::E2ee => {
                     let prev_mode = pp_mode_u.get();
-                    *last_passcode_room.borrow_mut() = None;
                     pp_mode_u.set(PassphraseMode::E2ee);
                     pp_lbl_u.set_text(&tr("prejoin.e2ee_passphrase"));
                     pp_entry_u.set_placeholder_text(Some(&tr("prejoin.e2ee_placeholder")));
@@ -500,22 +501,14 @@ pub(crate) fn wire_prejoin(ctx: &Rc<AppContext>) {
                     pp_box_u.set_visible(true);
                 }
                 PassphraseMode::None => {
-                    // Keep an active server-requested Passcode field visible while editing
-                    // whitespace/scheme on the same room URL.
-                    if pp_mode_u.get() == PassphraseMode::Passcode {
-                        let prev_pc = last_passcode_room.borrow().clone();
-                        match prev_pc {
-                            None if !room_key.is_empty() => {
-                                *last_passcode_room.borrow_mut() = Some(room_key);
-                                return;
-                            }
-                            Some(ref prev) if prev == &room_key && !room_key.is_empty() => {
-                                return;
-                            }
-                            _ => {
-                                *last_passcode_room.borrow_mut() = None;
-                            }
-                        }
+                    // Preserve an active server-requested Passcode field ONLY while editing
+                    // whitespace/scheme/query on the exact same normalized room URL. Switching
+                    // to a different room MUST clear the stale passcode to prevent leaking it!
+                    if pp_mode_u.get() == PassphraseMode::Passcode
+                        && !room_key.is_empty()
+                        && prev_room_key == room_key
+                    {
+                        return;
                     }
                     pp_mode_u.set(PassphraseMode::None);
                     *last_e2ee_room.borrow_mut() = None;

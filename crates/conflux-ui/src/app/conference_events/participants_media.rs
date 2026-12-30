@@ -5,7 +5,6 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
     let app_for_quit = ctx.app.clone();
     let can_assign_pres_for_loop = Rc::clone(&ctx.can_assign_presenter);
     let can_moderate_for_loop = Rc::clone(&ctx.can_moderate);
-    let chat_list = ctx.meeting.chat_list.clone();
     let chat_recipient_dd_for_loop = ctx.meeting.chat_recipient_dropdown.clone();
     let chat_recipients_for_loop = Rc::clone(&ctx.chat_recipients);
     let layout_btn_for_loop = ctx.header.layout_btn.clone();
@@ -15,13 +14,11 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
     let name_entry_for_media = ctx.prejoin.name_entry.clone();
     let participants_list = ctx.meeting.participants_list.clone();
     let people_dock_for_loop = ctx.meeting.people_dock_btn.clone();
-    let presenter_dock_for_loop = ctx.meeting.presenter_dock_btn.clone();
     let protocol_badge_for_loop = ctx.header.protocol_badge.clone();
     let raise_hand_btn_for_loop = ctx.meeting.raise_hand_btn.clone();
     let raised_state_for_loop = Rc::clone(&ctx.raised_state);
     let rt_for_media = Arc::clone(&ctx.rt);
     let session_gen_for_loop = Arc::clone(&ctx.session_gen);
-    let share_btn_for_loop = ctx.meeting.share_btn.clone();
     let show_sidebar_for_loop = ctx.header.show_sidebar_check.clone();
     let sidebar_dock_for_loop = ctx.meeting.sidebar_dock_btn.clone();
     let sidebar_for_loop = ctx.meeting.sidebar.clone();
@@ -39,31 +36,77 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
     let window_for_loop = ctx.window.clone();
     match ev {
         ConferenceEvent::SelfParticipantId(sid) => {
-            let removed_from_roster = {
+            let (changed, prev_restore) = {
                 let mut m = media.borrow_mut();
-                m.self_participant_id = Some(sid.clone());
-                let prev = m.roster_participants.len();
+                let prev_sid = m.self_participant_id.replace(sid.clone());
+                let prev_len = m.roster_participants.len();
                 m.roster_participants.retain(|(id, _)| id != &sid);
-                m.roster_participants.len() != prev
+                let mut restored = None;
+                if let Some(old_id) = prev_sid
+                    && old_id != sid
+                    && let Some((old_name, old_status, old_lobby)) =
+                        m.participant_meta.get(&old_id).cloned()
+                {
+                    if !old_lobby && !m.roster_participants.iter().any(|(id, _)| id == &old_id) {
+                        m.roster_participants
+                            .push((old_id.clone(), old_name.clone()));
+                    }
+                    let old_muted = m.muted_participants.contains(&old_id);
+                    restored = Some((old_id, old_name, old_status, old_lobby, old_muted));
+                }
+                (
+                    m.roster_participants.len() != prev_len || restored.is_some(),
+                    restored,
+                )
             };
-            // Strip any moderator menu previously attached to the self row before SelfParticipantId arrived.
+            // Strip any moderator menu on self row, and restore menu on any previously misclassified peer.
             let mut child = participants_list.first_child();
             while let Some(w) = child {
                 let next = w.next_sibling();
-                if w.widget_name() == sid.as_str()
-                    && let Ok(lbr) = w.clone().downcast::<gtk4::ListBoxRow>()
-                    && let Some((dname, status_lbl, _)) =
-                        media.borrow().participant_meta.get(&sid).cloned()
-                {
-                    let is_muted = media.borrow().muted_participants.contains(&sid);
-                    let rw =
-                        crate::chat::make_participant_row_with_mute(&dname, &status_lbl, is_muted);
-                    lbr.set_child(Some(&rw));
-                    break;
+                if let Ok(lbr) = w.clone().downcast::<gtk4::ListBoxRow>() {
+                    let wid = w.widget_name();
+                    if wid == sid.as_str()
+                        && let Some((dname, status_lbl, _)) =
+                            media.borrow().participant_meta.get(&sid).cloned()
+                    {
+                        let is_muted = media.borrow().muted_participants.contains(&sid);
+                        let rw = crate::chat::make_participant_row_with_mute(
+                            &dname,
+                            &status_lbl,
+                            is_muted,
+                        );
+                        lbr.set_child(Some(&rw));
+                    } else if let Some((
+                        ref old_id,
+                        ref old_name,
+                        ref old_status,
+                        old_lobby,
+                        old_muted,
+                    )) = prev_restore
+                        && wid == old_id.as_str()
+                    {
+                        let rw = crate::chat::make_participant_row_with_mute(
+                            old_name, old_status, old_muted,
+                        );
+                        if can_moderate_for_loop.get() {
+                            attach_moderator_menu(
+                                &rw,
+                                old_id,
+                                old_lobby,
+                                old_muted,
+                                can_assign_pres_for_loop.get(),
+                                &active_backend_for_loop,
+                                &rt_for_media,
+                                &tx_for_media,
+                                &ctx.session_gen,
+                            );
+                        }
+                        lbr.set_child(Some(&rw));
+                    }
                 }
                 child = next;
             }
-            if removed_from_roster {
+            if changed {
                 sync_chat_recipient_dropdown(
                     &chat_recipient_dd_for_loop,
                     &chat_recipients_for_loop,
@@ -359,7 +402,34 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     roster_changed = true;
                 }
             }
+            let (newly_raised_hand, hand_changed, muted_changed, reaction_changed) = {
+                let mut m = media.borrow_mut();
+                let (nr, hc) = if p.hand_raised {
+                    let ins = m.raised_hands.insert(p.id.clone());
+                    (ins, ins)
+                } else {
+                    (false, m.raised_hands.remove(&p.id))
+                };
+                let mc = if p.audio_muted {
+                    m.muted_participants.insert(p.id.clone())
+                } else {
+                    m.muted_participants.remove(&p.id)
+                };
+                let rc = match p.reaction_emoji.as_deref().map(str::trim) {
+                    Some(em) if !em.is_empty() && !em.eq_ignore_ascii_case("none") => {
+                        let prev_same = m
+                            .active_reactions
+                            .get(&p.id)
+                            .is_some_and(|(_, cur, _, _)| cur == em);
+                        m.set_active_reaction(&p.id, &p.display_name, em, true);
+                        !prev_same
+                    }
+                    _ => m.clear_roster_reaction_if_present(&p.id),
+                };
+                (nr, hc, mc, rc)
+            };
             participants_list.invalidate_sort();
+            participants_list.invalidate_filter();
             if roster_changed {
                 let (count, unread) = {
                     let m = media.borrow();
@@ -387,32 +457,6 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     unread,
                 );
             }
-            let (newly_raised_hand, hand_changed, muted_changed, reaction_changed) = {
-                let mut m = media.borrow_mut();
-                let (nr, hc) = if p.hand_raised {
-                    let ins = m.raised_hands.insert(p.id.clone());
-                    (ins, ins)
-                } else {
-                    (false, m.raised_hands.remove(&p.id))
-                };
-                let mc = if p.audio_muted {
-                    m.muted_participants.insert(p.id.clone())
-                } else {
-                    m.muted_participants.remove(&p.id)
-                };
-                let rc = match p.reaction_emoji.as_deref().map(str::trim) {
-                    Some(em) if !em.is_empty() && !em.eq_ignore_ascii_case("none") => {
-                        let prev_same = m
-                            .active_reactions
-                            .get(&p.id)
-                            .is_some_and(|(_, cur, _, _)| cur == em);
-                        m.set_active_reaction(&p.id, &p.display_name, em, true);
-                        !prev_same
-                    }
-                    _ => m.clear_roster_reaction_if_present(&p.id),
-                };
-                (nr, hc, mc, rc)
-            };
             if roster_changed
                 || speaker_cleared
                 || (hand_changed && !is_self)
@@ -492,7 +536,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 {
                     m.active_speaker_name = None;
                 }
-                (name, m.roster_participants.len(), m.unread_chat_count)
+                (name, m.participant_meta.len(), m.unread_chat_count)
             };
             if let Some(name) = left_name {
                 dispatch_notification(
@@ -550,116 +594,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
             presenter_id,
             presenter_name,
         } => {
-            if let Some(sfb_c) = ctx.active_sfb_client()
-                && sfb_c.try_read().ok().is_some_and(|c| c.is_vbss_enabled())
-                && !presenter_id.starts_with('/')
-            {
-                // On VbSS-enabled SfB 2019/SE servers, ignore synthetic `"presenter"`
-                // events from `conversation.activeModalities`; wait for the authoritative
-                // `rel="applicationSharer"` event carrying the participant URI.
-                return;
-            }
-            status_pill
-                .set_tooltip_text(Some(&format!("{presenter_name} is sharing their screen")));
-            let local_name = {
-                let raw = name_entry_for_media.text().trim().to_string();
-                if !raw.is_empty() {
-                    raw
-                } else {
-                    let m = media.borrow();
-                    let n = m.local_display_name.trim();
-                    if n.is_empty() {
-                        UserSettings::default().display_name
-                    } else {
-                        n.to_string()
-                    }
-                }
-            };
-            let remote_takeover = {
-                let m = media.borrow();
-                (m.screencast.is_some()
-                    || m.screen_capture.is_some()
-                    || m.webrtc_screen_tx.is_some()
-                    || m.vbss_video_tx.is_some()
-                    || m.fake_screen_sharing)
-                    && !presenter_name.trim().eq_ignore_ascii_case(&local_name)
-                    && presenter_name != "Presenter"
-            };
-            if remote_takeover {
-                info!(%presenter_name, "Another participant took over screen sharing — stopping local share and switching to viewer");
-                let (pw_to_hide, webrtc_cmd_tx, unfs) = {
-                    let mut m = media.borrow_mut();
-                    ctx.screencast_gen
-                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    ctx.portal_session_gen
-                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    m.share_placement_gen = m.share_placement_gen.wrapping_add(1);
-                    m.auto_unfullscreen_placement_gen = None;
-                    if let Some(h) = m.rdp_task.take() {
-                        h.abort();
-                    }
-                    if let Ok(mut g) = ctx.as_init_task.lock()
-                        && let Some(h) = g.take()
-                    {
-                        h.abort();
-                    }
-                    super::super::vbss::clear_vbss_state(&mut m, &rt_for_media, &ctx.vbss_gen);
-                    m.stop_screen_audio_async(&rt_for_media);
-                    m.fake_screen_sharing = false;
-                    m.stop_screenshare_pipelines_async(&rt_for_media);
-                    if !m.stage_is_whiteboard {
-                        m.rdp_active = false;
-                    }
-                    let unfs = std::mem::replace(&mut m.auto_fullscreened_for_share, false);
-                    (m.presenter_window.clone(), m.webrtc_cmd_tx.clone(), unfs)
-                };
-                if let Some(cmd_tx) = webrtc_cmd_tx {
-                    let _ =
-                        cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
-                            active: false,
-                            width: 0,
-                            height: 0,
-                            has_audio: false,
-                        });
-                }
-                // Restore main window BEFORE `unfullscreen()` so Wayland compositors always
-                // apply unfullscreen to a mapped surface.
-                crate::presenter_window::restore_main_window_if_hidden(&media, &ctx.window);
-                if unfs {
-                    ctx.window.unfullscreen();
-                }
-                if let Some(pw) = pw_to_hide {
-                    pw.hide();
-                }
-                presenter_dock_for_loop.set_visible(false);
-                set_dock_btn_state(
-                    &share_btn_for_loop,
-                    "screen-shared-symbolic",
-                    &tr("dock.share"),
-                    DockStyle::Normal,
-                );
-                status_pill.set_tooltip_text(Some(&format!("Viewing {presenter_name}'s screen")));
-            }
-            if let Some(sfb_c) = ctx.active_sfb_client() {
-                let is_self_sharer = presenter_name.trim().eq_ignore_ascii_case(&local_name);
-                if !is_self_sharer {
-                    let now_hhmm = jiff::Zoned::now().strftime("%H:%M").to_string();
-                    append_chat_row_capped(
-                        &chat_list,
-                        &make_system_divider(
-                            &format!("{presenter_name} started sharing"),
-                            &now_hhmm,
-                        ),
-                        MAX_CHAT_ROWS,
-                    );
-                    super::super::vbss::spawn_sfb_screen_viewer(
-                        ctx,
-                        sfb_c,
-                        presenter_id,
-                        remote_takeover,
-                    );
-                }
-            }
+            super::screen_share::handle_screen_share_started(ctx, presenter_id, presenter_name);
         }
         ConferenceEvent::ScreenShareStopped { presenter_id } => {
             super::screen_share::handle_screen_share_stopped(ctx, presenter_id);
@@ -836,7 +771,11 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
             info!(%participant_id, ?display_name, ?video_msi, active, "UCWA ParticipantVideoChanged");
             if let Some(msi) = video_msi {
                 let name = display_name.unwrap_or_else(|| format!("Participant {msi}"));
-                if name.eq_ignore_ascii_case(&local_name) {
+                let is_self_video = match media.borrow().self_participant_id.as_deref() {
+                    Some(sid) if !participant_id.is_empty() => sid == participant_id.as_str(),
+                    _ => name.eq_ignore_ascii_case(&local_name),
+                };
+                if is_self_video {
                     return;
                 }
                 let tiles_changed = {

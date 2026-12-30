@@ -375,6 +375,7 @@ impl MeetingClient {
                                             let auth_c = auth.clone();
                                             let tx_c = events_tx.clone();
                                             let parts_c = Arc::clone(&participants);
+                                            let session_c = Arc::clone(&session);
                                             child_tasks.spawn(async move {
                                                 if let Ok(v) =
                                                     ucwa_c.fetch_resource(&url, &auth_c).await
@@ -420,6 +421,22 @@ impl MeetingClient {
                                                         }
                                                     }
                                                     if let Some(u) = updated {
+                                                        let is_local_self = session_c
+                                                            .read()
+                                                            .await
+                                                            .as_ref()
+                                                            .and_then(|s| {
+                                                                s.local_participant_href.as_deref()
+                                                            })
+                                                            == Some(u.id.as_str());
+                                                        if is_local_self {
+                                                            let _ = tx_c.send(
+                                                                MeetingEvent::LocalParticipantUpdated {
+                                                                    participant_id: u.id.clone(),
+                                                                    role: u.role,
+                                                                },
+                                                            );
+                                                        }
                                                         let _ = tx_c.send(
                                                             MeetingEvent::ParticipantUpdated(u),
                                                         );

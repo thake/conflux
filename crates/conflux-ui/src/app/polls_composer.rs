@@ -159,17 +159,22 @@ fn append_option_row(ctx: &Rc<AppContext>, initial_text: &str) {
         };
         let raw = collect_custom_poll_option_texts(&c.meeting.poll_custom_options_list);
         let filled_count = raw.iter().filter(|s| !s.trim().is_empty()).count();
-        // Pressing Enter in Option 1 while fewer than 2 custom options are filled should advance
-        // focus to the next option entry instead of silently discarding Option 1 and starting Yes/No.
-        if filled_count == 1
-            && let Some(cur_row) = row_act.upgrade()
-            && let Some(cur_lbr) = cur_row.parent()
-            && let Some(next_lbr) = cur_lbr.next_sibling()
-            && let Some(next_box) = next_lbr.first_child()
-            && let Some(next_entry) = next_box.first_child()
-        {
-            next_entry.grab_focus();
-            return;
+        // Pressing Enter while only 1 custom option is filled should advance focus to the
+        // first blank option entry instead of silently discarding it and starting Yes/No.
+        if filled_count == 1 {
+            let mut ch = c.meeting.poll_custom_options_list.first_child();
+            while let Some(w) = ch {
+                if let Some(lbr) = w.downcast_ref::<gtk4::ListBoxRow>()
+                    && let Some(hbox) = lbr.child().and_downcast::<GtkBox>()
+                    && let Some(e) = hbox.first_child().and_downcast::<Entry>()
+                    && e.text().trim().is_empty()
+                {
+                    e.grab_focus();
+                    return;
+                }
+                ch = w.next_sibling();
+            }
+            let _ = &row_act;
         }
         start_btn.emit_clicked();
     });

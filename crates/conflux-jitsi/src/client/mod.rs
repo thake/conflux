@@ -119,6 +119,7 @@ pub struct JitsiChatMessage {
 #[derive(Debug, Clone)]
 pub enum JitsiEvent {
     StateChanged(JitsiState),
+    SelfNick(String),
     ParticipantJoined(JitsiParticipant),
     ParticipantUpdated(JitsiParticipant),
     ParticipantLeft {

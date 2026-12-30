@@ -3,6 +3,7 @@
 
 use super::context::AppContext;
 use crate::chat::sync_drawer_ui;
+use crate::i18n::tr;
 use crate::stage::rebuild_stage;
 use crate::theme::{DockStyle, set_dock_btn_state};
 use gtk4::prelude::*;
@@ -32,7 +33,7 @@ pub(crate) fn wire_window_focus_and_chat_visibility_hooks(ctx: &Rc<AppContext>) 
                 set_dock_btn_state(
                     &mic_btn_blur,
                     "microphone-disabled-symbolic",
-                    "Muted",
+                    &tr("dock.muted"),
                     DockStyle::Danger,
                 );
             }
@@ -90,7 +91,7 @@ pub(crate) fn wire_window_focus_and_chat_visibility_hooks(ctx: &Rc<AppContext>) 
                 pw.sync_control_states(&m);
             }
             (
-                m.roster_participants.len(),
+                m.participant_meta.len(),
                 m.first_unread_chat_row.take(),
                 had,
             )

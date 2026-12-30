@@ -200,25 +200,26 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
                     if !drag_active {
                         let sw = stage_vp.width().max(0) as u32;
                         let sh = stage_vp.height().max(0) as u32;
-                        let rdp_inline = m.rdp_active
-                            && m.popout_window.is_none()
-                            && !(m.stage_is_whiteboard && m.hide_whiteboard);
+                        let rdp_inline = m.is_rdp_inline();
                         let cap_changed = if is_strip_mode {
                             let dock_self = m
                                 .docked_self_tile
                                 .as_ref()
                                 .and_then(|w| w.upgrade())
                                 .is_some();
-                            let new_cap = crate::stage::page_size_for_mode_and_strip_with_self(
-                                m.layout_mode,
-                                rdp_inline,
-                                dock_self,
-                                sw,
-                                sh,
-                                m.settings.max_videos_per_page as usize,
-                                m.horizontal_strip_height,
-                                m.right_strip_width,
-                            );
+                            let spotlight_slots = m.effective_strip_spotlight_slots(rdp_inline);
+                            let new_cap =
+                                crate::stage::page_size_for_mode_and_strip_with_self_and_spotlight(
+                                    m.layout_mode,
+                                    rdp_inline,
+                                    dock_self,
+                                    spotlight_slots,
+                                    sw,
+                                    sh,
+                                    m.settings.max_videos_per_page as usize,
+                                    m.horizontal_strip_height,
+                                    m.right_strip_width,
+                                );
                             sw > 0 && sh > 0 && new_cap != m.last_stage_page_capacity
                         } else {
                             false

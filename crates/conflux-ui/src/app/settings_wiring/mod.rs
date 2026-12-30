@@ -163,7 +163,7 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
                         pw_inner.sync_control_states(&m);
                     }
                     (
-                        m.roster_participants.len(),
+                        m.participant_meta.len(),
                         m.has_unread_poll,
                         m.first_unread_chat_row.take(),
                         had,
@@ -198,7 +198,7 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
                     DockStyle::Normal,
                 );
                 let polls_lbl = if has_unread_poll {
-                    "Polls •".to_string()
+                    format!("{} •", tr("dock.polls"))
                 } else {
                     tr("dock.polls")
                 };
@@ -305,7 +305,7 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
                 set_dock_btn_state(
                     &cam_btn_sim,
                     "camera-disabled-symbolic",
-                    "Camera",
+                    &tr("dock.camera"),
                     DockStyle::Danger,
                 );
                 if let Some(ref pw) = m.presenter_window {
@@ -339,7 +339,7 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
                 set_dock_btn_state(
                     &cam_btn_res,
                     "camera-disabled-symbolic",
-                    "Camera",
+                    &tr("dock.camera"),
                     DockStyle::Danger,
                 );
                 if let Some(ref pw) = m.presenter_window {
@@ -378,63 +378,86 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
     }
     {
         let media_ns = Rc::clone(&media);
+        let ctx_ns = Rc::downgrade(ctx);
         ns_dropdown.connect_selected_notify(move |dd| {
             let idx = dd.selected() as usize;
             let Some(&mode) = ns_modes.get(idx) else {
                 return;
             };
-            let mut m = media_ns.borrow_mut();
-            let prev_mode = m
-                .audio_dsp
-                .read()
-                .map(|c| c.noise_suppression)
-                .unwrap_or(NoiseSuppressionMode::AiStudio);
-            if prev_mode == mode {
-                return;
-            }
-            if let Ok(mut cfg) = m.audio_dsp.write() {
-                cfg.noise_suppression = mode;
-            }
-            m.settings.noise_suppression = mode.as_key().to_string();
-            if m.persist_settings {
-                m.settings.save();
-            }
-            // Switching to/from WebRTC Standard NS requires rebuilding webrtcdsp;
-            // switching between AI Studio (DeepFilterNet3), AI Fast (RNNoise), and Off is instant in-place!
-            if prev_mode == NoiseSuppressionMode::Standard || mode == NoiseSuppressionMode::Standard
-            {
-                let _ = hot_switch_audio_devices_selective(&mut m, true, false);
+            let mic_lost = {
+                let mut m = media_ns.borrow_mut();
+                let prev_mode = m
+                    .audio_dsp
+                    .read()
+                    .map(|c| c.noise_suppression)
+                    .unwrap_or(NoiseSuppressionMode::AiStudio);
+                if prev_mode == mode {
+                    return;
+                }
+                if let Ok(mut cfg) = m.audio_dsp.write() {
+                    cfg.noise_suppression = mode;
+                }
+                m.settings.noise_suppression = mode.as_key().to_string();
+                if m.persist_settings {
+                    m.settings.save();
+                }
+                // Switching to/from WebRTC Standard NS requires rebuilding webrtcdsp;
+                // switching between AI Studio (DeepFilterNet3), AI Fast (RNNoise), and Off is instant in-place!
+                (prev_mode == NoiseSuppressionMode::Standard
+                    || mode == NoiseSuppressionMode::Standard)
+                    && !hot_switch_audio_devices_selective(&mut m, true, false)
+                    && m.webrtc_mic.is_none()
+                    && m.srtp_audio.is_none()
+            };
+            if mic_lost && let Some(c) = ctx_ns.upgrade() {
+                notify_mic_switch_failed(&c);
             }
         });
     }
     {
         let media_aec = Rc::clone(&media);
+        let ctx_aec = Rc::downgrade(ctx);
         aec_check.connect_toggled(move |b| {
-            let mut m = media_aec.borrow_mut();
-            let enabled = b.is_active();
-            if let Ok(mut cfg) = m.audio_dsp.write() {
-                cfg.echo_cancellation = enabled;
+            let mic_lost = {
+                let mut m = media_aec.borrow_mut();
+                let enabled = b.is_active();
+                if let Ok(mut cfg) = m.audio_dsp.write() {
+                    cfg.echo_cancellation = enabled;
+                }
+                m.settings.echo_cancellation = enabled;
+                if m.persist_settings {
+                    m.settings.save();
+                }
+                !hot_switch_audio_devices_selective(&mut m, true, false)
+                    && m.webrtc_mic.is_none()
+                    && m.srtp_audio.is_none()
+            };
+            if mic_lost && let Some(c) = ctx_aec.upgrade() {
+                notify_mic_switch_failed(&c);
             }
-            m.settings.echo_cancellation = enabled;
-            if m.persist_settings {
-                m.settings.save();
-            }
-            let _ = hot_switch_audio_devices_selective(&mut m, true, false);
         });
     }
     {
         let media_agc = Rc::clone(&media);
+        let ctx_agc = Rc::downgrade(ctx);
         agc_check.connect_toggled(move |b| {
-            let mut m = media_agc.borrow_mut();
-            let enabled = b.is_active();
-            if let Ok(mut cfg) = m.audio_dsp.write() {
-                cfg.auto_gain_control = enabled;
+            let mic_lost = {
+                let mut m = media_agc.borrow_mut();
+                let enabled = b.is_active();
+                if let Ok(mut cfg) = m.audio_dsp.write() {
+                    cfg.auto_gain_control = enabled;
+                }
+                m.settings.auto_gain_control = enabled;
+                if m.persist_settings {
+                    m.settings.save();
+                }
+                !hot_switch_audio_devices_selective(&mut m, true, false)
+                    && m.webrtc_mic.is_none()
+                    && m.srtp_audio.is_none()
+            };
+            if mic_lost && let Some(c) = ctx_agc.upgrade() {
+                notify_mic_switch_failed(&c);
             }
-            m.settings.auto_gain_control = enabled;
-            if m.persist_settings {
-                m.settings.save();
-            }
-            let _ = hot_switch_audio_devices_selective(&mut m, true, false);
         });
     }
     {
@@ -456,7 +479,7 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
                 set_dock_btn_state(
                     &cam_btn_hw,
                     "camera-disabled-symbolic",
-                    "Camera",
+                    &tr("dock.camera"),
                     DockStyle::Danger,
                 );
                 if let Some(ref pw) = m.presenter_window {
@@ -602,42 +625,55 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
 
     // Devices popover: Test Mic level monitor & Test Speaker chime (synced with Green Room!)
     {
-        let media_tm = Rc::clone(&media);
-        let stack_tm = ctx.stack.clone();
+        let ctx_tm = Rc::downgrade(ctx);
         let test_mic_c = test_mic_btn.clone();
         let prejoin_test_c = prejoin_mic_test_btn.clone();
         let mic_bar_c = mic_level_bar.clone();
         let prejoin_bar_c = prejoin_mic_bar.clone();
         test_mic_btn.connect_clicked(move |_| {
-            let mut m = media_tm.borrow_mut();
-            if m.mic_monitor.is_some() && !m.mic_monitor_is_auto_prejoin {
-                m.mic_monitor = None;
-                m.mic_monitor_is_auto_prejoin = false;
+            let Some(c) = ctx_tm.upgrade() else {
+                return;
+            };
+            let was_explicit_test = {
+                let m = c.media.borrow();
+                m.mic_monitor.is_some() && !m.mic_monitor_is_auto_prejoin
+            };
+            if was_explicit_test {
+                {
+                    let mut m = c.media.borrow_mut();
+                    m.mic_monitor = None;
+                    m.mic_monitor_is_auto_prejoin = false;
+                }
                 mic_bar_c.set_fraction(0.0);
                 prejoin_bar_c.set_fraction(0.0);
                 test_mic_c.set_label(&tr("settings.test_mic"));
                 prejoin_test_c.set_label(&tr("prejoin.mic_test"));
-                // Restore passive Pre-Join level meter if still on the Join screen.
-                if stack_tm.visible_child_name().as_deref() == Some("join")
-                    && let Ok(mon) =
-                        conflux_media::MicLevelMonitor::new_raw(m.selected_mic.as_deref())
-                {
-                    m.mic_monitor = Some(mon);
-                    m.mic_monitor_is_auto_prejoin = true;
+                if c.stack.visible_child_name().as_deref() == Some("join") {
+                    c.ensure_prejoin_mic_monitor();
                 }
                 return;
             }
-            // Drop any passive Pre-Join raw monitor first before opening the DSP test monitor.
-            m.mic_monitor = None;
-            m.mic_monitor_is_auto_prejoin = false;
-            match MicLevelMonitor::new_with_dsp(m.selected_mic.as_deref(), Arc::clone(&m.audio_dsp))
-            {
+            let res = {
+                let mut m = c.media.borrow_mut();
+                m.mic_monitor = None;
+                m.mic_monitor_is_auto_prejoin = false;
+                MicLevelMonitor::new_with_dsp(m.selected_mic.as_deref(), Arc::clone(&m.audio_dsp))
+            };
+            match res {
                 Ok(mon) => {
-                    m.mic_monitor = Some(mon);
+                    c.media.borrow_mut().mic_monitor = Some(mon);
                     test_mic_c.set_label(&tr("prejoin.mic_test_stop"));
                     prejoin_test_c.set_label(&tr("prejoin.mic_test_stop"));
                 }
-                Err(e) => error!(error = %e, "Failed to start MicLevelMonitor"),
+                Err(e) => {
+                    error!(error = %e, "Failed to start MicLevelMonitor");
+                    let msg = format!("{}: {e}", tr("media.mic_switch_failed"));
+                    if c.stack.visible_child_name().as_deref() == Some("meeting") {
+                        c.show_toast(&msg, 4);
+                    } else {
+                        crate::prejoin_view::set_join_status_error(&c.prejoin.join_status, &msg);
+                    }
+                }
             }
         });
     }
@@ -669,14 +705,13 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
                 }
             });
 
-        let media_close = Rc::clone(&media);
+        let ctx_close = Rc::downgrade(ctx);
         let test_mic_close = test_mic_btn.clone();
         let prejoin_test_close = prejoin_mic_test_btn.clone();
         let mic_bar_close = mic_level_bar.clone();
         let prejoin_bar_close = prejoin_mic_bar.clone();
         let test_vid_btn_close = ctx.settings.test_video_btn.clone();
         let test_vid_prev_close = ctx.settings.test_video_preview.clone();
-        let stack_close = ctx.stack.clone();
         let br_dur_close = settings_br_duration_spin.clone();
         let br_rooms_close = settings_br_rooms_spin.clone();
         let max_vids_close = ctx.settings.max_videos_per_page_spin.clone();
@@ -685,18 +720,30 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
             br_dur_close.update();
             br_rooms_close.update();
             max_vids_close.update();
-            let on_join = stack_close.visible_child_name().as_deref() == Some("join");
-            let mut m = media_close.borrow_mut();
-            if !on_join && m.mic_monitor.take().is_some() {
-                mic_bar_close.set_fraction(0.0);
-                prejoin_bar_close.set_fraction(0.0);
-                test_mic_close.set_label(&tr("settings.test_mic"));
-                prejoin_test_close.set_label(&tr("prejoin.mic_test"));
-            }
-            if m.settings_test_video.take().is_some() {
-                test_vid_prev_close.set_paintable(None::<&gdk::Paintable>);
-                test_vid_prev_close.set_visible(false);
-                test_vid_btn_close.set_label(&tr("settings.test_video"));
+            let Some(c) = ctx_close.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let on_join = c.stack.visible_child_name().as_deref() == Some("join");
+            let restore_prejoin = {
+                let mut m = c.media.borrow_mut();
+                let stop_mic =
+                    (!on_join || !m.mic_monitor_is_auto_prejoin) && m.mic_monitor.take().is_some();
+                if stop_mic {
+                    m.mic_monitor_is_auto_prejoin = false;
+                    mic_bar_close.set_fraction(0.0);
+                    prejoin_bar_close.set_fraction(0.0);
+                    test_mic_close.set_label(&tr("settings.test_mic"));
+                    prejoin_test_close.set_label(&tr("prejoin.mic_test"));
+                }
+                if m.settings_test_video.take().is_some() {
+                    test_vid_prev_close.set_paintable(None::<&gdk::Paintable>);
+                    test_vid_prev_close.set_visible(false);
+                    test_vid_btn_close.set_label(&tr("settings.test_video"));
+                }
+                on_join && stop_mic
+            };
+            if restore_prejoin {
+                c.ensure_prejoin_mic_monitor();
             }
             glib::Propagation::Proceed
         });
@@ -705,7 +752,7 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
     // Wire device dropdown selections into MediaState + live mid-call hot-switching
     let suppress_device_sync = Rc::clone(&ctx.settings.suppress_device_sync);
     {
-        let media = Rc::clone(&media);
+        let ctx_mic_dd = Rc::downgrade(ctx);
         let suppress = Rc::clone(&suppress_device_sync);
         let test_mic_dd = test_mic_btn.clone();
         let prejoin_mic_test_dd = prejoin_mic_test_btn.clone();
@@ -715,32 +762,50 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
             if suppress.get() {
                 return;
             }
+            let Some(c) = ctx_mic_dd.upgrade() else {
+                return;
+            };
             let idx = dd.selected() as usize;
-            let mut m = media.borrow_mut();
-            m.selected_mic = mic_targets.borrow().get(idx).cloned().flatten();
-            m.settings.selected_mic = m.selected_mic.clone();
-            if m.persist_settings {
-                m.settings.save();
-            }
-            if m.mic_monitor.is_some() {
-                m.mic_monitor = None;
-                match MicLevelMonitor::new_with_dsp(
-                    m.selected_mic.as_deref(),
-                    Arc::clone(&m.audio_dsp),
-                ) {
-                    Ok(mon) => {
-                        m.mic_monitor = Some(mon);
-                    }
-                    Err(e) => {
-                        error!(error = %e, "Failed to hot-switch mic level monitor");
-                        mic_bar_dd.set_fraction(0.0);
-                        prejoin_bar_dd.set_fraction(0.0);
-                        test_mic_dd.set_label(&tr("settings.test_mic"));
-                        prejoin_mic_test_dd.set_label(&tr("prejoin.mic_test"));
+            let mic_lost = {
+                let mut m = c.media.borrow_mut();
+                m.selected_mic = mic_targets.borrow().get(idx).cloned().flatten();
+                m.settings.selected_mic = m.selected_mic.clone();
+                if m.persist_settings {
+                    m.settings.save();
+                }
+                if m.mic_monitor.is_some() {
+                    let was_auto = m.mic_monitor_is_auto_prejoin;
+                    m.mic_monitor = None;
+                    let mon_res = if was_auto {
+                        MicLevelMonitor::new_raw(m.selected_mic.as_deref())
+                    } else {
+                        MicLevelMonitor::new_with_dsp(
+                            m.selected_mic.as_deref(),
+                            Arc::clone(&m.audio_dsp),
+                        )
+                    };
+                    match mon_res {
+                        Ok(mon) => {
+                            m.mic_monitor = Some(mon);
+                            m.mic_monitor_is_auto_prejoin = was_auto;
+                        }
+                        Err(e) => {
+                            error!(error = %e, "Failed to hot-switch mic level monitor");
+                            m.mic_monitor_is_auto_prejoin = false;
+                            mic_bar_dd.set_fraction(0.0);
+                            prejoin_bar_dd.set_fraction(0.0);
+                            test_mic_dd.set_label(&tr("settings.test_mic"));
+                            prejoin_mic_test_dd.set_label(&tr("prejoin.mic_test"));
+                        }
                     }
                 }
+                !hot_switch_audio_devices_selective(&mut m, true, false)
+                    && m.webrtc_mic.is_none()
+                    && m.srtp_audio.is_none()
+            };
+            if mic_lost {
+                notify_mic_switch_failed(&c);
             }
-            let _ = hot_switch_audio_devices_selective(&mut m, true, false);
         });
     }
     {
@@ -825,7 +890,7 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
                 set_dock_btn_state(
                     &cam_btn_dd,
                     "camera-disabled-symbolic",
-                    "Camera",
+                    &tr("dock.camera"),
                     DockStyle::Danger,
                 );
                 if let Some(ref pw) = m.presenter_window {
@@ -837,4 +902,28 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
     background::wire_background_settings(ctx);
     segmentation_ui::wire_segmentation_settings(ctx);
     background_rules_ui::wire_bg_rules_ui(ctx);
+}
+
+fn notify_mic_switch_failed(ctx: &AppContext) {
+    {
+        let mut m = ctx.media.borrow_mut();
+        m.stop_screen_audio_async(&ctx.rt);
+        if let Some(ref pw) = m.presenter_window {
+            pw.sync_control_states(&m);
+        }
+    }
+    set_dock_btn_state(
+        &ctx.meeting.mic_btn,
+        "microphone-disabled-symbolic",
+        &tr("dock.muted"),
+        DockStyle::Danger,
+    );
+    if ctx.stack.visible_child_name().as_deref() == Some("meeting") {
+        ctx.show_toast(&tr("media.mic_switch_failed"), 5);
+    } else {
+        crate::prejoin_view::set_join_status_error(
+            &ctx.prejoin.join_status,
+            &tr("media.mic_switch_failed"),
+        );
+    }
 }

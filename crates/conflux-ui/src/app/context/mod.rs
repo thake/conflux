@@ -106,6 +106,8 @@ pub(crate) struct AppContext {
     /// Main-room breakout capability snapshot preserved while inside a breakout room so promoted
     /// breakout presenters gain whiteboard/polls/screenshare without losing main-room breakout UI.
     pub(crate) main_room_breakout_caps: Rc<Cell<BreakoutCapsSnapshot>>,
+    pub(crate) can_audio: Rc<Cell<bool>>,
+    pub(crate) can_video: Rc<Cell<bool>>,
     pub(crate) can_screenshare: Rc<Cell<bool>>,
     pub(crate) main_session_scope: Rc<RefCell<Option<(String, String)>>>,
     pub(crate) active_slide_for_draw: Rc<RefCell<Option<conflux_core::PresentationSlide>>>,
@@ -270,7 +272,7 @@ impl AppContext {
         if tab_revoked {
             let (count, unread) = {
                 let m = self.media.borrow();
-                (m.roster_participants.len(), m.unread_chat_count)
+                (m.participant_meta.len(), m.unread_chat_count)
             };
             self.sync_drawer(
                 self.header.show_sidebar_check.is_active(),
@@ -311,10 +313,42 @@ impl AppContext {
             != caps.moderator_controls
             || self.can_assign_presenter.replace(caps.assign_presenter) != caps.assign_presenter;
         self.can_whiteboard_draw.set(caps.whiteboard_draw);
+        self.meeting
+            .pres_more_upload_btn
+            .set_visible(caps.whiteboard_draw);
         if !caps.whiteboard_draw {
             self.meeting.wb_draw_toggle_btn.set_active(false);
         }
         self.sync_whiteboard_toolbar_visibility();
+        self.can_audio.set(caps.audio);
+        self.can_video.set(caps.video);
+        self.meeting.mic_btn.set_visible(caps.audio);
+        self.meeting.cam_btn.set_visible(caps.video);
+        if !caps.audio {
+            let mut m = self.media.borrow_mut();
+            m.ptt_active = false;
+            if let Some(wmic) = m.webrtc_mic.as_ref() {
+                wmic.set_muted(true);
+            }
+            if let Some(srtp) = m.srtp_audio.as_mut() {
+                srtp.set_muted(true);
+            }
+            m.webrtc_mic_wanted_muted = true;
+        }
+        if !caps.video {
+            let old_cam = {
+                let mut m = self.media.borrow_mut();
+                m.prejoin_cam_wanted = false;
+                (m.webrtc_video_tx.take(), m.srtp_video_tx.take())
+            };
+            if old_cam.0.is_some() || old_cam.1.is_some() {
+                self.rt.spawn_blocking(move || drop(old_cam));
+                self.meeting
+                    .local_preview_picture
+                    .set_paintable(None::<&gdk::Paintable>);
+                self.meeting.local_preview_frame.set_visible(false);
+            }
+        }
         self.can_screenshare.set(caps.screenshare);
         if !caps.screenshare {
             let _ = self.stop_local_screen_share();
@@ -350,6 +384,10 @@ impl AppContext {
         }
         self.sync_breakout_phase_visibility();
         self.meeting.polls_dock_btn.set_visible(caps.polls);
+        if !caps.polls {
+            self.media.borrow_mut().has_unread_poll = false;
+            self.meeting.more_btn.remove_css_class("dock-btn-unread");
+        }
         self.meeting
             .poll_controls_box
             .set_visible(caps.polls && caps.poll_control);
@@ -481,6 +519,12 @@ impl AppContext {
         self.meeting.poll_cancel_btn.set_sensitive(false);
         self.meeting.poll_cancel_btn.set_visible(true);
         self.meeting.share_btn.set_visible(true);
+        self.can_audio.set(true);
+        self.can_video.set(true);
+        self.meeting.mic_btn.set_visible(true);
+        self.meeting.cam_btn.set_visible(true);
+        self.meeting.pres_more_upload_btn.set_visible(false);
+        self.meeting.participants_search.set_text("");
         self.meeting.chat_buffer.set_text("");
         self.meeting
             .poll_question_label
@@ -822,73 +866,6 @@ impl AppContext {
         });
         if let Ok(mut g) = self.pending_leave_task.lock() {
             *g = Some(leave_handle);
-        }
-    }
-
-    /// Rebuilds the quick-reaction popover buttons to match the active protocol's official
-    /// client emoji palette (`Capabilities::reaction_emojis`), arranging up to 6 emojis per row.
-    pub(crate) fn rebuild_reaction_buttons(&self, emojis: &[&str]) {
-        while let Some(child) = self.meeting.reactions_grid.first_child() {
-            self.meeting.reactions_grid.remove(&child);
-        }
-        for chunk in emojis.chunks(6) {
-            let row = gtk4::Box::builder()
-                .orientation(gtk4::Orientation::Horizontal)
-                .spacing(4)
-                .build();
-            for &emoji in chunk {
-                let btn = gtk4::Button::builder()
-                    .label(emoji)
-                    .focus_on_click(false)
-                    .css_classes(["flat", "reaction-emoji-btn"])
-                    .build();
-                let backend_r = Arc::clone(&self.active_backend);
-                let tx_r = self.ui_tx.clone();
-                let sgen_r = Arc::clone(&self.session_gen);
-                let rt_r = Arc::clone(&self.rt);
-                let reactions_pop_btn = self.meeting.reactions_btn.clone();
-                let media_r = Rc::clone(&self.media);
-                let self_rx_badge = self.meeting.local_preview_reaction_badge.clone();
-                let name_r = self.prejoin.name_entry.clone();
-                let em = emoji.to_string();
-                btn.connect_clicked(move |_| {
-                    reactions_pop_btn.popdown();
-                    let local_name = name_r.text().trim().to_string();
-                    {
-                        let mut m = media_r.borrow_mut();
-                        let sid = m.self_participant_id.clone().unwrap_or_default();
-                        let resolved_name = if local_name.is_empty() {
-                            m.local_display_name.clone()
-                        } else {
-                            local_name
-                        };
-                        m.set_active_reaction(&sid, &resolved_name, &em, false);
-                    }
-                    self_rx_badge.set_text(&em);
-                    self_rx_badge.set_visible(true);
-                    let b = Arc::clone(&backend_r);
-                    let tx_r = tx_r.clone();
-                    let em = em.clone();
-                    let sgen = sgen_r.load(Ordering::SeqCst);
-                    rt_r.spawn(async move {
-                        if let Some(backend) = b.lock().await.as_ref()
-                            && let Err(e) = backend.send_reaction(&em).await
-                        {
-                            tracing::error!(error = %e, "Failed to send reaction");
-                            let _ = tx_r
-                                .send(UiMsg::SessionScoped {
-                                    session_gen: sgen,
-                                    msg: Box::new(UiMsg::ActionErrorToast(format!(
-                                        "Failed to send reaction: {e}"
-                                    ))),
-                                })
-                                .await;
-                        }
-                    });
-                });
-                row.append(&btn);
-            }
-            self.meeting.reactions_grid.append(&row);
         }
     }
 

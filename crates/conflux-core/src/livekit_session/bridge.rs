@@ -107,10 +107,20 @@ pub(crate) async fn spawn_livekit_media_bridge<H: LiveKitBridgeHooks>(
         hooks,
     } = cfg;
     let label = hooks.label();
-    let outbound_tx = session
-        .publisher_outbound_tx()
-        .await
-        .ok_or_else(|| CoreError::Media(format!("{label} publisher outbound_tx missing")))?;
+    let outbound_tx = match session.publisher_outbound_tx().await {
+        Some(tx) => tx,
+        None if !session.join_info.can_publish => {
+            // Subscribe-only LiveKit token: keep the inbound media bridge running with a
+            // closed no-op outbound sender so viewers still receive remote audio/video.
+            let (tx, _rx) = mpsc::channel(1);
+            tx
+        }
+        None => {
+            return Err(CoreError::Media(format!(
+                "{label} publisher outbound_tx missing"
+            )));
+        }
+    };
     let inbound_rx = session.subscribe_inbound_media();
     let keyframe_requested = session.keyframe_flag();
     let screen_keyframe_requested = session.screen_keyframe_flag();

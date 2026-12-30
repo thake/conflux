@@ -771,6 +771,8 @@ impl BbbClient {
                             {
                                 let mut s = shared.write().await;
                                 s.in_meeting_subscribed = false;
+                                s.guest_sub_sent = false;
+                                s.lobby_guests.clear();
                                 s.join_sent = false;
                                 s.livekit_v3_fallback_sent = false;
                                 s.user_list_no_deafened_sent = false;

@@ -600,7 +600,7 @@ pub(super) async fn handle_graphql_frame(
                         "type": "subscribe",
                         "payload": {
                             "operationName": "WaitingUsersSubscription",
-                            "query": "subscription WaitingUsersSubscription { user_guest(where: { approved: { _is_null: true } }) { userId name loggedOut approved } }",
+                            "query": "subscription WaitingUsersSubscription { user_guest(where: { isWaiting: { _eq: true } }, order_by: { positionInWaitingQueue: asc }) { userId isWaiting isAllowed isDenied user { name } } }",
                             "variables": {},
                             "extensions": {}
                         }

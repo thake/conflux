@@ -149,7 +149,7 @@ impl BbbClient {
     pub async fn admit_guest(&self, user_id: &str, allow: bool) -> Result<()> {
         let status = if allow { "ALLOW" } else { "DENY" };
         self.execute_mutation(
-            "mutation GuestUsersSubmitApprovalStatus($guests: [GuestUserApprovalStatusInput!]!) { guestUsersSubmitApprovalStatus(guests: $guests) }",
+            "mutation GuestUsersSubmitApprovalStatus($guests: [GuestUserApprovalStatus]!) { guestUsersSubmitApprovalStatus(guests: $guests) }",
             json!({ "guests": [{ "guest": user_id, "status": status }] }),
         )
         .await?;
@@ -814,6 +814,8 @@ impl BbbClient {
             s.reactions_stream_active = false;
             s.roster_initialized = false;
             s.participants.clear();
+            s.lobby_guests.clear();
+            s.guest_sub_sent = false;
             s.active_cameras.clear();
             s.active_typers.clear();
             s.private_chats_by_user.clear();

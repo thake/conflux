@@ -303,18 +303,22 @@ pub(crate) fn build_docked_self_tile(
     badges.append(&hand_badge);
     badges.append(&reaction_badge);
 
+    let shrink_tip = tr("pip.shrink_tooltip");
     let shrink_btn = Button::builder()
         .icon_name("view-restore-symbolic")
-        .tooltip_text(tr("pip.shrink_tooltip"))
+        .tooltip_text(&shrink_tip)
         .focus_on_click(false)
         .css_classes(["pip-close-btn"])
         .build();
+    shrink_btn.update_property(&[gtk4::accessible::Property::Label(&shrink_tip)]);
+    let hide_tip = tr("view.hide_self");
     let hide_btn = Button::builder()
         .icon_name("window-close-symbolic")
-        .tooltip_text("Hide self-view")
+        .tooltip_text(&hide_tip)
         .focus_on_click(false)
         .css_classes(["pip-close-btn"])
         .build();
+    hide_btn.update_property(&[gtk4::accessible::Property::Label(&hide_tip)]);
     let actions = GtkBox::builder()
         .orientation(Orientation::Horizontal)
         .spacing(4)

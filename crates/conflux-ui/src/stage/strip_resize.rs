@@ -9,8 +9,7 @@
 use super::cards::position_self_pip;
 use super::paging::{
     MAX_HORIZONTAL_STRIP_HEIGHT, MAX_RIGHT_STRIP_WIDTH, MIN_HORIZONTAL_STRIP_HEIGHT,
-    MIN_RIGHT_STRIP_WIDTH, horizontal_strip_tile_size, page_size_for_mode_and_strip_with_self,
-    vertical_strip_tile_size,
+    MIN_RIGHT_STRIP_WIDTH, horizontal_strip_tile_size, vertical_strip_tile_size,
 };
 use super::{rebuild_stage, sync_remote_video_viewports};
 use crate::state::{LayoutMode, MediaState};
@@ -372,18 +371,18 @@ fn schedule_strip_settle(ctx: &StripSettleCtx, delay_ms: u64) {
             let m = media_c.borrow();
             let sw = stage_c.width().max(0) as u32;
             let sh = stage_c.height().max(0) as u32;
-            let rdp_inline = m.rdp_active
-                && m.popout_window.is_none()
-                && !(m.stage_is_whiteboard && m.hide_whiteboard);
+            let rdp_inline = m.is_rdp_inline();
             let dock_self = m
                 .docked_self_tile
                 .as_ref()
                 .and_then(|w| w.upgrade())
                 .is_some();
-            let new_cap = page_size_for_mode_and_strip_with_self(
+            let spotlight_slots = m.effective_strip_spotlight_slots(rdp_inline);
+            let new_cap = super::paging::page_size_for_mode_and_strip_with_self_and_spotlight(
                 m.layout_mode,
                 rdp_inline,
                 dock_self,
+                spotlight_slots,
                 sw,
                 sh,
                 m.settings.max_videos_per_page as usize,

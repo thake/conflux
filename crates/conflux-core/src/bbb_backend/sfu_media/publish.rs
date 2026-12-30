@@ -774,6 +774,7 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                                 .store(false, std::sync::atomic::Ordering::Release);
                                             let _ = codec_tx.send(peer.negotiated_video_codec());
                                             let handle = peer.start();
+                                            last_screen_has_audio = try_audio;
                                             outbound_sinks_tx.send_modify(|s| {
                                                 s.screen_has_audio = try_audio;
                                                 s.screen = Some(handle.outbound_tx.clone());

@@ -174,6 +174,7 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                 *latest_presentation.borrow_mut() = None;
                 wb_draw_toggle_for_loop.set_active(false);
                 wb_draw_bar_for_loop.set_visible(false);
+                ctx.meeting.participants_search.set_text("");
                 ctx.reset_poll_ui(false);
                 let lobby_tab = sidebar_stack_for_loop
                     .visible_child_name()
@@ -223,6 +224,7 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
             let was_lobby = stack.visible_child_name().as_deref() == Some("lobby");
             stack.set_visible_child_name("meeting");
             layout_btn_for_loop.set_visible(true);
+            ctx.sync_whiteboard_toolbar_visibility();
             let (elapsed_badge, start_deferred_webrtc) = {
                 let mut m = media.borrow_mut();
                 m.acquire_call_inhibit(&app_for_quit, &window_for_loop);

@@ -380,5 +380,9 @@
   "chat.recipient_left": "Empfänger hat das Meeting verlassen — bitte neuen Empfänger wählen",
   "dock.reactions_tooltip": "Reaktion senden",
   "stage.popout_nothing_shared": "Kein geteilter Bildschirm oder Whiteboard zum Auslagern",
-  "media.camera_failed": "Kamera nicht verfügbar: {err}"
+  "media.camera_failed": "Kamera nicht verfügbar: {err}",
+  "dock.fullscreen": "Vollbild",
+  "dock.exit_fullscreen": "Vollbild beenden",
+  "dock.exit_fullscreen_tooltip": "Vollbild beenden (F11)",
+  "media.mic_switch_failed": "Mikrofon nach Gerätewechsel nicht verfügbar"
 }

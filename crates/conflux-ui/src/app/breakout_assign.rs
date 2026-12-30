@@ -366,6 +366,7 @@ pub(crate) fn rebuild_breakout_assignment_panel(ctx: &Rc<AppContext>) {
                 });
                 gtk4::glib::spawn_future_local(async move {
                     if !res_rx.await.unwrap_or(true)
+                        && prev_c.get() == sel
                         && let Some(dd_rev) = dd_w.upgrade()
                     {
                         prev_c.set(old_idx);

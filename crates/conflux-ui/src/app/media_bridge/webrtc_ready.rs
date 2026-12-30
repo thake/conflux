@@ -73,59 +73,64 @@ pub(super) fn handle_webrtc_media_ready(
         Some(&aec_clock_rx),
     )
     .ok();
-    let effective_mic_muted = match WebRtcMicSender::start_with_dsp_and_aec(
-        bridge.outbound_tx.clone(),
-        mic_dev.as_deref(),
-        join_muted,
-        audio_dsp_handle,
-        Some(&aec_clock),
-    ) {
-        Ok(mic) => {
-            {
-                let mut m = media.borrow_mut();
-                m.webrtc_mic = Some(mic);
-                m.webrtc_mic_wanted_muted = join_muted;
-            }
-            let mic_lbl = tr(if join_muted { "dock.muted" } else { "dock.mic" });
-            set_dock_btn_state(
-                &mic_btn_for_media,
-                if join_muted {
-                    "microphone-disabled-symbolic"
-                } else {
-                    "audio-input-microphone-symbolic"
-                },
-                &mic_lbl,
-                if join_muted {
-                    DockStyle::Danger
-                } else {
-                    DockStyle::Normal
-                },
-            );
-            join_muted
-        }
-        Err(e) => {
-            error!(error = %e, "Failed to start WebRTC Opus mic sender");
-            media.borrow_mut().webrtc_mic_wanted_muted = true;
-            set_dock_btn_state(
-                &mic_btn_for_media,
-                "microphone-disabled-symbolic",
-                &tr("dock.muted"),
-                DockStyle::Danger,
-            );
-            let toast_gen = reaction_gen_for_loop.get().wrapping_add(1);
-            reaction_gen_for_loop.set(toast_gen);
-            reaction_toast_for_loop.set_text(&format!("Microphone unavailable: {e}"));
-            reaction_toast_for_loop.set_visible(true);
-            let toast_w = reaction_toast_for_loop.downgrade();
-            let gen_ref = Rc::clone(&reaction_gen_for_loop);
-            glib::timeout_add_seconds_local_once(5, move || {
-                if gen_ref.get() == toast_gen
-                    && let Some(lbl) = toast_w.upgrade()
+    let effective_mic_muted = if !ctx.can_audio.get() {
+        media.borrow_mut().webrtc_mic_wanted_muted = true;
+        true
+    } else {
+        match WebRtcMicSender::start_with_dsp_and_aec(
+            bridge.outbound_tx.clone(),
+            mic_dev.as_deref(),
+            join_muted,
+            audio_dsp_handle,
+            Some(&aec_clock),
+        ) {
+            Ok(mic) => {
                 {
-                    lbl.set_visible(false);
+                    let mut m = media.borrow_mut();
+                    m.webrtc_mic = Some(mic);
+                    m.webrtc_mic_wanted_muted = join_muted;
                 }
-            });
-            true
+                let mic_lbl = tr(if join_muted { "dock.muted" } else { "dock.mic" });
+                set_dock_btn_state(
+                    &mic_btn_for_media,
+                    if join_muted {
+                        "microphone-disabled-symbolic"
+                    } else {
+                        "audio-input-microphone-symbolic"
+                    },
+                    &mic_lbl,
+                    if join_muted {
+                        DockStyle::Danger
+                    } else {
+                        DockStyle::Normal
+                    },
+                );
+                join_muted
+            }
+            Err(e) => {
+                error!(error = %e, "Failed to start WebRTC Opus mic sender");
+                media.borrow_mut().webrtc_mic_wanted_muted = true;
+                set_dock_btn_state(
+                    &mic_btn_for_media,
+                    "microphone-disabled-symbolic",
+                    &tr("dock.muted"),
+                    DockStyle::Danger,
+                );
+                let toast_gen = reaction_gen_for_loop.get().wrapping_add(1);
+                reaction_gen_for_loop.set(toast_gen);
+                reaction_toast_for_loop.set_text(&format!("Microphone unavailable: {e}"));
+                reaction_toast_for_loop.set_visible(true);
+                let toast_w = reaction_toast_for_loop.downgrade();
+                let gen_ref = Rc::clone(&reaction_gen_for_loop);
+                glib::timeout_add_seconds_local_once(5, move || {
+                    if gen_ref.get() == toast_gen
+                        && let Some(lbl) = toast_w.upgrade()
+                    {
+                        lbl.set_visible(false);
+                    }
+                });
+                true
+            }
         }
     };
     let _ = bridge
@@ -762,7 +767,7 @@ pub(super) fn handle_webrtc_media_ready(
     }
     let e2ee_active = bridge.e2ee.as_ref().is_some_and(|c| c.is_enabled());
     e2ee_badge_for_loop.set_visible(e2ee_active);
-    if cam_wanted {
+    if cam_wanted && ctx.can_video.get() {
         cam_btn_for_media.emit_clicked();
     }
 }

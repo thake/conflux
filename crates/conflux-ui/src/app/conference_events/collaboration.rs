@@ -1,13 +1,11 @@
 use super::*;
 
 pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
-    let active_breakouts_for_loop = Arc::clone(&ctx.active_breakouts);
     let active_polls_for_loop = Arc::clone(&ctx.active_polls);
     let active_slide_for_loop = Rc::clone(&ctx.active_slide_for_draw);
     let app_for_quit = ctx.app.clone();
     let breakout_banner_for_loop = ctx.meeting.breakout_active_banner.clone();
     let breakout_label_for_loop = ctx.meeting.breakout_active_label.clone();
-    let breakouts_list_for_loop = ctx.meeting.breakouts_list.clone();
     let chat_list = ctx.meeting.chat_list.clone();
     let chat_scroll_for_loop = ctx.meeting.chat_scroll.clone();
     let current_poll_id_for_loop = Rc::clone(&ctx.current_poll_id);
@@ -173,9 +171,10 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
             let is_self = {
                 let mut m = media.borrow_mut();
                 m.set_active_reaction(&participant_id, &participant_name, &emoji, false);
-                participant_name.trim().eq_ignore_ascii_case(&local_name)
-                    || (!participant_id.is_empty()
-                        && m.self_participant_id.as_deref() == Some(participant_id.as_str()))
+                match m.self_participant_id.as_deref() {
+                    Some(sid) if !participant_id.is_empty() => sid == participant_id.as_str(),
+                    _ => participant_name.trim().eq_ignore_ascii_case(&local_name),
+                }
             };
             if is_self {
                 let trimmed = emoji.trim();
@@ -354,173 +353,8 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
             );
         }
         ConferenceEvent::BreakoutRoomsUpdated(rooms) => {
-            *ctx.active_breakout_rooms.borrow_mut() = rooms.clone();
-            while let Some(child) = breakouts_list_for_loop.first_child() {
-                breakouts_list_for_loop.remove(&child);
-            }
-            let now = std::time::Instant::now();
-            let mut timer_entries = Vec::new();
-            let mut first_deadline: Option<std::time::Instant> = None;
-            if rooms.is_empty() {
-                {
-                    let mut m = media.borrow_mut();
-                    m.breakout_timers.clear();
-                    m.breakout_active_deadline = None;
-                }
-                breakouts_list_for_loop.append(
-                    &Label::builder()
-                        .label(tr("breakouts.no_active"))
-                        .css_classes(["dim-label"])
-                        .margin_top(12)
-                        .build(),
-                );
-            } else {
-                for room in rooms {
-                    let row = GtkBox::builder()
-                        .orientation(Orientation::Horizontal)
-                        .spacing(8)
-                        .margin_top(4)
-                        .margin_bottom(4)
-                        .margin_start(4)
-                        .margin_end(4)
-                        .build();
-                    let info_col = GtkBox::new(Orientation::Vertical, 2);
-                    info_col.set_hexpand(true);
-                    let title = Label::builder()
-                        .label(&room.name)
-                        .tooltip_text(&room.name)
-                        .xalign(0.0)
-                        .ellipsize(gtk4::pango::EllipsizeMode::End)
-                        .css_classes(["heading"])
-                        .build();
-                    let rem_secs = room
-                        .remaining_secs
-                        .or_else(|| (room.duration_secs > 0).then_some(room.duration_secs));
-                    let deadline =
-                        rem_secs.map(|s| now + std::time::Duration::from_secs(u64::from(s)));
-                    let is_current_room = media
-                        .borrow()
-                        .breakout_active_name
-                        .as_deref()
-                        .is_some_and(|active| active.eq_ignore_ascii_case(&room.name));
-                    if first_deadline.is_none() || is_current_room {
-                        first_deadline = deadline;
-                    }
-                    let meta_text = super::super::breakout_templates::format_breakout_room_meta(
-                        room.participants.len(),
-                        rem_secs.map(u64::from),
-                        room.duration_secs,
-                    );
-                    let meta = Label::builder()
-                        .label(meta_text)
-                        .xalign(0.0)
-                        .ellipsize(gtk4::pango::EllipsizeMode::End)
-                        .css_classes(["dim-label", "chat-time"])
-                        .build();
-                    timer_entries.push(BreakoutTimerEntry {
-                        participant_count: room.participants.len(),
-                        deadline,
-                        duration_secs: room.duration_secs,
-                        meta_label: meta.clone(),
-                    });
-                    info_col.append(&title);
-                    info_col.append(&meta);
-                    if !room.participants.is_empty() {
-                        let names = room
-                            .participants
-                            .iter()
-                            .map(|p| p.display_name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        info_col.append(
-                            &Label::builder()
-                                .label(&names)
-                                .xalign(0.0)
-                                .ellipsize(gtk4::pango::EllipsizeMode::End)
-                                .css_classes(["dim-label", "chat-time"])
-                                .build(),
-                        );
-                    }
-
-                    let join_br_btn = Button::builder()
-                        .label(if is_current_room {
-                            tr("breakouts.in_room")
-                        } else {
-                            tr("breakouts.join")
-                        })
-                        .sensitive(!is_current_room)
-                        .valign(gtk4::Align::Center)
-                        .build();
-                    let rid = room.id.clone();
-                    let br_slot = Arc::clone(&active_breakouts_for_loop);
-                    let br_gen_click = Arc::clone(&session_gen_for_loop);
-                    let rt_br = Arc::clone(&rt_for_media);
-                    let tx_br = tx_for_media.clone();
-                    join_br_btn.connect_clicked(move |btn| {
-                        btn.set_sensitive(false);
-                        let btn_weak = btn.downgrade();
-                        let rid = rid.clone();
-                        let br_slot = Arc::clone(&br_slot);
-                        let gen_ref = Arc::clone(&br_gen_click);
-                        let expected_gen = gen_ref.load(std::sync::atomic::Ordering::SeqCst);
-                        let tx_br = tx_br.clone();
-                        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<bool>();
-                        rt_br.spawn(async move {
-                            let mut ok = false;
-                            if let Some(ctrl) = br_slot.lock().await.clone() {
-                                match ctrl.join_room(&rid).await {
-                                    Ok(target) => {
-                                        if gen_ref.load(std::sync::atomic::Ordering::SeqCst)
-                                            == expected_gen
-                                        {
-                                            let _ = tx_br
-                                                .send(UiMsg::SessionScoped {
-                                                    session_gen: expected_gen,
-                                                    msg: Box::new(UiMsg::SwitchToBreakoutRoom {
-                                                        room_name: target.room_name,
-                                                        join_url: target.join_url,
-                                                    }),
-                                                })
-                                                .await;
-                                            ok = true;
-                                        }
-                                    }
-                                    Err(e) => {
-                                        error!(error = %e, "Failed to join breakout room");
-                                        if gen_ref.load(std::sync::atomic::Ordering::SeqCst)
-                                            == expected_gen
-                                        {
-                                            let _ = tx_br
-                                                .send(UiMsg::SessionScoped {
-                                                    session_gen: expected_gen,
-                                                    msg: Box::new(UiMsg::ActionErrorToast(tr_fmt(
-                                                        "breakouts.err_join",
-                                                        &[("err", &e.to_string())],
-                                                    ))),
-                                                })
-                                                .await;
-                                        }
-                                    }
-                                }
-                            }
-                            let _ = done_tx.send(ok);
-                        });
-                        glib::spawn_future_local(async move {
-                            if !done_rx.await.unwrap_or(false)
-                                && let Some(b) = btn_weak.upgrade()
-                            {
-                                b.set_sensitive(true);
-                            }
-                        });
-                    });
-                    row.append(&info_col);
-                    row.append(&join_br_btn);
-                    breakouts_list_for_loop.append(&row);
-                }
-                let mut m = media.borrow_mut();
-                m.breakout_timers = timer_entries;
-                m.breakout_active_deadline = first_deadline;
-            }
+            *ctx.active_breakout_rooms.borrow_mut() = rooms;
+            rebuild_breakout_rooms_list(ctx);
             super::super::breakout_templates::rebuild_breakout_room_name_rows(ctx);
             super::super::breakout_assign::rebuild_breakout_assignment_panel(ctx);
         }
@@ -561,6 +395,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
             }
             breakout_label_for_loop.set_text(&room_name);
             breakout_banner_for_loop.set_visible(true);
+            sync_breakout_room_button_states(ctx);
             let conf_url = crate::app::background_rules::current_conference_url(ctx);
             let _ = crate::app::background_rules::apply_for_context(
                 ctx,
@@ -572,6 +407,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
         ConferenceEvent::BreakoutRoomLeft => {
             media.borrow_mut().breakout_active_name = None;
             breakout_banner_for_loop.set_visible(false);
+            sync_breakout_room_button_states(ctx);
             let conf_url = crate::app::background_rules::current_conference_url(ctx);
             let _ = crate::app::background_rules::apply_for_context(
                 ctx,
@@ -635,10 +471,19 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     let vote_lbl_c = vote_lbl.clone();
                     let raw_lbl = btn_lbl.clone();
                     vote_btn.connect_clicked(move |btn| {
-                        // Immediate local selection feedback even before results are published.
+                        // Immediate local selection feedback: strip checkmark from sibling options
+                        // and revert cleanly if the server rejects the vote.
                         let mut c = opt_box_c.first_child();
                         while let Some(w) = c {
                             w.remove_css_class("suggested-action");
+                            if let Some(sb) = w.downcast_ref::<Button>()
+                                && let Some(sl) = sb.child().and_downcast::<Label>()
+                            {
+                                let cur = sl.text();
+                                if let Some(stripped) = cur.strip_prefix("✓ ") {
+                                    sl.set_text(stripped);
+                                }
+                            }
                             c = w.next_sibling();
                         }
                         btn.add_css_class("suggested-action");
@@ -647,11 +492,17 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                         let polls_slot = Arc::clone(&polls_slot);
                         let tx_p = tx_p.clone();
                         let sgen = vote_sgen.load(std::sync::atomic::Ordering::SeqCst);
+                        let btn_w = btn.downgrade();
+                        let lbl_w = vote_lbl_c.downgrade();
+                        let raw_rev = raw_lbl.clone();
+                        let (res_tx, res_rx) = tokio::sync::oneshot::channel::<bool>();
                         rt_p.spawn(async move {
+                            let mut ok = true;
                             if let Some(ctrl) = polls_slot.lock().await.clone() {
                                 let msg = match ctrl.vote(&pid, vec![oid]).await {
                                     Ok(()) => UiMsg::ActionStatusToast(tr("polls.vote_submitted")),
                                     Err(e) => {
+                                        ok = false;
                                         error!(error = %e, "Failed to submit poll vote");
                                         UiMsg::ActionErrorToast(format!("Poll vote failed: {e}"))
                                     }
@@ -662,6 +513,17 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                                         msg: Box::new(msg),
                                     })
                                     .await;
+                            }
+                            let _ = res_tx.send(ok);
+                        });
+                        glib::spawn_future_local(async move {
+                            if !res_rx.await.unwrap_or(true) {
+                                if let Some(b) = btn_w.upgrade() {
+                                    b.remove_css_class("suggested-action");
+                                }
+                                if let Some(l) = lbl_w.upgrade() {
+                                    l.set_text(&raw_rev);
+                                }
                             }
                         });
                     });
@@ -736,8 +598,11 @@ pub(crate) fn refresh_participant_row_reaction(
         if let Ok(lbr) = w.clone().downcast::<gtk4::ListBoxRow>() {
             let pid = lbr.widget_name();
             let meta = m.participant_meta.get(pid.as_str());
-            let matches = (!participant_id.is_empty() && pid.as_str() == participant_id)
-                || meta.is_some_and(|(n, _, _)| n.eq_ignore_ascii_case(participant_name));
+            let matches = if !participant_id.is_empty() {
+                pid.as_str() == participant_id
+            } else {
+                meta.is_some_and(|(n, _, _)| n.eq_ignore_ascii_case(participant_name))
+            };
             if matches
                 && let Some((dname, base_status, _)) = meta
                 && let Some(row_box) = lbr.child().and_downcast::<GtkBox>()
@@ -757,4 +622,198 @@ pub(crate) fn refresh_participant_row_reaction(
         }
         child = next;
     }
+}
+
+/// Updates existing breakout room rows' `"In Room"` / `"Join"` labels and button sensitivity
+/// in-place without tearing down widgets or losing scroll position.
+pub(crate) fn sync_breakout_room_button_states(ctx: &AppContext) {
+    let active_name = ctx.media.borrow().breakout_active_name.clone();
+    let in_room_lbl = tr("breakouts.in_room");
+    let join_lbl = tr("breakouts.join");
+    let mut row = ctx.meeting.breakouts_list.first_child();
+    while let Some(w) = row {
+        let next = w.next_sibling();
+        if let Ok(lbr) = w.downcast::<gtk4::ListBoxRow>()
+            && let Some(hbox) = lbr.child().and_downcast::<GtkBox>()
+            && let Some(info_col) = hbox.first_child().and_downcast::<GtkBox>()
+            && let Some(title_lbl) = info_col.first_child().and_downcast::<Label>()
+            && let Some(btn) = hbox.last_child().and_downcast::<Button>()
+        {
+            let room_title = title_lbl.text();
+            let is_current = active_name
+                .as_deref()
+                .is_some_and(|active| active.eq_ignore_ascii_case(room_title.as_str()));
+            btn.set_label(if is_current { &in_room_lbl } else { &join_lbl });
+            btn.set_sensitive(!is_current);
+        }
+        row = next;
+    }
+}
+
+/// Rebuilds the active Breakout Rooms list from `ctx.active_breakout_rooms` and
+/// `media.borrow().breakout_active_name` so `"In Room"` / `"Join"` labels and button sensitivity
+/// always match the user's current room across room joins, switches, and returns to Main Room.
+pub(crate) fn rebuild_breakout_rooms_list(ctx: &Rc<AppContext>) {
+    let breakouts_list = &ctx.meeting.breakouts_list;
+    while let Some(child) = breakouts_list.first_child() {
+        breakouts_list.remove(&child);
+    }
+    let rooms = ctx.active_breakout_rooms.borrow().clone();
+    let now = std::time::Instant::now();
+    let mut timer_entries = Vec::new();
+    let mut first_deadline: Option<std::time::Instant> = None;
+    if rooms.is_empty() {
+        {
+            let mut m = ctx.media.borrow_mut();
+            m.breakout_timers.clear();
+            m.breakout_active_deadline = None;
+        }
+        breakouts_list.append(
+            &Label::builder()
+                .label(tr("breakouts.no_active"))
+                .css_classes(["dim-label"])
+                .margin_top(12)
+                .build(),
+        );
+        return;
+    }
+    let active_name = ctx.media.borrow().breakout_active_name.clone();
+    for room in rooms {
+        let row = GtkBox::builder()
+            .orientation(Orientation::Horizontal)
+            .spacing(8)
+            .margin_top(4)
+            .margin_bottom(4)
+            .margin_start(4)
+            .margin_end(4)
+            .build();
+        let info_col = GtkBox::new(Orientation::Vertical, 2);
+        info_col.set_hexpand(true);
+        let title = Label::builder()
+            .label(&room.name)
+            .tooltip_text(&room.name)
+            .xalign(0.0)
+            .ellipsize(gtk4::pango::EllipsizeMode::End)
+            .css_classes(["heading"])
+            .build();
+        let rem_secs = room
+            .remaining_secs
+            .or_else(|| (room.duration_secs > 0).then_some(room.duration_secs));
+        let deadline = rem_secs.map(|s| now + std::time::Duration::from_secs(u64::from(s)));
+        let is_current_room = active_name
+            .as_deref()
+            .is_some_and(|active| active.eq_ignore_ascii_case(&room.name));
+        if first_deadline.is_none() || is_current_room {
+            first_deadline = deadline;
+        }
+        let meta_text = super::super::breakout_templates::format_breakout_room_meta(
+            room.participants.len(),
+            rem_secs.map(u64::from),
+            room.duration_secs,
+        );
+        let meta = Label::builder()
+            .label(meta_text)
+            .xalign(0.0)
+            .ellipsize(gtk4::pango::EllipsizeMode::End)
+            .css_classes(["dim-label", "chat-time"])
+            .build();
+        timer_entries.push(BreakoutTimerEntry {
+            participant_count: room.participants.len(),
+            deadline,
+            duration_secs: room.duration_secs,
+            meta_label: meta.clone(),
+        });
+        info_col.append(&title);
+        info_col.append(&meta);
+        if !room.participants.is_empty() {
+            let names = room
+                .participants
+                .iter()
+                .map(|p| p.display_name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            info_col.append(
+                &Label::builder()
+                    .label(&names)
+                    .xalign(0.0)
+                    .ellipsize(gtk4::pango::EllipsizeMode::End)
+                    .css_classes(["dim-label", "chat-time"])
+                    .build(),
+            );
+        }
+
+        let join_br_btn = Button::builder()
+            .label(if is_current_room {
+                tr("breakouts.in_room")
+            } else {
+                tr("breakouts.join")
+            })
+            .sensitive(!is_current_room)
+            .valign(gtk4::Align::Center)
+            .build();
+        let rid = room.id.clone();
+        let br_slot = Arc::clone(&ctx.active_breakouts);
+        let br_gen_click = Arc::clone(&ctx.session_gen);
+        let rt_br = Arc::clone(&ctx.rt);
+        let tx_br = ctx.ui_tx.clone();
+        join_br_btn.connect_clicked(move |btn| {
+            btn.set_sensitive(false);
+            let btn_weak = btn.downgrade();
+            let rid = rid.clone();
+            let br_slot = Arc::clone(&br_slot);
+            let gen_ref = Arc::clone(&br_gen_click);
+            let expected_gen = gen_ref.load(std::sync::atomic::Ordering::SeqCst);
+            let tx_br = tx_br.clone();
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<bool>();
+            rt_br.spawn(async move {
+                let mut ok = false;
+                if let Some(ctrl) = br_slot.lock().await.clone() {
+                    match ctrl.join_room(&rid).await {
+                        Ok(target) => {
+                            if gen_ref.load(std::sync::atomic::Ordering::SeqCst) == expected_gen {
+                                let _ = tx_br
+                                    .send(UiMsg::SessionScoped {
+                                        session_gen: expected_gen,
+                                        msg: Box::new(UiMsg::SwitchToBreakoutRoom {
+                                            room_name: target.room_name,
+                                            join_url: target.join_url,
+                                        }),
+                                    })
+                                    .await;
+                                ok = true;
+                            }
+                        }
+                        Err(e) => {
+                            error!(error = %e, "Failed to join breakout room");
+                            if gen_ref.load(std::sync::atomic::Ordering::SeqCst) == expected_gen {
+                                let _ = tx_br
+                                    .send(UiMsg::SessionScoped {
+                                        session_gen: expected_gen,
+                                        msg: Box::new(UiMsg::ActionErrorToast(tr_fmt(
+                                            "breakouts.err_join",
+                                            &[("err", &e.to_string())],
+                                        ))),
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                }
+                let _ = done_tx.send(ok);
+            });
+            glib::spawn_future_local(async move {
+                if !done_rx.await.unwrap_or(false)
+                    && let Some(b) = btn_weak.upgrade()
+                {
+                    b.set_sensitive(true);
+                }
+            });
+        });
+        row.append(&info_col);
+        row.append(&join_br_btn);
+        breakouts_list.append(&row);
+    }
+    let mut m = ctx.media.borrow_mut();
+    m.breakout_timers = timer_entries;
+    m.breakout_active_deadline = first_deadline;
 }

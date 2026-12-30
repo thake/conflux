@@ -41,7 +41,7 @@ pub(crate) fn sync_popout_window(
     layout_btn: &MenuButton,
     popout_check: &CheckButton,
 ) {
-    let (popout_target, existing_win) = {
+    let (popout_target, existing_win, clear_popout_check) = {
         let mut m = media.borrow_mut();
         let webrtc_ss = m
             .remote_tiles
@@ -63,22 +63,59 @@ pub(crate) fn sync_popout_window(
         } else {
             None
         };
+        let mut clear_check = false;
         let existing = if target.is_none() {
+            if m.screen_popped_out {
+                m.screen_popped_out = false;
+                clear_check = true;
+            }
             m.popout_window.take()
         } else {
             None
         };
-        (target, existing)
+        (target, existing, clear_check)
     };
 
     if let Some(w) = existing_win {
         w.set_child(None::<&gtk4::Widget>);
         w.destroy();
     }
+    if clear_popout_check && popout_check.is_active() {
+        popout_check.set_active(false);
+    }
 
     if let Some((webrtc_paintable_opt, pop_title)) = popout_target {
-        let needs_window = media.borrow().popout_window.is_none();
-        if needs_window {
+        let existing_pop = media.borrow().popout_window.clone();
+        if let Some(pop) = existing_pop {
+            pop.set_title(Some(&pop_title));
+            if let Some(paintable) = webrtc_paintable_opt {
+                let current_is_screen_pic = pop
+                    .child()
+                    .and_downcast::<Picture>()
+                    .is_some_and(|p| p == *screen_picture);
+                if current_is_screen_pic {
+                    pop.set_child(None::<&gtk4::Widget>);
+                    let p = Picture::for_paintable(&paintable);
+                    p.set_can_shrink(true);
+                    p.set_content_fit(gtk4::ContentFit::Contain);
+                    p.set_hexpand(true);
+                    p.set_vexpand(true);
+                    pop.set_child(Some(&p));
+                } else if let Some(p) = pop.child().and_downcast::<Picture>() {
+                    p.set_paintable(Some(&paintable));
+                }
+            } else {
+                let current_is_screen_pic = pop
+                    .child()
+                    .and_downcast::<Picture>()
+                    .is_some_and(|p| p == *screen_picture);
+                if !current_is_screen_pic {
+                    detach_picture(screen_picture);
+                    screen_picture.set_size_request(-1, -1);
+                    pop.set_child(Some(screen_picture));
+                }
+            }
+        } else {
             let pop_pic = if let Some(paintable) = webrtc_paintable_opt {
                 let p = Picture::for_paintable(&paintable);
                 p.set_can_shrink(true);
@@ -324,6 +361,7 @@ pub(super) fn make_screen_card(
         .focus_on_click(false)
         .css_classes(["zoom-btn"])
         .build();
+    zoom_out_btn.update_property(&[gtk4::accessible::Property::Label("Zoom out")]);
     let zoom_lbl_text = if (zoom - 1.0).abs() < 0.05 {
         tr("stage.zoom_fit")
     } else {
@@ -341,6 +379,7 @@ pub(super) fn make_screen_card(
         .focus_on_click(false)
         .css_classes(["zoom-btn"])
         .build();
+    zoom_in_btn.update_property(&[gtk4::accessible::Property::Label("Zoom in")]);
     zoom_bar.append(&zoom_out_btn);
     zoom_bar.append(&zoom_reset_btn);
     zoom_bar.append(&zoom_in_btn);

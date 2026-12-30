@@ -617,6 +617,15 @@
         .dock-more-btn > button:checked {
             background-color: rgba(48, 52, 64, 0.90);
         }
+        .dock-more-btn.dock-btn-unread > button {
+            background-color: rgba(217, 119, 6, 0.88);
+            border-color: rgba(255, 255, 255, 0.24);
+            color: #ffffff;
+        }
+        .dock-more-btn.dock-btn-unread > button:hover,
+        .dock-more-btn.dock-btn-unread > button:checked {
+            background-color: rgba(245, 158, 11, 0.96);
+        }
         .dark-popover > contents {
             background-image: none;
             background-color: rgba(24, 26, 32, 0.95);

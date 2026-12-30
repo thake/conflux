@@ -122,6 +122,23 @@ impl LiveKitBackend {
             }
         }
     }
+
+    fn resolved_local_display_name(&self, session: &LiveKitSession) -> String {
+        self.local_display_name
+            .lock()
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.clone())
+            .unwrap_or_else(|| {
+                if !session.join_info.local_name.trim().is_empty() {
+                    session.join_info.local_name.clone()
+                } else if !session.join_info.local_identity.trim().is_empty() {
+                    session.join_info.local_identity.clone()
+                } else {
+                    "You".to_string()
+                }
+            })
+    }
 }
 
 impl Drop for LiveKitBackend {
@@ -275,6 +292,16 @@ impl MeetingBackend for LiveKitBackend {
         let _ = self
             .events_tx
             .send(ConferenceEvent::CapabilitiesChanged(resolved_caps));
+        let self_id = if !session.join_info.local_sid.is_empty() {
+            session.join_info.local_sid.clone()
+        } else {
+            session.join_info.local_identity.clone()
+        };
+        if !self_id.is_empty() {
+            let _ = self
+                .events_tx
+                .send(ConferenceEvent::SelfParticipantId(self_id));
+        }
 
         {
             let mut roster = self.participants.lock().await;
@@ -558,21 +585,7 @@ impl MeetingBackend for LiveKitBackend {
             .clone()
             .ok_or_else(|| CoreError::Media("Not connected to a LiveKit room".into()))?;
         let id = session.send_chat_message(trimmed).await?;
-        let self_name = self
-            .local_display_name
-            .lock()
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| s.clone())
-            .unwrap_or_else(|| {
-                if !session.join_info.local_name.trim().is_empty() {
-                    session.join_info.local_name.clone()
-                } else if !session.join_info.local_identity.trim().is_empty() {
-                    session.join_info.local_identity.clone()
-                } else {
-                    "You".to_string()
-                }
-            });
+        let self_name = self.resolved_local_display_name(&session);
         let _ = self.events_tx.send(ConferenceEvent::ChatReceived(
             crate::protocol::ConferenceChatMessage {
                 id,
@@ -624,11 +637,7 @@ impl MeetingBackend for LiveKitBackend {
         session
             .send_user_data("lk.chat.dm", payload, vec![dest_identity.clone()])
             .await?;
-        let self_name = if !session.join_info.local_name.trim().is_empty() {
-            session.join_info.local_name.clone()
-        } else {
-            "You".to_string()
-        };
+        let self_name = self.resolved_local_display_name(&session);
         let _ = self.events_tx.send(ConferenceEvent::ChatReceived(
             crate::protocol::ConferenceChatMessage {
                 id,
@@ -661,11 +670,7 @@ impl MeetingBackend for LiveKitBackend {
         session
             .send_user_data("lk.reaction", payload, Vec::new())
             .await?;
-        let self_name = if !session.join_info.local_name.trim().is_empty() {
-            session.join_info.local_name.clone()
-        } else {
-            "You".to_string()
-        };
+        let self_name = self.resolved_local_display_name(&session);
         let _ = self.events_tx.send(ConferenceEvent::ReactionReceived {
             participant_id: session.join_info.local_identity.clone(),
             participant_name: self_name,
@@ -718,10 +723,12 @@ impl MeetingBackend for LiveKitBackend {
         self.abort_media_tasks();
         let lk_events = session.client.subscribe();
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-        let (cam_w, cam_h) = conflux_media::camera_resolution_preset().dimensions();
-        let _ = session
-            .publish_audio_and_video("", cam_w as u32, cam_h as u32, bind_addr)
-            .await?;
+        if session.join_info.can_publish {
+            let (cam_w, cam_h) = conflux_media::camera_resolution_preset().dimensions();
+            let _ = session
+                .publish_audio_and_video("", cam_w as u32, cam_h as u32, bind_addr)
+                .await?;
+        }
 
         self.media_active.store(true, Ordering::Relaxed);
         struct StandaloneLiveKitHooks {

@@ -146,6 +146,14 @@ pub(crate) fn format_participant_status_label(p: &conflux_core::ConferencePartic
 /// recipient leaves the call, preventing accidental fallback to `"Everyone (Public)"`.
 pub(crate) const DEPARTED_RECIPIENT_SENTINEL: &str = "__conflux_departed__";
 
+thread_local! {
+    static SYNCING_CHAT_RECIPIENTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn is_syncing_chat_recipients() -> bool {
+    SYNCING_CHAT_RECIPIENTS.with(std::cell::Cell::get)
+}
+
 pub(crate) fn sync_chat_recipient_dropdown(
     dd: &gtk4::DropDown,
     recipients_slot: &ChatRecipientList,
@@ -192,10 +200,17 @@ pub(crate) fn sync_chat_recipient_dropdown(
     } else {
         0
     };
-    let labels: Vec<&str> = entries.iter().map(|(_, n)| n.as_str()).collect();
-    dd.set_model(Some(&gtk4::StringList::new(&labels)));
+    let model = {
+        let labels: Vec<&str> = entries.iter().map(|(_, n)| n.as_str()).collect();
+        gtk4::StringList::new(&labels)
+    };
+    // Update the backing list before replacing the GTK model and guard `notify::selected`
+    // against re-entrant pruning while `set_model` momentarily resets selection to 0.
+    SYNCING_CHAT_RECIPIENTS.with(|f| f.set(true));
     *recipients_slot.borrow_mut() = entries;
+    dd.set_model(Some(&model));
     dd.set_selected(next_idx as u32);
+    SYNCING_CHAT_RECIPIENTS.with(|f| f.set(false));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -336,7 +351,7 @@ pub(crate) fn format_compact_protocol_badge(detail: &str) -> String {
         return "MatrixRTC · LiveKit".to_string();
     }
     if lower.contains("cisco meeting server") || lower.starts_with("cms ") {
-        if lower.contains("recording") {
+        if trimmed.ends_with(" · Recording") {
             return "CMS · Recording".to_string();
         }
         return "CMS Web Bridge 3".to_string();

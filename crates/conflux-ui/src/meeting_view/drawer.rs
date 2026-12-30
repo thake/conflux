@@ -16,6 +16,7 @@ pub(super) struct SidebarDrawer {
     pub(super) typing_label: Label,
     pub(super) mod_controls_bar: GtkBox,
     pub(super) mod_mute_all_btn: Button,
+    pub(super) participants_search: gtk4::SearchEntry,
     pub(super) participants_list: ListBox,
     pub(super) breakouts_list: ListBox,
     pub(super) breakout_setup_box: GtkBox,
@@ -129,14 +130,21 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
             adj.set_value((adj.upper() - adj.page_size()).max(0.0));
         });
         let btn_adj = chat_new_msgs_btn.downgrade();
-        chat_scroll.vadjustment().connect_value_changed(move |adj| {
+        let hide_if_bottom = move |adj: &gtk4::Adjustment| {
             if adj.value() + adj.page_size() >= adj.upper() - 32.0
                 && let Some(b) = btn_adj.upgrade()
                 && b.is_visible()
             {
                 b.set_visible(false);
             }
-        });
+        };
+        let hide_val = hide_if_bottom.clone();
+        chat_scroll
+            .vadjustment()
+            .connect_value_changed(move |adj| hide_val(adj));
+        chat_scroll
+            .vadjustment()
+            .connect_changed(move |adj| hide_if_bottom(adj));
     }
     let chat_scroll_overlay = Overlay::builder().vexpand(true).build();
     chat_scroll_overlay.set_child(Some(&chat_scroll));
@@ -273,29 +281,6 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         .css_classes(["participants-list"])
         .build();
     {
-        let search_filter = participants_search.clone();
-        participants_list.set_filter_func(move |row| {
-            let query = search_filter.text().trim().to_ascii_lowercase();
-            if query.is_empty() {
-                return true;
-            }
-            fn widget_contains_text(w: &gtk4::Widget, needle: &str) -> bool {
-                if let Ok(lbl) = w.clone().downcast::<Label>()
-                    && lbl.text().to_ascii_lowercase().contains(needle)
-                {
-                    return true;
-                }
-                let mut c = w.first_child();
-                while let Some(child) = c {
-                    if widget_contains_text(&child, needle) {
-                        return true;
-                    }
-                    c = child.next_sibling();
-                }
-                false
-            }
-            widget_contains_text(row.upcast_ref(), &query)
-        });
         let list_for_search = participants_list.clone();
         participants_search.connect_search_changed(move |_| {
             list_for_search.invalidate_filter();
@@ -687,6 +672,7 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         typing_label,
         mod_controls_bar,
         mod_mute_all_btn,
+        participants_search,
         participants_list,
         breakouts_list,
         breakout_setup_box,

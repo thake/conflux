@@ -75,6 +75,11 @@ impl MeetingBackend for CmsBackend {
             .map_err(map_cms_error)?;
         let client = Arc::new(client);
         let mut self_guid = client.self_participant_guid().await;
+        if !self_guid.is_empty() {
+            let _ = self
+                .events_tx
+                .send(ConferenceEvent::SelfParticipantId(self_guid.clone()));
+        }
         let client_ev = Arc::clone(&client);
         let meeting_label = client.url().meeting_label().to_string();
 
@@ -230,6 +235,8 @@ impl MeetingBackend for CmsBackend {
                             let refreshed = client_ev.self_participant_guid().await;
                             if !refreshed.is_empty() {
                                 self_guid = refreshed;
+                                let _ =
+                                    tx.send(ConferenceEvent::SelfParticipantId(self_guid.clone()));
                             }
                         }
                     }

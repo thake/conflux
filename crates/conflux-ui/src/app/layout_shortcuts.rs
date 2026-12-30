@@ -1,63 +1,15 @@
-#![allow(unused_imports)]
-use super::context::{
-    AppContext, can_commit_breakout_transition, cleanup_failed_join_forwarder, format_shortcut_hint,
-};
-use crate::chat::{
-    MAX_CHAT_ROWS, append_chat_row_capped, make_chat_bubble, make_participant_row,
-    make_system_divider, sync_drawer_ui, update_typing_label,
-};
-use crate::config::{
-    NotificationSettings, UserSettings, extract_host_key, parse_tags, redact_url_secrets,
-    suggest_room_name,
-};
+use super::context::AppContext;
+use crate::chat::sync_drawer_ui;
 use crate::i18n::tr;
-use crate::prejoin_view::{
-    PassphraseMode, RoomListAction, append_passcode_to_url, detect_url_passphrase_mode,
-    error_requests_passcode, extract_url_e2ee_secret, normalize_meeting_url,
-    refresh_recent_meetings_popover, refresh_rooms_list,
-};
-use crate::presentation::{clear_slide_pixbuf_cache, render_presentation_slide_texture};
-use crate::shortcuts::{
-    ShortcutAction, assign_binding_resolving_conflicts, format_binding, matches_binding,
-    matches_key_only,
-};
+use crate::shortcuts::{matches_binding, matches_key_only};
 use crate::stage::{rebuild_stage, sync_popout_window};
-use crate::state::{
-    BreakoutTimerEntry, LayoutMode, UiMsg, format_breakout_countdown,
-    hot_switch_audio_devices_selective, hot_switch_camera_device,
-};
-use crate::theme::{
-    DockStyle, StatusKind, apply_appearance, set_dock_btn_state, set_header_status,
-    set_self_pip_speaking,
-};
-use crate::ui_helpers::{
-    DEPARTED_RECIPIENT_SENTINEL, attach_moderator_menu, dispatch_notification,
-    format_compact_protocol_badge, format_participant_status_label, sync_chat_recipient_dropdown,
-};
-use conflux_core::{
-    ConferenceEvent, ConferenceState, CreateBreakoutRoomsRequest, SharerFrameSource,
-    activate_av_bridges, default_registry, renegotiate_av_video, run_appsharing_session,
-    start_av_negotiation,
-};
-use conflux_media::{
-    AudioPipeline, BackgroundEffect, BackgroundPreset, MicLevelMonitor, MultiStreamVideoReceiver,
-    NotificationSound, RdpFrame, RemoteVideoStream, ScreenCaptureSource, SrtpAudioTransport,
-    SrtpEndpointConfig, SrtpVideoSender, VideoPipeline, VideoSource, WebRtcAudioPlayer,
-    WebRtcMicSender, WebRtcVideoDecoderTile, WebRtcVideoSender, play_sound_cue, play_test_chime,
-    request_wayland_screencast,
-};
-use conflux_sfb::{AppSharingRole, MeetingEvent, MeetingState, NiceIceSession, SrtpKeyMaterial};
+use crate::state::LayoutMode;
+use crate::theme::{DockStyle, set_dock_btn_state};
 use gtk4::gdk;
-use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
-use gtk4::{
-    Box as GtkBox, Button, CheckButton, Entry, EventControllerKey, Label, Orientation, TextView,
-};
-use std::cell::RefCell;
+use gtk4::{CheckButton, EventControllerKey, TextView};
 use std::rc::Rc;
-use std::sync::Arc;
-use tracing::{error, info};
 
 pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
     let breakouts_dock_btn = ctx.meeting.breakouts_dock_btn.clone();
@@ -668,10 +620,10 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                 set_dock_btn_state(
                     &fs_overlay_btn,
                     "view-restore-symbolic",
-                    "Exit Fullscreen",
+                    &tr("dock.exit_fullscreen"),
                     DockStyle::Active,
                 );
-                fs_overlay_btn.set_tooltip_text(Some("Exit fullscreen (F11)"));
+                fs_overlay_btn.set_tooltip_text(Some(&tr("dock.exit_fullscreen_tooltip")));
             } else {
                 {
                     let mut m = media_fs.borrow_mut();
@@ -692,10 +644,10 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                 set_dock_btn_state(
                     &fs_overlay_btn,
                     "view-fullscreen-symbolic",
-                    "Fullscreen",
+                    &tr("dock.fullscreen"),
                     DockStyle::Normal,
                 );
-                fs_overlay_btn.set_tooltip_text(Some("Toggle fullscreen (F11)"));
+                fs_overlay_btn.set_tooltip_text(Some(&tr("dock.fullscreen_tooltip")));
             }
             layout_popover_fs.popdown();
         });
@@ -786,11 +738,15 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
             // Skip unmodified character shortcuts while typing inside a chat or text entry
             if !typing || has_mod || is_fn_key {
                 if matches_binding(&shortcuts.toggle_mic, key, mods) {
-                    mic_btn_key.emit_clicked();
+                    if mic_btn_key.property::<bool>("visible") {
+                        mic_btn_key.emit_clicked();
+                    }
                     return glib::Propagation::Stop;
                 }
                 if matches_binding(&shortcuts.toggle_camera, key, mods) {
-                    cam_btn_key.emit_clicked();
+                    if cam_btn_key.property::<bool>("visible") {
+                        cam_btn_key.emit_clicked();
+                    }
                     return glib::Propagation::Stop;
                 }
                 if matches_binding(&shortcuts.toggle_screen_share, key, mods) {
@@ -835,10 +791,7 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                 if let Some(delta) = zoom_delta {
                     let changed = {
                         let mut m = media_key.borrow_mut();
-                        let rdp_inline = m.rdp_active
-                            && m.popout_window.is_none()
-                            && !(m.stage_is_whiteboard && m.hide_whiteboard);
-                        if rdp_inline {
+                        if m.is_rdp_inline() {
                             let next = match delta {
                                 Some(d) => (m.screen_zoom + d).clamp(1.0, 3.0),
                                 None => 1.0,
@@ -872,7 +825,10 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                 return glib::Propagation::Stop;
             }
             // Push-to-Talk: hold configured PTT key while muted (and not typing) to unmute temporarily
-            if !typing && matches_binding(&shortcuts.push_to_talk, key, mods) {
+            if !typing
+                && mic_btn_key.property::<bool>("visible")
+                && matches_binding(&shortcuts.push_to_talk, key, mods)
+            {
                 let mut m = media_key.borrow_mut();
                 if m.ptt_active {
                     return glib::Propagation::Stop;

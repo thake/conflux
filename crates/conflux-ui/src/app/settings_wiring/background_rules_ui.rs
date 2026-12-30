@@ -396,6 +396,7 @@ pub(crate) fn wire_bg_rules_ui(ctx: &Rc<AppContext>) {
                     false
                 };
                 if let Some(err_msg) = validation_err {
+                    *ctx_cb.settings.bg_rules.pending_custom_image.borrow_mut() = None;
                     ctx_cb
                         .settings
                         .bg_rules
