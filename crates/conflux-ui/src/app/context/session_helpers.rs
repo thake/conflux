@@ -17,18 +17,17 @@ impl AppContext {
     }
 
     pub(crate) fn sync_lobby_guest_badge(&self) {
-        let m = self.media.borrow();
-        let lobby_count = m
-            .participant_meta
-            .values()
-            .filter(|(_, _, in_lobby)| *in_lobby)
-            .count();
+        let proj = self
+            .media
+            .borrow()
+            .active
+            .dock_projection(self.can_moderate.get());
         crate::ui_helpers::sync_lobby_guest_badge(
             &self.meeting.people_dock_btn,
             &self.meeting.more_btn,
             self.can_moderate.get(),
-            lobby_count,
-            m.has_unread_poll,
+            proj.lobby_guest_count,
+            proj.polls_unread,
         );
     }
 

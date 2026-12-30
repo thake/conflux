@@ -680,6 +680,13 @@ pub trait MeetingBackend: Send + Sync {
         None
     }
 
+    /// Unified in-meeting command entry point that routes chat, reactions, polls, moderation,
+    /// presentation, whiteboard, and breakout actions without requiring callers to manage 6
+    /// separate optional controller locks.
+    async fn send_command(&self, cmd: crate::command::MeetingCommand) -> CoreResult<()> {
+        crate::command::dispatch_meeting_command(self, cmd).await
+    }
+
     /// Returns a snapshot of currently known participants (used when restoring main room UI after breakouts).
     async fn participants(&self) -> Vec<ConferenceParticipant> {
         Vec::new()

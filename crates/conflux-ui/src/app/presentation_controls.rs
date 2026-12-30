@@ -157,12 +157,11 @@ fn trigger_slide_step(ctx: &Rc<AppContext>, delta: i32) {
     let ui_tx = ctx.ui_tx.clone();
     let sgen = ctx.session_gen.load(Ordering::SeqCst);
     ctx.rt.spawn(async move {
-        let controller = {
-            let guard = backend_slot.lock().await;
-            guard.as_ref().and_then(|b| b.presentation_controller())
-        };
-        if let Some(ctrl) = controller
-            && let Err(e) = ctrl.set_slide_page(target).await
+        if let Some(backend) = backend_slot.lock().await.as_ref()
+            && let Err(e) = backend
+                .send_command(conflux_core::MeetingCommand::SetSlidePage(target))
+                .await
+            && !matches!(e, conflux_core::CoreError::UnsupportedCapability { .. })
         {
             error!(error = %e, target_page = target, "Failed to change presentation slide");
             let _ = ui_tx
@@ -262,8 +261,13 @@ pub(crate) fn wire_presentation_controls(ctx: &Rc<AppContext>) {
                 let sgen = sgen_wb_c.load(Ordering::SeqCst);
                 rt_clear.spawn(async move {
                     if let Some(backend) = b.lock().await.as_ref()
-                        && let Some(wb) = backend.whiteboard()
-                        && let Err(e) = wb.delete_annotations(&page_id, ids).await
+                        && let Err(e) = backend
+                            .send_command(conflux_core::MeetingCommand::DeleteAnnotations {
+                                page_id,
+                                annotation_ids: ids,
+                            })
+                            .await
+                        && !matches!(e, conflux_core::CoreError::UnsupportedCapability { .. })
                     {
                         error!(error = %e, "Failed to clear whiteboard annotations");
                         let _ = tx_clear
@@ -505,11 +509,16 @@ pub(crate) fn wire_presentation_controls(ctx: &Rc<AppContext>) {
             });
             rt_draw.spawn(async move {
                 let mut submitted = false;
-                if let Some(backend) = b.lock().await.as_ref()
-                    && let Some(wb) = backend.whiteboard()
-                {
-                    match wb.submit_annotation(&page_id, shape).await {
+                if let Some(backend) = b.lock().await.as_ref() {
+                    match backend
+                        .send_command(conflux_core::MeetingCommand::SubmitAnnotation {
+                            page_id,
+                            shape,
+                        })
+                        .await
+                    {
                         Ok(()) => submitted = true,
+                        Err(conflux_core::CoreError::UnsupportedCapability { .. }) => {}
                         Err(e) => {
                             error!(error = %e, "Failed to submit whiteboard drawing stroke");
                             let _ = tx_draw

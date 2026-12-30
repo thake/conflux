@@ -344,10 +344,20 @@ pub(crate) fn attach_moderator_menu(
                 let tx2 = tx_c.clone();
                 let expected_gen = sgen_c.load(std::sync::atomic::Ordering::SeqCst);
                 rt_c.spawn(async move {
-                    if let Some(backend) = bs2.lock().await.as_ref()
-                        && let Some(m) = backend.moderation()
-                    {
-                        let msg = match m.admit_guest(&uid2, allow).await {
+                    if let Some(backend) = bs2.lock().await.as_ref() {
+                        let res = backend
+                            .send_command(conflux_core::MeetingCommand::AdmitGuest {
+                                user_id: uid2,
+                                allow,
+                            })
+                            .await;
+                        if matches!(
+                            res,
+                            Err(conflux_core::CoreError::UnsupportedCapability { .. })
+                        ) {
+                            return;
+                        }
+                        let msg = match res {
                             Ok(()) => crate::state::UiMsg::ActionStatusToast(ok_msg.to_string()),
                             Err(e) => crate::state::UiMsg::ActionErrorToast(format!(
                                 "{label} failed: {e}"
@@ -390,14 +400,22 @@ pub(crate) fn attach_moderator_menu(
                 let tx2 = tx_c.clone();
                 let expected_gen = sgen_c.load(std::sync::atomic::Ordering::SeqCst);
                 rt_c.spawn(async move {
-                    if let Some(backend) = bs2.lock().await.as_ref()
-                        && let Some(m) = backend.moderation()
-                    {
-                        let res = match action {
-                            0 => m.mute_participant(&uid2, true).await,
-                            1 => m.assign_presenter(&uid2).await,
-                            _ => m.kick_participant(&uid2).await,
+                    if let Some(backend) = bs2.lock().await.as_ref() {
+                        let cmd = match action {
+                            0 => conflux_core::MeetingCommand::MuteParticipant {
+                                user_id: uid2,
+                                muted: true,
+                            },
+                            1 => conflux_core::MeetingCommand::AssignPresenter { user_id: uid2 },
+                            _ => conflux_core::MeetingCommand::KickParticipant { user_id: uid2 },
                         };
+                        let res = backend.send_command(cmd).await;
+                        if matches!(
+                            res,
+                            Err(conflux_core::CoreError::UnsupportedCapability { .. })
+                        ) {
+                            return;
+                        }
                         let msg = match res {
                             Ok(()) => crate::state::UiMsg::ActionStatusToast(ok_msg.to_string()),
                             Err(e) => crate::state::UiMsg::ActionErrorToast(format!(

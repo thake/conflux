@@ -83,37 +83,11 @@ impl AppContext {
             m.sdp_version = 0;
             m.local_srtp_key = SrtpKeyMaterial::generate();
             m.local_video_srtp_key = SrtpKeyMaterial::generate();
-            m.remote_tiles.clear();
-            m.roster_participants.clear();
-            m.participant_meta.clear();
-            m.self_participant_id = None;
-            m.pinned_ssrcs.clear();
-            m.layout_before_auto_screenshare = None;
-            m.stage_page = 0;
-            m.last_viewport_reports.clear();
-            m.raised_hands.clear();
-            m.muted_participants.clear();
-            m.active_reactions.clear();
             m.stop_screenshare_pipelines_async(&self.rt);
-            m.rdp_active = false;
-            m.stage_is_whiteboard = false;
-            m.rdp_resolution = None;
-            m.screen_zoom = 1.0;
-            m.screen_popped_out = false;
-            m.fake_screen_sharing = false;
-            m.av_started = false;
-            m.app_sharing_started = false;
-            m.connected_since = None;
-            m.breakout_timers.clear();
-            m.typing_users.clear();
-            m.unread_chat_count = 0;
-            m.first_unread_chat_row = None;
-            m.stage_pointer_pressed = false;
-            m.strip_drag_pending = false;
-            m.pip_drag_active = false;
+            // Structurally reset ALL ephemeral per-meeting state (roster, pending swaps, polls,
+            // remote tiles, pins, unread chat, whiteboard/RDP flags, typing, reactions, timers).
+            m.reset_active_meeting();
             let was_auto_fs = std::mem::replace(&mut m.auto_fullscreened_for_share, false);
-            m.active_speaker_name = None;
-            m.ptt_active = false;
             m.prejoin_cam_wanted = false;
             if let Some(cmd_tx) = m.webrtc_cmd_tx.take() {
                 let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::Close);
@@ -126,7 +100,6 @@ impl AppContext {
             m.webrtc_sfu_subscribed_mask = None;
             m.webrtc_e2ee = None;
             m.srtp_video_quality = None;
-            m.recent_speakers.clear();
             let should_restore = m.take_restore_main_window();
             m.webrtc_simulcast_rids.clear();
             m.webrtc_video_codec = conflux_media::VideoCodec::Vp8;

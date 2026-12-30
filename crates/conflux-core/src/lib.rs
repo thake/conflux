@@ -24,6 +24,7 @@
 pub mod bbb_backend;
 #[cfg(feature = "protocol-cms")]
 pub mod cms_backend;
+pub mod command;
 #[cfg(feature = "protocol-jitsi")]
 pub mod jitsi_backend;
 #[cfg(feature = "protocol-livekit")]
@@ -41,6 +42,7 @@ pub mod resilience;
 #[cfg(feature = "protocol-sfb")]
 pub mod sfb_backend;
 
+pub use command::MeetingCommand;
 pub use protocol::{
     BackendProbeReport, BreakoutController, BreakoutJoinTarget, BreakoutParticipant, BreakoutRoom,
     Capabilities, ConferenceChatMessage, ConferenceEvent, ConferenceMediaBridge,

@@ -9,14 +9,16 @@ use conflux_media::{
 use conflux_sfb::{AppSharingRole, NiceIceSession, SrtpKeyMaterial};
 use gtk4::Window;
 use gtk4::prelude::*;
-use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 use tracing::{error, info};
 
+mod active_meeting;
 mod device_switch;
 mod pinning;
 mod roster;
 mod types;
+pub(crate) use active_meeting::ActiveMeetingState;
 #[cfg(any(debug_assertions, feature = "test-harness"))]
 pub(crate) use device_switch::hot_switch_audio_devices;
 pub(crate) use device_switch::{hot_switch_audio_devices_selective, hot_switch_camera_device};
@@ -189,25 +191,14 @@ pub(crate) struct VbssSessionSlot {
 }
 
 pub(crate) struct MediaState {
+    /// Ephemeral per-meeting UI state reset atomically via `reset_active_meeting()`.
+    pub(crate) active: ActiveMeetingState,
     pub(crate) audio: Option<AudioPipeline>,
     pub(crate) srtp_audio: Option<SrtpAudioTransport>,
     pub(crate) srtp_video_rx: Option<MultiStreamVideoReceiver>,
-    pub(crate) remote_tiles: Vec<RemoteTileData>,
-    pub(crate) roster_participants: Vec<(String, String)>,
-    pub(crate) participant_meta: HashMap<String, (String, String, bool)>,
-    pub(crate) pending_participant_row_swaps: HashMap<String, gtk4::Box>,
-    pub(crate) self_participant_id: Option<String>,
     pub(crate) local_display_name: String,
-    pub(crate) can_audio: bool,
-    pub(crate) has_unread_poll: bool,
-    pub(crate) voted_poll_options: Option<(String, Vec<u32>)>,
     pub(crate) webrtc_mic_wanted_muted: bool,
     pub(crate) layout_mode: LayoutMode,
-    /// Layout active before a remote screen share automatically switched Gallery -> Speaker,
-    /// restored cleanly once all remote screen shares end (unless the user manually switched).
-    pub(crate) layout_before_auto_screenshare: Option<LayoutMode>,
-    pub(crate) stage_page: usize,
-    pub(crate) pinned_ssrcs: Vec<u32>,
     pub(crate) hide_self_view: bool,
     pub(crate) self_enlarge_check: Option<gtk4::glib::WeakRef<gtk4::CheckButton>>,
     pub(crate) self_hide_check: Option<gtk4::glib::WeakRef<gtk4::CheckButton>>,
@@ -219,7 +210,6 @@ pub(crate) struct MediaState {
     pub(crate) self_speaking_active: bool,
     pub(crate) hide_non_video: bool,
     pub(crate) hide_whiteboard: bool,
-    pub(crate) screen_popped_out: bool,
     pub(crate) popout_window: Option<Window>,
     pub(crate) presenter_window: Option<Rc<PresenterWindow>>,
     pub(crate) srtp_video_tx: Option<SrtpVideoSender>,
@@ -229,9 +219,6 @@ pub(crate) struct MediaState {
     pub(crate) local_audio_ssrc: Option<u32>,
     pub(crate) local_video_ssrc: Option<u32>,
     pub(crate) sdp_version: u32,
-    pub(crate) av_started: bool,
-    pub(crate) app_sharing_started: bool,
-    pub(crate) rdp_active: bool,
     pub(crate) rdp_task: Option<tokio::task::JoinHandle<()>>,
     pub(crate) vbss_video_tx: Option<SrtpVideoSender>,
     pub(crate) vbss_video_rx: Option<SrtpVideoReceiver>,
@@ -242,16 +229,12 @@ pub(crate) struct MediaState {
     pub(crate) local_video_srtp_key: SrtpKeyMaterial,
     pub(crate) video: Option<VideoPipeline>,
     pub(crate) screen_capture: Option<ScreenCaptureSource>,
-    pub(crate) fake_screen_sharing: bool,
     pub(crate) selected_mic: Option<String>,
     pub(crate) selected_speaker: Option<String>,
     pub(crate) selected_camera: Option<String>,
     pub(crate) audio_endpoint: Option<(u16, u16, [u8; 30])>,
     pub(crate) prejoin_join_muted: bool,
     pub(crate) prejoin_cam_wanted: bool,
-    pub(crate) unread_chat_count: usize,
-    /// Weak reference to the oldest unread `ListBoxRow` appended while Chat was hidden/unmapped.
-    pub(crate) first_unread_chat_row: Option<gtk4::glib::WeakRef<gtk4::Widget>>,
     /// True when `apply_share_started_window_mode` moved Conflux fullscreen onto a 2nd monitor.
     pub(crate) auto_fullscreened_for_share: bool,
     /// Monotonic generation cancelling stale 2nd-monitor maximize/unfullscreen callbacks whenever
@@ -260,30 +243,15 @@ pub(crate) struct MediaState {
     /// Placement generation expecting a programmatic `unfullscreen()` transition on the 2nd
     /// monitor so `fullscreen_check` toggling off does not self-cancel the follow-up `maximize()`.
     pub(crate) auto_unfullscreen_placement_gen: Option<u64>,
-    pub(crate) active_speaker_name: Option<String>,
-    /// Most-recently-active speakers (MRU front, bounded) so Minimal Presenter Mode keeps recent
-    /// speakers visible even between speech bursts.
-    pub(crate) recent_speakers: std::collections::VecDeque<String>,
     /// True when the main meeting window was auto-hidden upon starting a full-monitor screen share.
     pub(crate) main_window_hidden_for_share: bool,
     /// Keeps the `gtk4::Application` alive while `main_window` is hidden during full-monitor share.
     pub(crate) main_window_hold_guard: Option<gtk4::gio::ApplicationHoldGuard>,
-    pub(crate) connected_since: Option<std::time::Instant>,
     pub(crate) prejoin_video: Option<VideoPipeline>,
     pub(crate) mic_monitor: Option<MicLevelMonitor>,
     /// True when `mic_monitor` was started automatically as a raw Pre-Join level meter (so
     /// clicking Settings → Audio "Test Mic" upgrades it to DSP testing instead of turning it off).
     pub(crate) mic_monitor_is_auto_prejoin: bool,
-    pub(crate) screen_zoom: f64,
-    pub(crate) rdp_resolution: Option<(u32, u32)>,
-    pub(crate) ptt_active: bool,
-    pub(crate) typing_users: HashMap<String, std::time::Instant>,
-    pub(crate) raised_hands: std::collections::HashSet<String>,
-    pub(crate) muted_participants: std::collections::HashSet<String>,
-    /// Active participant reaction badges displayed in the top-left corner of video/avatar tiles.
-    /// Keyed by participant ID (or `"name:<lowercased>"` fallback); value is `(display_name, emoji,
-    /// expires_at, from_roster)`.
-    pub(crate) active_reactions: HashMap<String, (String, String, std::time::Instant, bool)>,
     pub(crate) last_typing_sent: Option<std::time::Instant>,
     pub(crate) last_media_detail: String,
     pub(crate) settings: UserSettings,
@@ -316,7 +284,6 @@ pub(crate) struct MediaState {
     pub(crate) screen_audio_active: bool,
     pub(crate) webrtc_video_codec: conflux_media::VideoCodec,
     pub(crate) webrtc_simulcast_rids: Vec<String>,
-    pub(crate) last_viewport_reports: HashMap<String, (u32, u32, bool, u32)>,
     pub(crate) last_stage_page_capacity: usize,
     pub(crate) last_stage_grid_cols: usize,
     pub(crate) last_stage_grid_item_count: usize,
@@ -327,12 +294,6 @@ pub(crate) struct MediaState {
     pub(crate) horizontal_strip_height: i32,
     /// User-resized vertical filmstrip width in Strip Right (Side-by-Side) mode.
     pub(crate) right_strip_width: i32,
-    /// True while a mouse button or touch is currently held down on the stage container.
-    pub(crate) stage_pointer_pressed: bool,
-    /// True while a filmstrip Paned drag/settle is active (suppresses 1s polling rebuild races).
-    pub(crate) strip_drag_pending: bool,
-    /// True while the user is actively dragging the Self-View PiP overlay across the stage.
-    pub(crate) pip_drag_active: bool,
     /// Persistent slot in the bottom action-button row where stage pagination renders.
     pub(crate) stage_pager_slot: Option<gtk4::Box>,
     pub(crate) webrtc_audio_rx_packets: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -342,8 +303,6 @@ pub(crate) struct MediaState {
     pub(crate) webrtc_speakers_task: Option<tokio::task::JoinHandle<()>>,
     pub(crate) webrtc_media_started: bool,
     pub(crate) webrtc_media_pending: bool,
-    pub(crate) stage_is_whiteboard: bool,
-    pub(crate) breakout_timers: Vec<BreakoutTimerEntry>,
     pub(crate) breakout_active_name: Option<String>,
     pub(crate) breakout_active_deadline: Option<std::time::Instant>,
     /// Isolated video test pipeline for Settings -> "Test Local Video" (never touches meeting stage).
@@ -358,6 +317,20 @@ pub(crate) struct MediaState {
     pub(crate) inhibitor: crate::desktop_env::PortableInhibitor,
     /// Logical guard tracking whether screen-sleep / suspend inhibition is currently held for an active call.
     pub(crate) inhibit_active: bool,
+}
+
+impl Deref for MediaState {
+    type Target = ActiveMeetingState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.active
+    }
+}
+
+impl DerefMut for MediaState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.active
+    }
 }
 
 impl Drop for MediaState {
@@ -418,23 +391,13 @@ impl MediaState {
 
     pub(crate) fn new_headless() -> Self {
         Self {
+            active: ActiveMeetingState::default(),
             audio: None,
             srtp_audio: None,
             srtp_video_rx: None,
-            remote_tiles: Vec::new(),
-            roster_participants: Vec::new(),
-            participant_meta: HashMap::new(),
-            pending_participant_row_swaps: HashMap::new(),
-            self_participant_id: None,
             local_display_name: String::new(),
-            can_audio: true,
-            has_unread_poll: false,
-            voted_poll_options: None,
             webrtc_mic_wanted_muted: true,
             layout_mode: LayoutMode::Gallery,
-            layout_before_auto_screenshare: None,
-            stage_page: 0,
-            pinned_ssrcs: Vec::new(),
             hide_self_view: false,
             self_enlarge_check: None,
             self_hide_check: None,
@@ -446,7 +409,6 @@ impl MediaState {
             self_speaking_active: false,
             hide_non_video: false,
             hide_whiteboard: false,
-            screen_popped_out: false,
             popout_window: None,
             presenter_window: None,
             srtp_video_tx: None,
@@ -456,9 +418,6 @@ impl MediaState {
             local_audio_ssrc: None,
             local_video_ssrc: None,
             sdp_version: 0,
-            av_started: false,
-            app_sharing_started: false,
-            rdp_active: false,
             rdp_task: None,
             vbss_video_tx: None,
             vbss_video_rx: None,
@@ -469,33 +428,20 @@ impl MediaState {
             local_video_srtp_key: SrtpKeyMaterial::generate(),
             video: None,
             screen_capture: None,
-            fake_screen_sharing: false,
             selected_mic: None,
             selected_speaker: None,
             selected_camera: None,
             audio_endpoint: None,
             prejoin_join_muted: true,
             prejoin_cam_wanted: false,
-            unread_chat_count: 0,
-            first_unread_chat_row: None,
             auto_fullscreened_for_share: false,
             share_placement_gen: 0,
             auto_unfullscreen_placement_gen: None,
-            active_speaker_name: None,
-            recent_speakers: std::collections::VecDeque::new(),
             main_window_hidden_for_share: false,
             main_window_hold_guard: None,
-            connected_since: None,
             prejoin_video: None,
             mic_monitor: None,
             mic_monitor_is_auto_prejoin: false,
-            screen_zoom: 1.0,
-            rdp_resolution: None,
-            ptt_active: false,
-            typing_users: HashMap::new(),
-            raised_hands: std::collections::HashSet::new(),
-            muted_participants: std::collections::HashSet::new(),
-            active_reactions: HashMap::new(),
             last_typing_sent: None,
             last_media_detail: "Not connected".into(),
             background_effect: conflux_media::new_shared_background_effect(
@@ -527,7 +473,6 @@ impl MediaState {
             screen_audio_active: false,
             webrtc_video_codec: conflux_media::VideoCodec::Vp8,
             webrtc_simulcast_rids: Vec::new(),
-            last_viewport_reports: HashMap::new(),
             last_stage_page_capacity: 0,
             last_stage_grid_cols: 0,
             last_stage_grid_item_count: 0,
@@ -535,9 +480,6 @@ impl MediaState {
             last_rendered_pip_strip: (false, 0, 0),
             horizontal_strip_height: crate::stage::DEFAULT_HORIZONTAL_STRIP_HEIGHT,
             right_strip_width: crate::stage::DEFAULT_RIGHT_STRIP_WIDTH,
-            stage_pointer_pressed: false,
-            strip_drag_pending: false,
-            pip_drag_active: false,
             stage_pager_slot: None,
             webrtc_audio_rx_packets: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             webrtc_speaker_muted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -546,8 +488,6 @@ impl MediaState {
             webrtc_speakers_task: None,
             webrtc_media_started: false,
             webrtc_media_pending: false,
-            stage_is_whiteboard: false,
-            breakout_timers: Vec::new(),
             breakout_active_name: None,
             breakout_active_deadline: None,
             settings_test_video: None,
@@ -557,6 +497,11 @@ impl MediaState {
             inhibitor: crate::desktop_env::PortableInhibitor::default(),
             inhibit_active: false,
         }
+    }
+
+    /// Atomically drops and resets all ephemeral per-meeting UI state (`ActiveMeetingState`).
+    pub(crate) fn reset_active_meeting(&mut self) {
+        self.active.reset();
     }
 
     /// Acquires desktop screen-sleep & suspend inhibition while an active call is running.

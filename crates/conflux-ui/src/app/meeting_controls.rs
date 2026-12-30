@@ -738,10 +738,19 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
                 let tx_m = tx_m.clone();
                 let sgen = sgen_m.load(std::sync::atomic::Ordering::SeqCst);
                 rt_m.spawn(async move {
-                    if let Some(backend) = b.lock().await.as_ref()
-                        && let Some(mod_ctl) = backend.moderation()
-                    {
-                        let ui_msg = match mod_ctl.mute_all(true).await {
+                    if let Some(backend) = b.lock().await.as_ref() {
+                        let res = backend
+                            .send_command(conflux_core::MeetingCommand::MuteAll {
+                                except_presenters: true,
+                            })
+                            .await;
+                        if matches!(
+                            res,
+                            Err(conflux_core::CoreError::UnsupportedCapability { .. })
+                        ) {
+                            return;
+                        }
+                        let ui_msg = match res {
                             Ok(()) => UiMsg::ActionStatusToast(tr("people.mute_all_sent")),
                             Err(e) => {
                                 error!(error = %e, "Moderator mute_all failed");
