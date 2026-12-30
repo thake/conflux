@@ -180,12 +180,16 @@ pub(super) fn handle_screencast_ready(
                     "Sharing screen over WebRTC ({enc_w}x{enc_h})"
                 )));
                 drop(m);
+                ctx.apply_share_started_window_mode(sc_is_monitor, sc_pos, sc_size);
                 if sc_is_x11 {
                     let msg = if sc_x11_crop.is_some() {
                         format!("Sharing current monitor via X11 fallback ({enc_w}×{enc_h})")
                     } else {
                         format!("Sharing full X11 desktop via fallback ({enc_w}×{enc_h})")
                     };
+                    if let Some(ref pw) = media.borrow().presenter_window {
+                        pw.set_status_notice(&msg);
+                    }
                     let toast_gen = reaction_gen_for_loop.get().wrapping_add(1);
                     reaction_gen_for_loop.set(toast_gen);
                     reaction_toast_for_loop.set_text(&msg);
@@ -200,7 +204,6 @@ pub(super) fn handle_screencast_ready(
                         }
                     });
                 }
-                ctx.apply_share_started_window_mode(sc_is_monitor, sc_pos, sc_size);
             }
             Err(e) => {
                 error!(error = %e, "WebRTC PipeWire screen share start failed");
@@ -249,7 +252,7 @@ pub(super) fn handle_screencast_ready(
     }
     let sc = sc_opt.expect("screencast preserved for RDP");
     let cap_res = if sc.is_x11 {
-        ScreenCaptureSource::new_x11(share_w, share_h)
+        ScreenCaptureSource::new_x11(share_w, share_h, sc.x11_crop_bounds())
     } else {
         ScreenCaptureSource::new_pipewire(fd, node_id, share_w, share_h)
     };

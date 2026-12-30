@@ -217,14 +217,15 @@ impl UcwaClient {
         .await?;
         let status = resp.status();
         let body = read_response_text_limited(resp, MAX_UCWA_BODY_BYTES).await?;
+        let safe_url = conflux_common::redact_url_secrets(url);
         if !status.is_success() {
             return Err(SfbError::Ucwa(format!(
-                "GET {url} failed ({status}): {}",
+                "GET {safe_url} failed ({status}): {}",
                 truncate_error_excerpt(&body)
             )));
         }
         serde_json::from_str::<Value>(&body)
-            .map_err(|e| SfbError::Ucwa(format!("invalid UCWA resource JSON from {url}: {e}")))
+            .map_err(|e| SfbError::Ucwa(format!("invalid UCWA resource JSON from {safe_url}: {e}")))
     }
 
     /// Sends a plain-text IM message to the UCWA `sendMessage` link (`Content-Type: text/plain`).

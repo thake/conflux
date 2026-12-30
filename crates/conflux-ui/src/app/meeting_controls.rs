@@ -461,7 +461,9 @@ pub(crate) fn wire_meeting_controls(ctx: &Rc<AppContext>) {
             } else {
                 sidebar_stack.set_visible_child_name("polls");
                 media_c.borrow_mut().has_unread_poll = false;
-                more_btn_c.remove_css_class("dock-btn-unread");
+                if !people_dock_c.has_css_class("dock-btn-unread") {
+                    more_btn_c.remove_css_class("dock-btn-unread");
+                }
                 if !show_sidebar_check.is_active() {
                     show_sidebar_check.set_active(true);
                 } else {

@@ -60,7 +60,7 @@ use tracing::{error, info};
 pub(crate) mod background;
 pub(crate) mod background_rules_ui;
 pub(crate) mod segmentation_ui;
-mod shortcuts;
+pub(crate) mod shortcuts;
 
 pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
     let aec_check = ctx.settings.aec_check.clone();

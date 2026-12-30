@@ -87,11 +87,11 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         .hexpand(true)
         .build();
     let sidebar_close_btn = Button::builder()
-        .icon_name("window-close-symbolic")
         .tooltip_text(tr("sidebar.close_tooltip"))
         .focus_on_click(false)
         .css_classes(["flat"])
         .build();
+    crate::icons::set_button_portable_icon(&sidebar_close_btn, "window-close-symbolic");
     sidebar_close_btn.update_property(&[gtk4::accessible::Property::Label(&tr(
         "sidebar.close_tooltip",
     ))]);
@@ -198,22 +198,22 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
 
     let emoji_popover = build_fast_emoji_popover(&chat_buffer, &chat_view);
     let emoji_btn = MenuButton::builder()
-        .icon_name("face-smile-symbolic")
         .popover(&emoji_popover)
         .tooltip_text(tr("chat.emoji_tooltip"))
         .valign(gtk4::Align::End)
         .focus_on_click(false)
         .css_classes(["flat"])
         .build();
+    crate::icons::set_menu_button_portable_icon(&emoji_btn, "face-smile-symbolic");
     emoji_btn.update_property(&[gtk4::accessible::Property::Label(&tr("chat.emoji_tooltip"))]);
 
     let chat_send_btn = Button::builder()
-        .icon_name("mail-send-symbolic")
         .tooltip_text(tr("chat.send_tooltip"))
         .valign(gtk4::Align::End)
         .focus_on_click(false)
         .css_classes(["suggested-action"])
         .build();
+    crate::icons::set_button_portable_icon(&chat_send_btn, "mail-send-symbolic");
     chat_send_btn.update_property(&[gtk4::accessible::Property::Label(&tr("chat.send_tooltip"))]);
     chat_input_row.append(&chat_input_overlay);
     chat_input_row.append(&emoji_btn);
@@ -268,7 +268,12 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         "microphone-disabled-symbolic",
         16,
     ));
-    mod_mute_all_box.append(&Label::new(Some(&tr("people.mute_all"))));
+    mod_mute_all_box.append(
+        &Label::builder()
+            .label(tr("people.mute_all"))
+            .ellipsize(gtk4::pango::EllipsizeMode::End)
+            .build(),
+    );
     let mod_mute_all_btn = Button::builder()
         .child(&mod_mute_all_box)
         .tooltip_text(tr("people.mute_all_tooltip"))
@@ -327,20 +332,20 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         "breakouts.template_select_tooltip",
     ))]);
     let breakout_template_duplicate_btn = Button::builder()
-        .icon_name("edit-copy-symbolic")
         .css_classes(["flat"])
         .tooltip_text(tr("breakouts.template_duplicate_tooltip"))
         .sensitive(false)
         .build();
+    crate::icons::set_button_portable_icon(&breakout_template_duplicate_btn, "edit-copy-symbolic");
     breakout_template_duplicate_btn.update_property(&[gtk4::accessible::Property::Label(&tr(
         "breakouts.template_duplicate_tooltip",
     ))]);
     let breakout_template_delete_btn = Button::builder()
-        .icon_name("user-trash-symbolic")
         .css_classes(["flat"])
         .tooltip_text(tr("breakouts.template_delete_tooltip"))
         .sensitive(false)
         .build();
+    crate::icons::set_button_portable_icon(&breakout_template_delete_btn, "user-trash-symbolic");
     breakout_template_delete_btn.update_property(&[gtk4::accessible::Property::Label(&tr(
         "breakouts.template_delete_tooltip",
     ))]);
@@ -352,14 +357,20 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
     let breakout_template_name_entry = Entry::builder()
         .placeholder_text(tr("breakouts.template_name_placeholder"))
         .enable_emoji_completion(true)
-        .width_chars(8)
+        .width_chars(6)
         .hexpand(true)
         .build();
     breakout_template_name_entry.update_property(&[gtk4::accessible::Property::Label(&tr(
         "breakouts.template_name_placeholder",
     ))]);
-    let breakout_template_save_btn = Button::builder()
+    let breakout_template_save_lbl = Label::builder()
         .label(tr("breakouts.template_save"))
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .max_width_chars(10)
+        .build();
+    let breakout_template_save_btn = Button::builder()
+        .child(&breakout_template_save_lbl)
+        .tooltip_text(tr("breakouts.template_save"))
         .sensitive(false)
         .build();
     breakout_template_save_row.append(&breakout_template_name_entry);
@@ -595,8 +606,13 @@ pub(super) fn build_sidebar_drawer() -> SidebarDrawer {
         .build();
     poll_custom_box.append(&poll_custom_options_list);
     poll_custom_box.append(&poll_add_option_btn);
-    let poll_options_expander = gtk4::Expander::builder()
+    let poll_options_exp_lbl = Label::builder()
         .label(tr("polls.custom_options_heading"))
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .xalign(0.0)
+        .build();
+    let poll_options_expander = gtk4::Expander::builder()
+        .label_widget(&poll_options_exp_lbl)
         .expanded(false)
         .child(&poll_custom_box)
         .build();

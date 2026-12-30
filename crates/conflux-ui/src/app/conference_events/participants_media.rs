@@ -66,6 +66,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 )
             };
             // Strip any moderator menu on self row, and restore menu on any previously misclassified peer.
+            media.borrow_mut().pending_participant_row_swaps.clear();
             let mut child = participants_list.first_child();
             while let Some(w) = child {
                 let next = w.next_sibling();
@@ -366,24 +367,15 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 if matches_id {
                     let row_widget = build_updated_row();
                     if let Ok(lbr) = w.clone().downcast::<gtk4::ListBoxRow>() {
-                        if let Some(open_pop) = lbr
-                            .child()
-                            .and_then(|c| crate::ui_helpers::row_open_moderator_popover(&c))
-                        {
-                            // Preserve an open moderator popover mid-click; swap in the refreshed
-                            // row as soon as the user clicks an action or dismisses the menu.
-                            let lbr_w = lbr.downgrade();
-                            let pending_row = RefCell::new(Some(row_widget));
-                            open_pop.connect_closed(move |_| {
-                                if let (Some(row), Some(new_child)) =
-                                    (lbr_w.upgrade(), pending_row.borrow_mut().take())
-                                {
-                                    row.set_child(Some(&new_child));
-                                }
-                            });
-                        } else {
-                            lbr.set_child(Some(&row_widget));
-                        }
+                        crate::ui_helpers::replace_or_defer_participant_row(
+                            &lbr,
+                            row_widget,
+                            &media,
+                            &participants_list,
+                            &p.id,
+                            &p.display_name,
+                            super::collaboration::refresh_participant_row_reaction,
+                        );
                     } else {
                         participants_list.remove(&w);
                         let row = gtk4::ListBoxRow::builder()
@@ -866,6 +858,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
             super::sfb_media::handle_application_sharing_negotiated(ctx, sdp_answer);
         }
         ConferenceEvent::Error(err) => {
+            let err = conflux_common::redact_url_secrets(&err);
             error!(%err, "Conference backend error");
             if stack.visible_child_name().as_deref() == Some("join") {
                 return;

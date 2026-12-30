@@ -130,6 +130,7 @@ pub(crate) fn wire_window_focus_and_chat_visibility_hooks(ctx: &Rc<AppContext>) 
                 let sbs_c = sidebar_stack_vis.clone();
                 let media_c = Rc::clone(&media_vis);
                 let polls_c = polls_dock_vis.clone();
+                let people_c = people_dock_vis.clone();
                 let more_c = more_btn_vis.clone();
                 gtk4::glib::idle_add_local_once(move || {
                     if win_w.upgrade().is_some_and(|w| w.is_visible())
@@ -143,7 +144,7 @@ pub(crate) fn wire_window_focus_and_chat_visibility_hooks(ctx: &Rc<AppContext>) 
                             m.has_unread_poll = false;
                             prev
                         };
-                        if had {
+                        if had && !people_c.has_css_class("dock-btn-unread") {
                             more_c.remove_css_class("dock-btn-unread");
                         }
                         crate::theme::set_dock_btn_state(

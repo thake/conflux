@@ -318,6 +318,16 @@ impl LiveKitSession {
             .unwrap_or((false, 0, 0))
     }
 
+    /// Returns the live `can_publish` permission (updated on mid-call promotion/demotion).
+    pub fn can_publish_now(&self) -> bool {
+        self.can_publish_live.load(Ordering::Acquire)
+    }
+
+    /// Updates the live `can_publish` permission when LiveKit broadcasts a permission change.
+    pub fn set_can_publish(&self, can_publish: bool) {
+        self.can_publish_live.store(can_publish, Ordering::Release);
+    }
+
     /// Returns the permanent `ResilientOutboundPump` sender unconditionally (even for initially
     /// subscribe-only participants) so mid-call `can_publish: false -> true` promotion seamlessly
     /// activates outbound Mic/Camera/ScreenShare over the existing UI media bridge.

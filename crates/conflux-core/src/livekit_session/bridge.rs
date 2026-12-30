@@ -389,7 +389,7 @@ pub(crate) async fn spawn_livekit_media_bridge<H: LiveKitBridgeHooks>(
                 maybe_reconn = reconnected_rx.recv(), if !health_closed => {
                     match maybe_reconn {
                         Some(full_rejoin) => {
-                            if session.join_info.can_publish
+                            if session.can_publish_now()
                                 && (full_rejoin
                                     || session.publisher_needs_recovery_after_ws_reconnect().await)
                             {

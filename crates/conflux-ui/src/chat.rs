@@ -40,6 +40,7 @@ pub(crate) fn sync_drawer_ui(
     } else {
         people_base
     };
+    let people_had_unread = people_dock_btn.has_css_class("dock-btn-unread");
     set_dock_btn_state(
         people_dock_btn,
         "system-users-symbolic",
@@ -50,6 +51,9 @@ pub(crate) fn sync_drawer_ui(
             DockStyle::Normal
         },
     );
+    if people_had_unread {
+        people_dock_btn.add_css_class("dock-btn-unread");
+    }
 
     if unread > 0 {
         set_dock_btn_state(

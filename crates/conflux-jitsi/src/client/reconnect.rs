@@ -22,19 +22,6 @@ pub(super) async fn reconnect_xmpp_ws(
     const BACKOFF_SECS: [u64; 6] = [1, 2, 4, 8, 12, 15];
     let _ = events_tx.send(JitsiEvent::StateChanged(JitsiState::Reconnecting));
 
-    // Prune stale roster & Jingle session state so MUC rejoin rebuilds cleanly with zero ghosts.
-    let stale_nicks: Vec<String> = {
-        let mut s = shared.write().await;
-        s.joined_muc = false;
-        s.last_jingle_offer = None;
-        s.accepted_jingle_sid = None;
-        s.pending_source_adds.clear();
-        s.participants.drain().map(|(nick, _)| nick).collect()
-    };
-    for nick in stale_nicks {
-        let _ = events_tx.send(JitsiEvent::ParticipantLeft { nick });
-    }
-
     let safe_ws = redact_url_query(ws_with_room);
     for (idx, delay_secs) in BACKOFF_SECS.iter().enumerate() {
         if leaving.load(std::sync::atomic::Ordering::SeqCst) {
@@ -64,6 +51,25 @@ pub(super) async fn reconnect_xmpp_ws(
                     xml_escape_attr(domain)
                 );
                 if sink.send(Message::Text(open_frame.into())).await.is_ok() {
+                    // Prune stale roster & Jingle session state ONLY once the replacement socket
+                    // is live so transient disconnects never flash an empty roster, and MUC
+                    // rejoin rebuilds cleanly with zero ghost participants.
+                    let stale_nicks: Vec<String> = {
+                        let mut s = shared.write().await;
+                        s.joined_muc = false;
+                        s.last_jingle_offer = None;
+                        s.accepted_jingle_sid = None;
+                        s.pending_source_adds.clear();
+                        s.lobby_room_jid = None;
+                        s.lobby_real_jids.clear();
+                        s.breakout_rooms.clear();
+                        s.breakout_participant_jids.clear();
+                        s.active_poll = None;
+                        s.participants.drain().map(|(nick, _)| nick).collect()
+                    };
+                    for nick in stale_nicks {
+                        let _ = events_tx.send(JitsiEvent::ParticipantLeft { nick });
+                    }
                     info!(
                         ws = %safe_ws,
                         attempt = idx + 1,

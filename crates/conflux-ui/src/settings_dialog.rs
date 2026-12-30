@@ -664,10 +664,10 @@ impl SettingsDialog {
             .css_classes(["dim-label", "chat-time"])
             .build();
         let bg_custom_clear_btn = Button::builder()
-            .icon_name("edit-clear-symbolic")
             .tooltip_text(tr("settings.bg_clear"))
             .valign(gtk4::Align::Center)
             .build();
+        crate::icons::set_button_portable_icon(&bg_custom_clear_btn, "edit-clear-symbolic");
         bg_custom_clear_btn
             .update_property(&[gtk4::accessible::Property::Label(&tr("settings.bg_clear"))]);
         bg_custom_card.append(&bg_custom_thumb);

@@ -363,7 +363,7 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                 }
                 m.has_unread_poll
             };
-            if !has_unread_poll {
+            if !has_unread_poll && !people_dock_c.has_css_class("dock-btn-unread") {
                 more_btn_c.remove_css_class("dock-btn-unread");
             }
             let polls_lbl = if open && tab == "polls" {

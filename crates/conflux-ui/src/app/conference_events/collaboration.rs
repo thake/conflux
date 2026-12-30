@@ -492,6 +492,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                         .hexpand(true)
                         .build();
                     let vote_btn = Button::builder()
+                        .name(opt.id.to_string())
                         .child(&vote_lbl)
                         .sensitive(!poll.ended)
                         .hexpand(true)
@@ -557,18 +558,14 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                             btn.remove_css_class("suggested-action");
                             vote_lbl_c.set_text(&raw_lbl);
                         }
-                        if next_ids.is_empty() {
-                            return;
-                        }
                         let pid_err = pid.clone();
                         let pid = pid.clone();
                         let submit_ids = next_ids.clone();
+                        let expected_ids = submit_ids.clone();
                         let polls_slot = Arc::clone(&polls_slot);
                         let tx_p = tx_p.clone();
                         let sgen = vote_sgen.load(std::sync::atomic::Ordering::SeqCst);
-                        let btn_w = btn.downgrade();
-                        let lbl_w = vote_lbl_c.downgrade();
-                        let raw_rev = raw_lbl.clone();
+                        let opt_box_err = opt_box_c.downgrade();
                         let media_err = Rc::clone(&media_vote);
                         let (res_tx, res_rx) = tokio::sync::oneshot::channel::<bool>();
                         rt_p.spawn(async move {
@@ -593,31 +590,49 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                         });
                         glib::spawn_future_local(async move {
                             if !res_rx.await.unwrap_or(true) {
-                                {
+                                let still_current = {
                                     let mut m = media_err.borrow_mut();
-                                    if m.voted_poll_options
-                                        .as_ref()
-                                        .is_some_and(|(p, _)| p == &pid_err)
-                                    {
+                                    let matches = if expected_ids.is_empty() {
+                                        m.voted_poll_options.is_none()
+                                    } else {
+                                        m.voted_poll_options.as_ref().is_some_and(|(p, ids)| {
+                                            p == &pid_err && ids == &expected_ids
+                                        })
+                                    };
+                                    if matches {
                                         m.voted_poll_options = if prev_ids.is_empty() {
                                             None
                                         } else {
                                             Some((pid_err, prev_ids.clone()))
                                         };
                                     }
-                                }
-                                if let Some(b) = btn_w.upgrade() {
-                                    let was_sel = prev_ids.contains(&oid);
-                                    if was_sel {
-                                        b.add_css_class("suggested-action");
-                                        if let Some(l) = lbl_w.upgrade() {
-                                            l.set_text(&format!("✓ {raw_rev}"));
+                                    matches
+                                };
+                                if still_current && let Some(box_w) = opt_box_err.upgrade() {
+                                    let mut c = box_w.first_child();
+                                    while let Some(w) = c {
+                                        if let Some(sb) = w.downcast_ref::<Button>()
+                                            && let Ok(bid) =
+                                                sb.widget_name().as_str().parse::<u32>()
+                                        {
+                                            let want = prev_ids.contains(&bid);
+                                            if want {
+                                                sb.add_css_class("suggested-action");
+                                            } else {
+                                                sb.remove_css_class("suggested-action");
+                                            }
+                                            if let Some(sl) = sb.child().and_downcast::<Label>() {
+                                                let cur = sl.text();
+                                                let clean =
+                                                    cur.strip_prefix("✓ ").unwrap_or(cur.as_str());
+                                                if want {
+                                                    sl.set_text(&format!("✓ {clean}"));
+                                                } else {
+                                                    sl.set_text(clean);
+                                                }
+                                            }
                                         }
-                                    } else {
-                                        b.remove_css_class("suggested-action");
-                                        if let Some(l) = lbl_w.upgrade() {
-                                            l.set_text(&raw_rev);
-                                        }
+                                        c = w.next_sibling();
                                     }
                                 }
                             }
@@ -640,7 +655,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     );
                 } else if poll.ended {
                     media.borrow_mut().has_unread_poll = false;
-                    ctx.meeting.more_btn.remove_css_class("dock-btn-unread");
+                    ctx.sync_lobby_guest_badge();
                     if !on_polls {
                         set_dock_btn_state(
                             &polls_dock_for_loop,
@@ -653,7 +668,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
             } else {
                 *current_poll_id_for_loop.borrow_mut() = None;
                 media.borrow_mut().has_unread_poll = false;
-                ctx.meeting.more_btn.remove_css_class("dock-btn-unread");
+                ctx.sync_lobby_guest_badge();
                 poll_publish_for_loop.set_sensitive(false);
                 poll_cancel_for_loop.set_sensitive(false);
                 poll_question_for_loop.set_text(&tr("polls.no_active"));
@@ -769,6 +784,8 @@ pub(crate) fn rebuild_breakout_rooms_list(ctx: &Rc<AppContext>) {
             &Label::builder()
                 .label(tr("breakouts.no_active"))
                 .css_classes(["dim-label"])
+                .wrap(true)
+                .xalign(0.0)
                 .margin_top(12)
                 .build(),
         );

@@ -138,7 +138,7 @@ pub(super) fn handle_webrtc_media_ready(
         .try_send(conflux_core::WebRtcMediaCommand::SetMicMuted(
             effective_mic_muted,
         ));
-    if !media.borrow().prejoin_cam_wanted {
+    if !cam_wanted || !ctx.can_video.get() {
         let _ = bridge
             .cmd_tx
             .try_send(conflux_core::WebRtcMediaCommand::SetCameraActive {

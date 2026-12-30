@@ -648,6 +648,7 @@ pub(crate) fn handle_vbss_media_ready(
                         Some(local_ssrc),
                         i32::from(sc.width),
                         i32::from(sc.height),
+                        sc.x11_crop_bounds(),
                     )
                 } else {
                     let res = SrtpVideoSender::new_pipewire_node_with_preview_and_size(

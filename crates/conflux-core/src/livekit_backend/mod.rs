@@ -398,6 +398,7 @@ impl MeetingBackend for LiveKitBackend {
                                         None
                                     };
                                     if let Some((next, promote_pub)) = cap_change {
+                                        session_bg.set_can_publish(next.audio);
                                         if promote_pub
                                             && session_bg.publisher_outbound_tx().await.is_none()
                                         {

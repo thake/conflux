@@ -144,6 +144,11 @@ pub(crate) fn apply_custom_background_image(ctx: &AppContext, path: PathBuf) -> 
         ctx.prejoin.prejoin_bg_dropdown.set_selected(6);
     }
     ctx.prejoin.prejoin_bg_browse_btn.set_visible(true);
+    if conflux_media::is_hw_accel_enabled()
+        && conflux_media::try_cached_effects_gpu_adapter_name().is_none()
+    {
+        super::segmentation_ui::spawn_gpu_probe_refresh(ctx.ui_tx.clone(), true);
+    }
     Ok(())
 }
 
@@ -169,6 +174,11 @@ pub(crate) fn apply_custom_background_video(ctx: &AppContext, path: PathBuf) -> 
         ctx.prejoin.prejoin_bg_dropdown.set_selected(9);
     }
     ctx.prejoin.prejoin_bg_browse_btn.set_visible(true);
+    if conflux_media::is_hw_accel_enabled()
+        && conflux_media::try_cached_effects_gpu_adapter_name().is_none()
+    {
+        super::segmentation_ui::spawn_gpu_probe_refresh(ctx.ui_tx.clone(), true);
+    }
     Ok(())
 }
 
@@ -205,6 +215,12 @@ pub(crate) fn wire_background_settings(ctx: &Rc<AppContext>) {
                     ctx_c.prejoin.prejoin_bg_dropdown.set_selected(dd_idx);
                 }
                 ctx_c.prejoin.prejoin_bg_browse_btn.set_visible(false);
+                if !matches!(eff, BackgroundEffect::Off)
+                    && conflux_media::is_hw_accel_enabled()
+                    && conflux_media::try_cached_effects_gpu_adapter_name().is_none()
+                {
+                    super::segmentation_ui::spawn_gpu_probe_refresh(ctx_c.ui_tx.clone(), true);
+                }
             });
         };
         wire_bg(&ctx.settings.bg_off_radio, BackgroundEffect::Off, 0);

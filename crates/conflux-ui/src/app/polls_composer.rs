@@ -134,11 +134,11 @@ fn append_option_row(ctx: &Rc<AppContext>, initial_text: &str) {
         entry.set_text(initial_text);
     }
     let rm_btn = Button::builder()
-        .icon_name("window-close-symbolic")
         .tooltip_text("Remove option")
         .css_classes(["flat"])
         .visible(false)
         .build();
+    crate::icons::set_button_portable_icon(&rm_btn, "window-close-symbolic");
     rm_btn.update_property(&[gtk4::accessible::Property::Label("Remove option")]);
     row.append(&entry);
     row.append(&rm_btn);

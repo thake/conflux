@@ -236,22 +236,25 @@ async fn lobby_unavailable_after_main_room_entry_preserves_admitted_participant_
             return;
         };
         let mut local_nick = String::new();
+        let mut authed = false;
         while let Some(Ok(WsMsg::Text(txt))) = ws.next().await {
             if txt.contains("<open ") {
                 let _ = ws
                     .send(WsMsg::Text(
-                        "<open xmlns='urn:ietf:params:xml:ns:xmpp-framing' from='meet.jitsi' id='s1' version='1.0'/><stream:features xmlns:stream='http://etherx.jabber.org/streams'><mechanisms xmlns='urn:ietf:params:xml:ns:xmpp-sasl'><mechanism>ANONYMOUS</mechanism></mechanisms></stream:features>".into(),
+                        "<open xmlns='urn:ietf:params:xml:ns:xmpp-framing' from='meet.jitsi' id='s1' version='1.0'/>".into(),
                     ))
                     .await;
+                let features = if !authed {
+                    "<stream:features xmlns:stream='http://etherx.jabber.org/streams'><mechanisms xmlns='urn:ietf:params:xml:ns:xmpp-sasl'><mechanism>ANONYMOUS</mechanism></mechanisms></stream:features>"
+                } else {
+                    "<stream:features xmlns:stream='http://etherx.jabber.org/streams'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/></stream:features>"
+                };
+                let _ = ws.send(WsMsg::Text(features.into())).await;
             } else if txt.contains("<auth ") {
+                authed = true;
                 let _ = ws
                     .send(WsMsg::Text(
                         "<success xmlns='urn:ietf:params:xml:ns:xmpp-sasl'/>".into(),
-                    ))
-                    .await;
-                let _ = ws
-                    .send(WsMsg::Text(
-                        "<stream:features xmlns:stream='http://etherx.jabber.org/streams'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'/></stream:features>".into(),
                     ))
                     .await;
             } else if txt.contains("<bind ") {
@@ -264,6 +267,12 @@ async fn lobby_unavailable_after_main_room_entry_preserves_admitted_participant_
                     .send(WsMsg::Text(format!(
                         "<iq id='{id}' type='result' xmlns='jabber:client'><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'><jid>mod@meet.jitsi/r1</jid></bind></iq>"
                     ).into()))
+                    .await;
+            } else if txt.contains("id='conf-1'") {
+                let _ = ws
+                    .send(WsMsg::Text(
+                        "<iq id='conf-1' type='result' xmlns='jabber:client'><conference xmlns='http://jitsi.org/protocol/focus' ready='true'/></iq>".into(),
+                    ))
                     .await;
             } else if txt.contains("<presence ") && txt.contains("room@conference.meet.jitsi/") {
                 if let Some(n) = txt

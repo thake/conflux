@@ -395,23 +395,59 @@ pub(crate) fn wire_presentation_controls(ctx: &Rc<AppContext>) {
         let can_draw_e = Rc::clone(&ctx.can_whiteboard_draw);
         let media_draw_e = Rc::clone(&ctx.media);
         let slide_end = Rc::clone(&ctx.active_slide_for_draw);
+        let vid_pic_e = ctx.meeting.video_picture.clone();
         let pts_end = Rc::clone(&stroke_pts);
         let color_idx_end = Rc::clone(&ctx.wb_color_idx);
         let backend_draw = Arc::clone(&ctx.active_backend);
         let tx_draw = ctx.ui_tx.clone();
         let sgen_wb_d = Arc::clone(&ctx.session_gen);
         let rt_draw = Arc::clone(&ctx.rt);
-        drag.connect_drag_end(move |_, _, _| {
-            let m = media_draw_e.borrow();
-            if !draw_toggle_e.is_active()
-                || !can_draw_e.get()
-                || m.hide_whiteboard
-                || !m.stage_is_whiteboard
+        let restore_clean_slide = |slide_ref: &Rc<
+            RefCell<Option<conflux_core::PresentationSlide>>,
+        >,
+                                   vid_pic: &gtk4::Picture| {
+            if let Some(clean_slide) = slide_ref.borrow().as_ref()
+                && let Some(tex) = crate::presentation::render_presentation_slide_texture_for_widget(
+                    clean_slide,
+                    Some(vid_pic.upcast_ref()),
+                )
             {
+                vid_pic.set_paintable(Some(&tex));
+            }
+        };
+        {
+            let pts_cancel = Rc::clone(&stroke_pts);
+            let slide_cancel = Rc::clone(&ctx.active_slide_for_draw);
+            let vid_cancel = ctx.meeting.video_picture.clone();
+            drag.connect_cancel(move |_, _| {
+                if !pts_cancel.borrow_mut().is_empty() {
+                    pts_cancel.borrow_mut().clear();
+                    if let Some(clean_slide) = slide_cancel.borrow().as_ref()
+                        && let Some(tex) =
+                            crate::presentation::render_presentation_slide_texture_for_widget(
+                                clean_slide,
+                                Some(vid_cancel.upcast_ref()),
+                            )
+                    {
+                        vid_cancel.set_paintable(Some(&tex));
+                    }
+                }
+            });
+        }
+        drag.connect_drag_end(move |_, _, _| {
+            let points = std::mem::take(&mut *pts_end.borrow_mut());
+            let m = media_draw_e.borrow();
+            let draw_ok = draw_toggle_e.is_active()
+                && can_draw_e.get()
+                && !m.hide_whiteboard
+                && m.stage_is_whiteboard;
+            drop(m);
+            if !draw_ok {
+                if points.len() >= 2 {
+                    restore_clean_slide(&slide_end, &vid_pic_e);
+                }
                 return;
             }
-            drop(m);
-            let points = std::mem::take(&mut *pts_end.borrow_mut());
             if points.len() < 2 {
                 return;
             }
@@ -451,21 +487,43 @@ pub(crate) fn wire_presentation_controls(ctx: &Rc<AppContext>) {
             let b = Arc::clone(&backend_draw);
             let tx_draw = tx_draw.clone();
             let sgen = sgen_wb_d.load(Ordering::SeqCst);
+            let (ok_tx, ok_rx) = tokio::sync::oneshot::channel::<bool>();
+            let slide_err = Rc::clone(&slide_end);
+            let vid_err = vid_pic_e.downgrade();
+            gtk4::glib::spawn_future_local(async move {
+                if !ok_rx.await.unwrap_or(false)
+                    && let Some(vp) = vid_err.upgrade()
+                    && let Some(clean_slide) = slide_err.borrow().as_ref()
+                    && let Some(tex) =
+                        crate::presentation::render_presentation_slide_texture_for_widget(
+                            clean_slide,
+                            Some(vp.upcast_ref()),
+                        )
+                {
+                    vp.set_paintable(Some(&tex));
+                }
+            });
             rt_draw.spawn(async move {
+                let mut submitted = false;
                 if let Some(backend) = b.lock().await.as_ref()
                     && let Some(wb) = backend.whiteboard()
-                    && let Err(e) = wb.submit_annotation(&page_id, shape).await
                 {
-                    error!(error = %e, "Failed to submit whiteboard drawing stroke");
-                    let _ = tx_draw
-                        .send(UiMsg::SessionScoped {
-                            session_gen: sgen,
-                            msg: Box::new(UiMsg::ActionErrorToast(format!(
-                                "Whiteboard stroke failed: {e}"
-                            ))),
-                        })
-                        .await;
+                    match wb.submit_annotation(&page_id, shape).await {
+                        Ok(()) => submitted = true,
+                        Err(e) => {
+                            error!(error = %e, "Failed to submit whiteboard drawing stroke");
+                            let _ = tx_draw
+                                .send(UiMsg::SessionScoped {
+                                    session_gen: sgen,
+                                    msg: Box::new(UiMsg::ActionErrorToast(format!(
+                                        "Whiteboard stroke failed: {e}"
+                                    ))),
+                                })
+                                .await;
+                        }
+                    }
                 }
+                let _ = ok_tx.send(submitted);
             });
         });
         ctx.meeting.video_picture.add_controller(drag);

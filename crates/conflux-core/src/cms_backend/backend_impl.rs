@@ -164,9 +164,9 @@ impl MeetingBackend for CmsBackend {
                             let is_mod = p.has_host_privileges();
                             let prev_mod = is_mod_bg.swap(is_mod, Ordering::Relaxed);
                             if is_mod != prev_mod {
-                                let _ = tx.send(ConferenceEvent::CapabilitiesChanged(
-                                    cms_capabilities(is_mod),
-                                ));
+                                let mut caps = cms_capabilities(is_mod);
+                                caps.video = !video_blocked_bg;
+                                let _ = tx.send(ConferenceEvent::CapabilitiesChanged(caps));
                             }
                         }
                         let mapped = map_cms_participant(&p);
@@ -394,8 +394,8 @@ impl MeetingBackend for CmsBackend {
             &quality,
             &inbound_tx,
             false,
-            true,
             false,
+            true,
         )
         .await?;
 

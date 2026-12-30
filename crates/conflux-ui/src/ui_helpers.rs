@@ -239,6 +239,50 @@ pub(crate) fn sync_lobby_guest_badge(
     }
 }
 
+/// Replaces `lbr`'s child immediately, OR if its moderator popover is open, stores only the
+/// latest pending row and installs a single `connect_closed` swap (preventing closure stacking
+/// and re-applying active reactions on close).
+pub(crate) fn replace_or_defer_participant_row(
+    lbr: &gtk4::ListBoxRow,
+    row_widget: GtkBox,
+    media: &Rc<RefCell<MediaState>>,
+    participants_list: &gtk4::ListBox,
+    participant_id: &str,
+    display_name: &str,
+    on_swapped: impl Fn(&gtk4::ListBox, &MediaState, &str, &str) + 'static,
+) {
+    if let Some(open_pop) = lbr.child().and_then(|c| row_open_moderator_popover(&c)) {
+        media
+            .borrow_mut()
+            .pending_participant_row_swaps
+            .insert(participant_id.to_string(), row_widget);
+        if open_pop.widget_name() != "conflux-swap-hooked" {
+            open_pop.set_widget_name("conflux-swap-hooked");
+            let lbr_w = lbr.downgrade();
+            let media_sw = Rc::clone(media);
+            let plist_sw = participants_list.clone();
+            let pid_sw = participant_id.to_string();
+            let dname_sw = display_name.to_string();
+            open_pop.connect_closed(move |_| {
+                let swapped = media_sw
+                    .borrow_mut()
+                    .pending_participant_row_swaps
+                    .remove(&pid_sw);
+                if let (Some(row), Some(new_child)) = (lbr_w.upgrade(), swapped) {
+                    row.set_child(Some(&new_child));
+                    on_swapped(&plist_sw, &media_sw.borrow(), &pid_sw, &dname_sw);
+                }
+            });
+        }
+    } else {
+        media
+            .borrow_mut()
+            .pending_participant_row_swaps
+            .remove(participant_id);
+        lbr.set_child(Some(&row_widget));
+    }
+}
+
 /// Returns the active [`gtk4::Popover`] if a participant row currently has an open moderator
 /// `MenuButton` popover, so live `ParticipantUpdated` refreshes can defer replacing the row until
 /// the menu closes instead of tearing it down mid-click.

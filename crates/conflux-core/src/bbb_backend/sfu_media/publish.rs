@@ -60,8 +60,9 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
         };
         let mut want_cam = false;
         let mut want_screen = false;
-        let mut desired_audio_muted: Option<bool> = None;
-        let mut voice_synced_once = false;
+        let desired_audio_muted = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let has_desired_audio_mute = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut voice_sync_spawned = false;
         let cam_sfu_interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cam_started_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let server_interrupted_screen = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -162,13 +163,17 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
                                 guard.audio_peer_opt = Some(new_peer);
                                 guard.audio_sfu_opt = Some(new_sfu);
                                 audio_backoff.record_success();
-                                if let Some(muted) = desired_audio_muted {
+                                if has_desired_audio_mute.load(std::sync::atomic::Ordering::Acquire)
+                                {
                                     let bbb_re = bbb_client.clone();
+                                    let desired_re = Arc::clone(&desired_audio_muted);
                                     tokio::spawn(async move {
                                         let _ = bbb_re
                                             .wait_for_voice_joined(std::time::Duration::from_secs(4))
                                             .await;
-                                        let _ = bbb_re.set_audio_muted(muted).await;
+                                        let latest_muted =
+                                            desired_re.load(std::sync::atomic::Ordering::Acquire);
+                                        let _ = bbb_re.set_audio_muted(latest_muted).await;
                                     });
                                 }
                                 let _ = events_tx_sfu.send(ConferenceEvent::StateChanged(
@@ -298,14 +303,23 @@ pub(super) fn spawn_sfu_ctrl_task(ctx: SfuCtrlCtx) -> tokio::task::JoinHandle<()
             };
             match cmd {
                 WebRtcMediaCommand::SetMicMuted(muted) => {
-                    desired_audio_muted = Some(muted);
-                    if !voice_synced_once {
-                        voice_synced_once = true;
-                        let _ = bbb_client
-                            .wait_for_voice_joined(std::time::Duration::from_secs(6))
-                            .await;
+                    desired_audio_muted.store(muted, std::sync::atomic::Ordering::Release);
+                    has_desired_audio_mute.store(true, std::sync::atomic::Ordering::Release);
+                    if !voice_sync_spawned {
+                        voice_sync_spawned = true;
+                        let bbb_init = bbb_client.clone();
+                        let desired_init = Arc::clone(&desired_audio_muted);
+                        tokio::spawn(async move {
+                            let _ = bbb_init
+                                .wait_for_voice_joined(std::time::Duration::from_secs(6))
+                                .await;
+                            let latest_muted =
+                                desired_init.load(std::sync::atomic::Ordering::Acquire);
+                            let _ = bbb_init.set_audio_muted(latest_muted).await;
+                        });
+                    } else {
+                        let _ = bbb_client.set_audio_muted(muted).await;
                     }
-                    let _ = bbb_client.set_audio_muted(muted).await;
                 }
                 WebRtcMediaCommand::SetCameraActive { active, .. } => {
                     want_cam = active;

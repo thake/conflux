@@ -1,5 +1,19 @@
 use super::*;
 
+pub(crate) fn sync_quit_accelerator(
+    app: &gtk4::Application,
+    shortcuts: &crate::config::ShortcutSettings,
+) {
+    let conflict = crate::shortcuts::ShortcutAction::ALL
+        .iter()
+        .any(|a| a.get(shortcuts).eq_ignore_ascii_case("Ctrl+Q"));
+    if conflict {
+        app.set_accels_for_action("app.quit", &[]);
+    } else {
+        app.set_accels_for_action("app.quit", &["<Primary>q"]);
+    }
+}
+
 pub(super) fn wire_shortcuts(ctx: &Rc<AppContext>) {
     let capturing_shortcut = Rc::clone(&ctx.capturing_shortcut);
     let media = Rc::clone(&ctx.media);
@@ -67,11 +81,13 @@ pub(super) fn wire_shortcuts(ctx: &Rc<AppContext>) {
             let media_rst = Rc::downgrade(&media);
             let cap_rst = Rc::clone(&capturing_shortcut);
             let refresh_rst = Rc::clone(&refresh_shortcut_labels);
+            let app_rst = ctx.app.clone();
             shortcuts_reset_btn.connect_clicked(move |_| {
                 *cap_rst.borrow_mut() = None;
                 if let Some(media_rc) = media_rst.upgrade() {
                     let mut m = media_rc.borrow_mut();
                     m.settings.shortcuts = ShortcutSettings::default();
+                    sync_quit_accelerator(&app_rst, &m.settings.shortcuts);
                     if m.persist_settings {
                         m.settings.save();
                     }
@@ -84,6 +100,7 @@ pub(super) fn wire_shortcuts(ctx: &Rc<AppContext>) {
             let cap_key = Rc::clone(&capturing_shortcut);
             let media_key_s = Rc::downgrade(&media);
             let refresh_key = Rc::clone(&refresh_shortcut_labels);
+            let app_key = ctx.app.clone();
             let sw_ctrl = EventControllerKey::new();
             // Capture phase ensures Space, Enter, and Tab are captured during shortcut rebinding
             // before the focused shortcut Button consumes them.
@@ -103,6 +120,7 @@ pub(super) fn wire_shortcuts(ctx: &Rc<AppContext>) {
                         if let Some(media_rc) = media_key_s.upgrade() {
                             let mut m = media_rc.borrow_mut();
                             action.set(&mut m.settings.shortcuts, String::new());
+                            sync_quit_accelerator(&app_key, &m.settings.shortcuts);
                             if m.persist_settings {
                                 m.settings.save();
                             }
@@ -119,6 +137,7 @@ pub(super) fn wire_shortcuts(ctx: &Rc<AppContext>) {
                                 action,
                                 formatted,
                             );
+                            sync_quit_accelerator(&app_key, &m.settings.shortcuts);
                             if m.persist_settings {
                                 m.settings.save();
                             }

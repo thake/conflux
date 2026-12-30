@@ -405,7 +405,6 @@ impl AppContext {
         self.meeting.polls_dock_btn.set_visible(caps.polls);
         if !caps.polls {
             self.media.borrow_mut().has_unread_poll = false;
-            self.meeting.more_btn.remove_css_class("dock-btn-unread");
             set_dock_btn_state(
                 &self.meeting.polls_dock_btn,
                 "view-list-symbolic",
@@ -448,6 +447,10 @@ impl AppContext {
                     m.participant_meta.clone(),
                 )
             };
+            self.media
+                .borrow_mut()
+                .pending_participant_row_swaps
+                .clear();
             let mut child = self.meeting.participants_list.first_child();
             while let Some(w) = child {
                 let next = w.next_sibling();
@@ -480,6 +483,7 @@ impl AppContext {
                 child = next;
             }
         }
+        self.sync_lobby_guest_badge();
     }
 
     /// Single source of truth for resetting meeting widgets, clearing coupled session
@@ -550,10 +554,15 @@ impl AppContext {
             let mut m = self.media.borrow_mut();
             m.can_audio = true;
             m.voted_poll_options = None;
+            m.pending_participant_row_swaps.clear();
         }
+        self.meeting.poll_start_yn_btn.set_sensitive(true);
         self.meeting
             .people_dock_btn
             .remove_css_class("dock-btn-unread");
+        self.meeting
+            .people_dock_btn
+            .set_tooltip_text(Some(&tr("dock.people_tooltip")));
         self.meeting.more_btn.remove_css_class("dock-btn-unread");
         *self.main_room_self_participant_id.borrow_mut() = None;
         self.meeting.mic_btn.set_visible(true);
@@ -908,36 +917,5 @@ impl AppContext {
         if let Ok(mut g) = self.pending_leave_task.lock() {
             *g = Some(leave_handle);
         }
-    }
-
-    /// Programmatically syncs the View menu layout radio button without persisting
-    /// `settings.default_layout` or closing unrelated popovers.
-    pub(crate) fn sync_layout_radio(&self, mode: LayoutMode) {
-        self.programmatic_layout.set(true);
-        match mode {
-            LayoutMode::Gallery => self.header.gallery_mode_btn.set_active(true),
-            LayoutMode::Speaker => self.header.speaker_mode_btn.set_active(true),
-            LayoutMode::TopStrip => self.header.top_strip_btn.set_active(true),
-            LayoutMode::StripLeft => self.header.strip_left_btn.set_active(true),
-            LayoutMode::SideBySide => self.header.side_by_side_btn.set_active(true),
-            LayoutMode::Focus => self.header.focus_mode_btn.set_active(true),
-        }
-        self.programmatic_layout.set(false);
-    }
-
-    pub(crate) fn sync_lobby_guest_badge(&self) {
-        let m = self.media.borrow();
-        let lobby_count = m
-            .participant_meta
-            .values()
-            .filter(|(_, _, in_lobby)| *in_lobby)
-            .count();
-        crate::ui_helpers::sync_lobby_guest_badge(
-            &self.meeting.people_dock_btn,
-            &self.meeting.more_btn,
-            self.can_moderate.get(),
-            lobby_count,
-            m.has_unread_poll,
-        );
     }
 }

@@ -227,11 +227,20 @@ impl SrtpVideoSender {
         ssrc_override: Option<u32>,
         width: i32,
         height: i32,
+        crop: Option<(u32, u32, u32, u32)>,
     ) -> Result<Self> {
-        let src = gst::ElementFactory::make("ximagesrc")
+        let mut b = gst::ElementFactory::make("ximagesrc")
             .property("use-damage", true)
             .property("show-pointer", true)
-            .property("do-timestamp", true)
+            .property("do-timestamp", true);
+        if let Some((sx, sy, ex, ey)) = crop {
+            b = b
+                .property("startx", sx)
+                .property("starty", sy)
+                .property("endx", ex)
+                .property("endy", ey);
+        }
+        let src = b
             .build()
             .map_err(|_| MediaError::MissingElement("ximagesrc".into()))?;
         Self::new_inner(

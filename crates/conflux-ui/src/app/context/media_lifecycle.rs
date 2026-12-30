@@ -653,7 +653,7 @@ impl AppContext {
         self.meeting.wb_draw_toggle_btn.set_sensitive(has_slide);
         self.meeting.wb_color_btn.set_sensitive(has_slide);
         self.meeting.wb_clear_btn.set_sensitive(has_slide);
-        if !has_slide {
+        if !show_bar {
             self.meeting.wb_draw_toggle_btn.set_active(false);
         }
         crate::stage::position_whiteboard_draw_bar(
@@ -674,7 +674,7 @@ impl AppContext {
             m.has_unread_poll = false;
             m.voted_poll_options = None;
         }
-        self.meeting.more_btn.remove_css_class("dock-btn-unread");
+        self.sync_lobby_guest_badge();
         self.meeting.poll_publish_btn.set_sensitive(false);
         self.meeting.poll_cancel_btn.set_sensitive(false);
         self.meeting

@@ -223,26 +223,26 @@ pub(crate) fn rebuild_bg_rules_list(ctx: &Rc<AppContext>) {
 
         let up_tip = tr("settings.bg_rule_move_up");
         let up_btn = Button::builder()
-            .icon_name("go-up-symbolic")
             .tooltip_text(&up_tip)
             .sensitive(idx > 0)
             .valign(gtk4::Align::Center)
             .build();
+        crate::icons::set_button_portable_icon(&up_btn, "go-up-symbolic");
         up_btn.update_property(&[gtk4::accessible::Property::Label(&up_tip)]);
         let down_tip = tr("settings.bg_rule_move_down");
         let down_btn = Button::builder()
-            .icon_name("go-down-symbolic")
             .tooltip_text(&down_tip)
             .sensitive(idx + 1 < total)
             .valign(gtk4::Align::Center)
             .build();
+        crate::icons::set_button_portable_icon(&down_btn, "go-down-symbolic");
         down_btn.update_property(&[gtk4::accessible::Property::Label(&down_tip)]);
         let del_tip = tr("settings.bg_rule_delete");
         let del_btn = Button::builder()
-            .icon_name("user-trash-symbolic")
             .tooltip_text(&del_tip)
             .valign(gtk4::Align::Center)
             .build();
+        crate::icons::set_button_portable_icon(&del_btn, "user-trash-symbolic");
         del_btn.update_property(&[gtk4::accessible::Property::Label(&del_tip)]);
 
         {

@@ -53,6 +53,7 @@ struct VideoFlushScheduler {
     toplevel_state_sig: Option<glib::SignalHandlerId>,
     fc_updating: bool,
     fc_suspended: bool,
+    fc_stalled: bool,
     fc_watchdog_armed: bool,
     fc_watchdog_gen: u64,
     frame_tick_stride: u32,
@@ -71,6 +72,7 @@ impl VideoFlushScheduler {
             toplevel_state_sig: None,
             fc_updating: false,
             fc_suspended: false,
+            fc_stalled: false,
             fc_watchdog_armed: false,
             fc_watchdog_gen: 0,
             frame_tick_stride: 2,
@@ -92,12 +94,29 @@ fn arm_frame_clock_watchdog(wd_gen: u64) {
                 return false;
             }
             sched.fc_watchdog_armed = false;
-            sched.fc_updating && !sched.fc_suspended && !sched.pending.is_empty()
+            if sched.fc_updating && !sched.fc_suspended && !sched.pending.is_empty() {
+                // Switch to display-aligned ~30 Hz timer cadence while occluded so visible
+                // Pop-Out / Presenter windows play smoothly instead of choppy 85 ms (~11.7 fps).
+                sched.fc_stalled = true;
+                true
+            } else {
+                false
+            }
         });
         if should_flush {
             flush_pending_batch();
         }
     });
+}
+
+fn next_watchdog_gen(sched: &mut VideoFlushScheduler) -> Option<u64> {
+    if !sched.fc_watchdog_armed {
+        sched.fc_watchdog_armed = true;
+        sched.fc_watchdog_gen = sched.fc_watchdog_gen.wrapping_add(1);
+        Some(sched.fc_watchdog_gen)
+    } else {
+        None
+    }
 }
 
 thread_local! {
@@ -131,6 +150,9 @@ fn detach_surface_signals(sched: &mut VideoFlushScheduler) {
 fn detach_scheduler_frame_clock(sched: &mut VideoFlushScheduler) -> Option<gdk::FrameClock> {
     detach_surface_signals(sched);
     sched.fc_suspended = false;
+    sched.fc_stalled = false;
+    sched.fc_watchdog_armed = false;
+    sched.fc_watchdog_gen = sched.fc_watchdog_gen.wrapping_add(1);
     let old_fc = sched.frame_clock.take().and_then(|w| w.upgrade());
     let old_sig = sched.fc_sig.take();
     let was_updating = std::mem::replace(&mut sched.fc_updating, false);
@@ -146,13 +168,16 @@ fn detach_scheduler_frame_clock(sched: &mut VideoFlushScheduler) -> Option<gdk::
 }
 
 fn set_frame_clock_suspended(suspended: bool) {
-    let (fc_to_end, fc_to_begin, arm_fallback_timer) = VIDEO_SCHEDULER.with(|cell| {
+    let (fc_to_end, fc_to_begin, arm_fallback_timer, wd_to_arm) = VIDEO_SCHEDULER.with(|cell| {
         let mut sched = cell.borrow_mut();
         if sched.fc_suspended == suspended {
-            return (None, None, false);
+            return (None, None, false, None);
         }
         sched.fc_suspended = suspended;
+        sched.fc_stalled = false;
         if suspended {
+            sched.fc_watchdog_armed = false;
+            sched.fc_watchdog_gen = sched.fc_watchdog_gen.wrapping_add(1);
             let fc_end = if std::mem::replace(&mut sched.fc_updating, false) {
                 sched.frame_clock.as_ref().and_then(glib::WeakRef::upgrade)
             } else {
@@ -165,20 +190,20 @@ fn set_frame_clock_suspended(suspended: bool) {
                 sched.timer_armed = false;
                 false
             };
-            (fc_end, None, arm)
+            (fc_end, None, arm, None)
         } else {
-            let fc_begin = if !sched.pending.is_empty() && !sched.fc_updating {
+            let (fc_begin, wd) = if !sched.pending.is_empty() && !sched.fc_updating {
                 if let Some(fc) = sched.frame_clock.as_ref().and_then(glib::WeakRef::upgrade) {
                     sched.fc_updating = true;
                     sched.timer_armed = true;
-                    Some(fc)
+                    (Some(fc), next_watchdog_gen(&mut sched))
                 } else {
-                    None
+                    (None, None)
                 }
             } else {
-                None
+                (None, None)
             };
-            (None, fc_begin, false)
+            (None, fc_begin, false, wd)
         }
     });
     if let Some(fc) = fc_to_end {
@@ -186,6 +211,9 @@ fn set_frame_clock_suspended(suspended: bool) {
     }
     if let Some(fc) = fc_to_begin {
         fc.begin_updating();
+    }
+    if let Some(wd_gen) = wd_to_arm {
+        arm_frame_clock_watchdog(wd_gen);
     }
     if arm_fallback_timer {
         glib::timeout_add_local_once(display_aligned_coalesce_interval(), flush_pending_batch);
@@ -226,7 +254,7 @@ pub(crate) fn bind_window_frame_clock(window: &impl IsA<gtk4::Widget>) {
                     .intersects(gdk::ToplevelState::MINIMIZED | gdk::ToplevelState::SUSPENDED)
             });
 
-        let (old_fc_to_end, need_connect, begin_now) = VIDEO_SCHEDULER.with(|cell| {
+        let (old_fc_to_end, need_connect, begin_now, map_wd) = VIDEO_SCHEDULER.with(|cell| {
             let mut sched = cell.borrow_mut();
             let same_fc = sched
                 .frame_clock
@@ -235,28 +263,29 @@ pub(crate) fn bind_window_frame_clock(window: &impl IsA<gtk4::Widget>) {
                 .is_some_and(|existing| existing == fc);
             sched.frame_tick_stride = stride;
             sched.fc_suspended = initially_suspended;
+            sched.fc_stalled = false;
             if same_fc && sched.fc_sig.is_some() {
-                let begin =
+                let (begin, wd) =
                     if !initially_suspended && !sched.pending.is_empty() && !sched.fc_updating {
                         sched.fc_updating = true;
                         sched.timer_armed = true;
-                        true
+                        (true, next_watchdog_gen(&mut sched))
                     } else {
-                        false
+                        (false, None)
                     };
-                (None, false, begin)
+                (None, false, begin, wd)
             } else {
                 let old_end = detach_scheduler_frame_clock(&mut sched);
                 sched.frame_clock = Some(fc.downgrade());
                 sched.fc_suspended = initially_suspended;
-                let begin = if !initially_suspended && !sched.pending.is_empty() {
+                let (begin, wd) = if !initially_suspended && !sched.pending.is_empty() {
                     sched.fc_updating = true;
                     sched.timer_armed = true;
-                    true
+                    (true, next_watchdog_gen(&mut sched))
                 } else {
-                    false
+                    (false, None)
                 };
-                (old_end, true, begin)
+                (old_end, true, begin, wd)
             }
         });
         if let Some(old_fc) = old_fc_to_end {
@@ -264,9 +293,10 @@ pub(crate) fn bind_window_frame_clock(window: &impl IsA<gtk4::Widget>) {
         }
         if need_connect {
             let sig = fc.connect_update(|fc_live| {
-                let (should_flush, should_stop) = VIDEO_SCHEDULER.with(|cell| {
+                let (should_flush, should_stop, rearm_wd) = VIDEO_SCHEDULER.with(|cell| {
                     let mut sched = cell.borrow_mut();
-                    // Live compositor vsync tick arrived — cancel any pending stall watchdog.
+                    // Live compositor vsync tick arrived — exit stalled mode and cancel prior watchdog.
+                    sched.fc_stalled = false;
                     sched.fc_watchdog_gen = sched.fc_watchdog_gen.wrapping_add(1);
                     sched.fc_watchdog_armed = false;
                     if sched.pending.is_empty() || sched.fc_suspended {
@@ -274,14 +304,24 @@ pub(crate) fn bind_window_frame_clock(window: &impl IsA<gtk4::Widget>) {
                             sched.timer_armed = false;
                         }
                         let stop = std::mem::replace(&mut sched.fc_updating, false);
-                        return (false, stop);
+                        return (false, stop, None);
                     }
                     sched.frame_tick_counter = sched.frame_tick_counter.wrapping_add(1);
                     let due = sched
                         .frame_tick_counter
                         .is_multiple_of(sched.frame_tick_stride.max(1));
-                    (due, false)
+                    // If this vsync tick skips flushing (`due == false`), re-arm the stall watchdog
+                    // immediately so occlusion right after a non-flushing tick never stalls forever.
+                    let rearm = if !due {
+                        next_watchdog_gen(&mut sched)
+                    } else {
+                        None
+                    };
+                    (due, false, rearm)
                 });
+                if let Some(wd_gen) = rearm_wd {
+                    arm_frame_clock_watchdog(wd_gen);
+                }
                 if should_stop {
                     fc_live.end_updating();
                     return;
@@ -348,6 +388,9 @@ pub(crate) fn bind_window_frame_clock(window: &impl IsA<gtk4::Widget>) {
         if begin_now {
             fc.begin_updating();
         }
+        if let Some(wd_gen) = map_wd {
+            arm_frame_clock_watchdog(wd_gen);
+        }
     });
 
     window.connect_unmap(move |_| {
@@ -385,15 +428,10 @@ fn schedule_flush(paintable: &CoalescedPaintable) {
         } else {
             sched.timer_armed = true;
             if !sched.fc_suspended
+                && !sched.fc_stalled
                 && let Some(fc) = sched.frame_clock.as_ref().and_then(glib::WeakRef::upgrade)
             {
-                let wd = if !sched.fc_watchdog_armed {
-                    sched.fc_watchdog_armed = true;
-                    sched.fc_watchdog_gen = sched.fc_watchdog_gen.wrapping_add(1);
-                    Some(sched.fc_watchdog_gen)
-                } else {
-                    None
-                };
+                let wd = next_watchdog_gen(&mut sched);
                 if !sched.fc_updating {
                     sched.fc_updating = true;
                     (false, Some(fc), wd)

@@ -289,6 +289,7 @@ impl MeetingBackend for JitsiBackend {
         let reoffer_lock_jingle = Arc::clone(&reoffer_lock);
         let reoffer_lock_ctrl = Arc::clone(&reoffer_lock);
 
+        let events_tx_jingle = self.events_tx.clone();
         let jingle_task = tokio::spawn(async move {
             let _pump_keep = pump;
             let mut ice_disc_since: Option<std::time::Instant> = None;
@@ -371,7 +372,17 @@ impl MeetingBackend for JitsiBackend {
                                 &mut owner_map,
                             );
                         }
-                        *local_screen_slot.lock().await = None;
+                        let was_sharing_screen = local_screen_slot
+                            .lock()
+                            .await
+                            .take()
+                            .is_some_and(|(active, ..)| active);
+                        if was_sharing_screen {
+                            let self_nick = media_ctx.client.local_nick().await;
+                            let _ = events_tx_jingle.send(ConferenceEvent::ScreenShareStopped {
+                                presenter_id: self_nick,
+                            });
+                        }
                         if let Err(e) =
                             accept_jingle_offer(&media_ctx, &stripped_base, Some(false)).await
                         {
@@ -462,7 +473,17 @@ impl MeetingBackend for JitsiBackend {
                         let _ = media_ctx.colibri_task.lock().await.take();
                         let _ = media_ctx.active_peer.lock().await.take();
                         *base_offer.lock().await = None;
-                        *local_screen_slot.lock().await = None;
+                        let was_sharing_screen = local_screen_slot
+                            .lock()
+                            .await
+                            .take()
+                            .is_some_and(|(active, ..)| active);
+                        if was_sharing_screen {
+                            let self_nick = media_ctx.client.local_nick().await;
+                            let _ = events_tx_jingle.send(ConferenceEvent::ScreenShareStopped {
+                                presenter_id: self_nick,
+                            });
+                        }
                         {
                             let mut tracks = remote_tracks.lock().await;
                             for t in tracks.drain(..) {

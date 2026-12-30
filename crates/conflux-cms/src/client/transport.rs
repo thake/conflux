@@ -54,11 +54,12 @@ pub(super) async fn read_cms_text_limited(
     max_bytes: usize,
 ) -> Result<String> {
     let mut buf = Vec::with_capacity(4096);
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| CmsError::Http(format!("reading CMS response body failed: {e}")))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        CmsError::Http(format!(
+            "reading CMS response body failed: {}",
+            e.without_url()
+        ))
+    })? {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
             return Err(CmsError::Http(format!(
                 "CMS HTTP response exceeded {max_bytes}-byte safety limit"

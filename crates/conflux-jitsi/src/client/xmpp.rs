@@ -85,7 +85,7 @@ impl JitsiClient {
         let domain = cfg.domain.clone();
         let events_tx = self.events_tx.clone();
         let shared = Arc::clone(&self.shared);
-        let ws_tx_bg = ws_tx.clone();
+        let (ws_tx_bg, mut internal_rx) = mpsc::channel::<String>(64);
 
         // Send initial RFC 7395 XMPP stream open
         let open_frame = format!(
@@ -99,6 +99,7 @@ impl JitsiClient {
             let mut bound = false;
             let mut joined_muc = false;
             let mut connected_emitted = false;
+            let mut had_connected_once = false;
             let mut last_is_moderator: Option<bool> = None;
             let mut terminal_state_sent = false;
             let mut ping_iv = tokio::time::interval(std::time::Duration::from_secs(20));
@@ -126,7 +127,12 @@ impl JitsiClient {
                                 break;
                             }
                         }
-                        Some(outbound) = ws_rx.recv() => {
+                        Some(internal) = internal_rx.recv() => {
+                            if sink.send(Message::Text(internal.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(outbound) = ws_rx.recv(), if joined_muc => {
                             if sink.send(Message::Text(outbound.into())).await.is_err() {
                                 break;
                             }
@@ -603,6 +609,7 @@ impl JitsiClient {
                                         }
                                         if joined_muc && !connected_emitted {
                                             connected_emitted = true;
+                                            had_connected_once = true;
                                             last_is_moderator = Some(is_mod);
                                             let _ = events_tx
                                                 .send(JitsiEvent::StateChanged(JitsiState::Connected));
@@ -785,7 +792,7 @@ impl JitsiClient {
                 }
                 if !terminal_state_sent
                     && !leaving_bg.load(std::sync::atomic::Ordering::SeqCst)
-                    && connected_emitted
+                    && had_connected_once
                     && let Some((new_sink, new_stream)) = reconnect::reconnect_xmpp_ws(
                         &ws_with_room,
                         &domain,
@@ -795,6 +802,10 @@ impl JitsiClient {
                     )
                     .await
                 {
+                    // Drain stale queued client/internal stanzas so pre-reconnect commands never
+                    // fire onto the fresh unauthenticated XMPP stream.
+                    while ws_rx.try_recv().is_ok() {}
+                    while internal_rx.try_recv().is_ok() {}
                     sink = new_sink;
                     stream = new_stream;
                     authed = false;

@@ -79,6 +79,7 @@ struct PublishVideoParams {
 pub struct LiveKitSession {
     pub client: Arc<LiveKitClient>,
     pub join_info: LiveKitJoinInfo,
+    can_publish_live: AtomicBool,
     subscriber: Arc<Mutex<Option<WebRtcHandle>>>,
     subscriber_closed: Arc<AtomicBool>,
     sub_fwd_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -590,9 +591,11 @@ impl LiveKitSession {
         let (negotiated_codec_tx, _) = tokio::sync::watch::channel(VideoCodec::Vp8);
         let (negotiated_simulcast_tx, _) = tokio::sync::watch::channel(Vec::new());
         let outbound_pump = ResilientOutboundPump::spawn(None);
+        let initial_can_publish = join_info.can_publish;
         Ok(Self {
             client,
             join_info,
+            can_publish_live: AtomicBool::new(initial_can_publish),
             subscriber,
             subscriber_closed,
             sub_fwd_task,

@@ -111,13 +111,7 @@ pub fn build_ui(
             }
         });
         app.add_action(&quit_act);
-        if !loaded_settings
-            .shortcuts
-            .leave_meeting
-            .eq_ignore_ascii_case("Ctrl+Q")
-        {
-            app.set_accels_for_action("app.quit", &["<Primary>q"]);
-        }
+        settings_wiring::shortcuts::sync_quit_accelerator(app, &loaded_settings.shortcuts);
     }
 
     let header_bar = HeaderBar::new();
@@ -647,9 +641,10 @@ pub fn build_ui(
                                     );
                                 }
                                 Err(err) => {
+                                    let safe = conflux_common::redact_url_secrets(&err);
                                     crate::prejoin_view::set_join_status_error(
                                         &ctx.prejoin.join_status,
-                                        &format!("Probe failed: {err}"),
+                                        &format!("Probe failed: {safe}"),
                                     );
                                 }
                             }
@@ -728,16 +723,22 @@ pub fn build_ui(
                         video_summary,
                         effects_gpu,
                     } => {
+                        let summary = if conflux_media::is_hw_accel_enabled() {
+                            video_summary
+                        } else {
+                            "Disabled (Software CPU)".to_string()
+                        };
                         ctx.settings
                             .hw_accel_hint
-                            .set_text(&format!("GPU: {video_summary}"));
-                        let seg_lbl = match effects_gpu.as_deref() {
-                            Some(name) => {
-                                settings_wiring::segmentation_ui::format_gpu_status_label_from_adapter(
-                                    Some(name),
-                                )
-                            }
-                            None => settings_wiring::segmentation_ui::format_gpu_status_label_nonblocking(),
+                            .set_text(&format!("GPU: {summary}"));
+                        let seg_lbl = if !conflux_media::is_hw_accel_enabled() {
+                            settings_wiring::segmentation_ui::format_gpu_status_label_nonblocking()
+                        } else if let Some(name) = effects_gpu.as_deref() {
+                            settings_wiring::segmentation_ui::format_gpu_status_label_from_adapter(
+                                Some(name),
+                            )
+                        } else {
+                            settings_wiring::segmentation_ui::format_gpu_status_label_nonblocking()
                         };
                         ctx.settings.bg_adv.seg_gpu_status_lbl.set_text(&seg_lbl);
                     }
@@ -799,10 +800,11 @@ pub fn build_ui(
                             ctx.meeting.chat_buffer.set_text(&text);
                         }
                         let now_hhmm = jiff::Zoned::now().strftime("%H:%M").to_string();
+                        let safe = conflux_common::redact_url_secrets(&error);
                         append_chat_row_capped(
                             &ctx.meeting.chat_list,
                             &make_system_divider(
-                                &format!("Message failed to send: {error}"),
+                                &format!("Message failed to send: {safe}"),
                                 &now_hhmm,
                             ),
                             MAX_CHAT_ROWS,
@@ -836,13 +838,14 @@ pub fn build_ui(
                                 DockStyle::Normal,
                             );
                         }
-                        ctx.show_toast(&format!("Raise hand failed: {error}"), 4);
+                        let safe = conflux_common::redact_url_secrets(&error);
+                        ctx.show_toast(&format!("Raise hand failed: {safe}"), 4);
                     }
                     UiMsg::ActionErrorToast(msg) | UiMsg::ActionStatusToast(msg) => {
                         if ctx.stack.visible_child_name().as_deref() != Some("meeting") {
                             continue;
                         }
-                        ctx.show_toast(&msg, 4);
+                        ctx.show_toast(&conflux_common::redact_url_secrets(&msg), 4);
                     }
                     UiMsg::BreakoutBroadcastFailed { text, error } => {
                         if ctx.stack.visible_child_name().as_deref() != Some("meeting") {
@@ -857,7 +860,8 @@ pub fn build_ui(
                         {
                             ctx.meeting.breakout_broadcast_entry.set_text(&text);
                         }
-                        ctx.show_toast(&format!("Broadcast failed: {error}"), 4);
+                        let safe = conflux_common::redact_url_secrets(&error);
+                        ctx.show_toast(&format!("Broadcast failed: {safe}"), 4);
                     }
                     UiMsg::PollCreateFailed {
                         question,
@@ -892,7 +896,8 @@ pub fn build_ui(
                                 polls_composer::sync_poll_start_button_label(&ctx);
                             }
                         }
-                        ctx.show_toast(&format!("Failed to start poll: {error}"), 4);
+                        let safe = conflux_common::redact_url_secrets(&error);
+                        ctx.show_toast(&format!("Failed to start poll: {safe}"), 4);
                     }
                 }
             }

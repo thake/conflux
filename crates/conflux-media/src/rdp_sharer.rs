@@ -66,10 +66,19 @@ impl ScreenCaptureSource {
     }
 
     /// Starts capturing RGBA frames from X11 (`ximagesrc`) when Wayland portal ScreenCast is
-    /// unavailable (XFCE, MATE, Cinnamon, i3/X11).
-    pub fn new_x11(width: u16, height: u16) -> Result<(Self, mpsc::Receiver<RdpFrame>)> {
+    /// unavailable (XFCE, MATE, Cinnamon, i3/X11), optionally cropping to a single monitor
+    /// `(startx, starty, endx, endy)` so multi-monitor desktops never leak secondary screens.
+    pub fn new_x11(
+        width: u16,
+        height: u16,
+        crop: Option<(u32, u32, u32, u32)>,
+    ) -> Result<(Self, mpsc::Receiver<RdpFrame>)> {
+        let crop_props = match crop {
+            Some((sx, sy, ex, ey)) => format!("startx={sx} starty={sy} endx={ex} endy={ey} "),
+            None => String::new(),
+        };
         let launch = format!(
-            "ximagesrc use-damage=true show-pointer=true do-timestamp=true \
+            "ximagesrc use-damage=true show-pointer=true do-timestamp=true {crop_props}\
              ! videorate drop-only=true ! video/x-raw,framerate=10/1 \
              ! videoconvert ! videoscale add-borders=true \
              ! video/x-raw,format=RGBA,width={width},height={height} \

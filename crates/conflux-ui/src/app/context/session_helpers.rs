@@ -1,6 +1,37 @@
 use super::*;
 
 impl AppContext {
+    /// Programmatically syncs the View menu layout radio button without persisting
+    /// `settings.default_layout` or closing unrelated popovers.
+    pub(crate) fn sync_layout_radio(&self, mode: LayoutMode) {
+        self.programmatic_layout.set(true);
+        match mode {
+            LayoutMode::Gallery => self.header.gallery_mode_btn.set_active(true),
+            LayoutMode::Speaker => self.header.speaker_mode_btn.set_active(true),
+            LayoutMode::TopStrip => self.header.top_strip_btn.set_active(true),
+            LayoutMode::StripLeft => self.header.strip_left_btn.set_active(true),
+            LayoutMode::SideBySide => self.header.side_by_side_btn.set_active(true),
+            LayoutMode::Focus => self.header.focus_mode_btn.set_active(true),
+        }
+        self.programmatic_layout.set(false);
+    }
+
+    pub(crate) fn sync_lobby_guest_badge(&self) {
+        let m = self.media.borrow();
+        let lobby_count = m
+            .participant_meta
+            .values()
+            .filter(|(_, _, in_lobby)| *in_lobby)
+            .count();
+        crate::ui_helpers::sync_lobby_guest_badge(
+            &self.meeting.people_dock_btn,
+            &self.meeting.more_btn,
+            self.can_moderate.get(),
+            lobby_count,
+            m.has_unread_poll,
+        );
+    }
+
     /// Single source of truth for Breakouts sidebar phase visibility (Setup vs. Active Rooms)
     /// and protocol-specific moderator controls (duration, free-join, extend, broadcast).
     pub(crate) fn sync_breakout_phase_visibility(&self) {

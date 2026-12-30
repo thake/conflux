@@ -15,6 +15,7 @@ use std::rc::Rc;
 /// can keep watching active speakers and toggle mic/cam/chat/stop.
 pub(crate) struct PresenterWindow {
     window: Window,
+    title_lbl: Label,
     stage_container: glib::WeakRef<GtkBox>,
     mode_btn: Button,
     full_window_btn: Button,
@@ -287,6 +288,7 @@ impl PresenterWindow {
 
         let pw = Rc::new(Self {
             window,
+            title_lbl,
             stage_container: stage_container.downgrade(),
             mode_btn,
             full_window_btn,
@@ -508,6 +510,11 @@ impl PresenterWindow {
 
     pub(crate) fn set_video_visible(&self, visible: bool) {
         self.cam_btn.set_visible(visible);
+    }
+
+    pub(crate) fn set_status_notice(&self, text: &str) {
+        self.title_lbl.set_tooltip_text(Some(text));
+        self.window.set_title(Some(text));
     }
 
     pub(crate) fn is_visible(&self) -> bool {

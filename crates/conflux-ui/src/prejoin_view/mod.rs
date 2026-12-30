@@ -320,11 +320,11 @@ impl PreJoinView {
             .width_request(340)
             .build();
         let recent_btn = MenuButton::builder()
-            .icon_name("document-open-recent-symbolic")
             .popover(&recent_popover)
             .tooltip_text(tr("prejoin.recent_meetings"))
             .visible(!loaded_settings.recent_meetings.is_empty())
             .build();
+        crate::icons::set_menu_button_portable_icon(&recent_btn, "document-open-recent-symbolic");
         refresh_recent_meetings_popover(
             &recent_box,
             &recent_btn,
