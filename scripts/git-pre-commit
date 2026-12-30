@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Fast local pre-commit hook (<2 s) installed via `make install-hooks`.
+# Enforces privacy/no-recorder policy, file-size cap, architectural boundaries, and rustfmt.
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+python3 scripts/privacy_scan.py
+python3 scripts/check_file_sizes.py
+python3 scripts/check_boundaries.py
+cargo fmt --all -- --check

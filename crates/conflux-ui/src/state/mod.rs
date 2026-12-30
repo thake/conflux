@@ -34,6 +34,7 @@ pub(crate) enum UiMsg {
     Conference(conflux_core::ConferenceEvent),
     CapabilitiesUpdated(conflux_core::Capabilities),
     ProtocolBadge(String),
+    #[allow(dead_code)]
     MediaStatus(String),
     DevicesInitialized(conflux_media::DeviceSnapshot),
     DevicesChanged(conflux_media::DeviceSnapshot),

@@ -13,10 +13,17 @@ default:
 size-check:
     python3 scripts/check_file_sizes.py
 
-# Formatting, file-size ratchet, strict workspace Clippy, and protocol feature-flag isolation checks
-check: size-check
+# Static architectural boundary guard (protocol isolation, pure crates, portable icons)
+boundary-check:
+    python3 scripts/check_boundaries.py
+
+# Fast inner-loop static checks (~15 s): size, boundaries, privacy, rustfmt, workspace Clippy
+check-fast: size-check boundary-check privacy-scan
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings
+
+# Full static verification: check-fast + all 19 standalone & single-protocol isolation checks
+check: check-fast
     cargo check -p conflux-core --all-targets
     cargo check -p conflux-sfb --all-targets
     cargo check -p conflux-bbb --all-targets
@@ -24,18 +31,18 @@ check: size-check
     cargo check -p conflux-cms --all-targets
     cargo check -p conflux-jitsi --all-targets
     cargo check -p conflux-matrix --all-targets
-    cargo check -p conflux-cli --no-default-features --features protocol-sfb
-    cargo check -p conflux-cli --no-default-features --features protocol-bbb
-    cargo check -p conflux-cli --no-default-features --features protocol-livekit
-    cargo check -p conflux-cli --no-default-features --features protocol-cms
-    cargo check -p conflux-cli --no-default-features --features protocol-jitsi
-    cargo check -p conflux-cli --no-default-features --features protocol-matrix
-    cargo check -p conflux-ui --no-default-features --features protocol-sfb
-    cargo check -p conflux-ui --no-default-features --features protocol-bbb
-    cargo check -p conflux-ui --no-default-features --features protocol-livekit
-    cargo check -p conflux-ui --no-default-features --features protocol-cms
-    cargo check -p conflux-ui --no-default-features --features protocol-jitsi
-    cargo check -p conflux-ui --no-default-features --features protocol-matrix
+    RUSTFLAGS="-D warnings" cargo check -p conflux-cli --no-default-features --features protocol-sfb
+    RUSTFLAGS="-D warnings" cargo check -p conflux-cli --no-default-features --features protocol-bbb
+    RUSTFLAGS="-D warnings" cargo check -p conflux-cli --no-default-features --features protocol-livekit
+    RUSTFLAGS="-D warnings" cargo check -p conflux-cli --no-default-features --features protocol-cms
+    RUSTFLAGS="-D warnings" cargo check -p conflux-cli --no-default-features --features protocol-jitsi
+    RUSTFLAGS="-D warnings" cargo check -p conflux-cli --no-default-features --features protocol-matrix
+    RUSTFLAGS="-D warnings" cargo check -p conflux-ui --no-default-features --features protocol-sfb
+    RUSTFLAGS="-D warnings" cargo check -p conflux-ui --no-default-features --features protocol-bbb
+    RUSTFLAGS="-D warnings" cargo check -p conflux-ui --no-default-features --features protocol-livekit
+    RUSTFLAGS="-D warnings" cargo check -p conflux-ui --no-default-features --features protocol-cms
+    RUSTFLAGS="-D warnings" cargo check -p conflux-ui --no-default-features --features protocol-jitsi
+    RUSTFLAGS="-D warnings" cargo check -p conflux-ui --no-default-features --features protocol-matrix
 
 # Auto-format all crates
 fmt:
@@ -73,10 +80,13 @@ test-core:
 test-ux filter="":
     CONFLUX_UX_FILTER={{filter}} cargo test -p conflux-ui --test ui_e2e headless_gtk4_ui_ux_regression_suite
 
-# Full headless GTK4 UI E2E, AT-SPI smoke, and 19 UI snapshots
-test-ui:
+# Fast GTK4 UI verification (~10 s): lib unit tests + AT-SPI accessibility smoke
+test-ui-fast:
     cargo test -p conflux-ui --lib
     cargo test -p conflux-ui --test atspi_smoke
+
+# Full headless GTK4 UI E2E, AT-SPI smoke, and 21 UI snapshots
+test-ui: test-ui-fast
     cargo test -p conflux-ui --test ui_e2e -- --test-threads=1
     cargo test -p conflux-ui --test ui_snapshots -- --test-threads=1
 
@@ -127,6 +137,11 @@ install-release:
     cp "{{CARGO_TARGET_DIR}}/release/conflux-cli" "{{BINDIR}}/conflux-cli.new"
     mv -f "{{BINDIR}}/conflux-cli.new" "{{BINDIR}}/conflux-cli"
     ls -lh "{{BINDIR}}/conflux" "{{BINDIR}}/conflux-cli"
+
+# Install fast local Git pre-commit hook (privacy, size, boundaries, rustfmt)
+install-hooks:
+    ln -sf "../../scripts/git-pre-commit" .git/hooks/pre-commit
+    echo "Installed .git/hooks/pre-commit -> scripts/git-pre-commit"
 
 # Scan repository files for forbidden local-recorder symbols, accidental secrets, and optional external blocklist
 privacy-scan:

@@ -11,17 +11,22 @@ PROTO ?= bbb4
 PROFILE_SECS ?= 10
 MATRIX_PROFILE ?= all
 
-.PHONY: help check size-check fmt test-fast test-parity test-core test-ux test-ui test-all test-matrix fuzz-smoke verify-live profile-live install install-ui install-release privacy-scan
+.PHONY: help check check-fast size-check boundary-check fmt test-fast test-parity test-core test-ux test-ui test-ui-fast test-all test-matrix fuzz-smoke verify-live profile-live install install-ui install-release install-hooks privacy-scan
 
 help:
-	@echo "Targets: check, size-check, fmt, test-fast, test-parity, test-core, test-ux [FILTER=R22.3], test-ui, test-all, test-matrix [MATRIX_PROFILE=all|sway|kwin|x11-hicolor|minimal-nogpu-vp8], fuzz-smoke, verify-live [PROTO=bbb3|bbb4|jitsi|matrix|livekit], profile-live [PROFILE_SECS=10], install, install-ui, install-release, privacy-scan"
+	@echo "Targets: check, check-fast, size-check, boundary-check, fmt, test-fast, test-parity, test-core, test-ux [FILTER=R22.3], test-ui, test-ui-fast, test-all, test-matrix [MATRIX_PROFILE=all|sway|kwin|x11-hicolor|minimal-nogpu-vp8], fuzz-smoke, verify-live [PROTO=bbb3|bbb4|jitsi|matrix|livekit], profile-live [PROFILE_SECS=10], install, install-ui, install-release, install-hooks, privacy-scan"
 
 size-check:
 	python3 scripts/check_file_sizes.py
 
-check: size-check
+boundary-check:
+	python3 scripts/check_boundaries.py
+
+check-fast: size-check boundary-check privacy-scan
 	cargo fmt --all -- --check
 	cargo clippy --workspace --all-targets -- -D warnings
+
+check: check-fast
 	cargo check -p conflux-core --all-targets
 	cargo check -p conflux-sfb --all-targets
 	cargo check -p conflux-bbb --all-targets
@@ -29,18 +34,18 @@ check: size-check
 	cargo check -p conflux-cms --all-targets
 	cargo check -p conflux-jitsi --all-targets
 	cargo check -p conflux-matrix --all-targets
-	cargo check -p conflux-cli --no-default-features --features protocol-sfb
-	cargo check -p conflux-cli --no-default-features --features protocol-bbb
-	cargo check -p conflux-cli --no-default-features --features protocol-livekit
-	cargo check -p conflux-cli --no-default-features --features protocol-cms
-	cargo check -p conflux-cli --no-default-features --features protocol-jitsi
-	cargo check -p conflux-cli --no-default-features --features protocol-matrix
-	cargo check -p conflux-ui --no-default-features --features protocol-sfb
-	cargo check -p conflux-ui --no-default-features --features protocol-bbb
-	cargo check -p conflux-ui --no-default-features --features protocol-livekit
-	cargo check -p conflux-ui --no-default-features --features protocol-cms
-	cargo check -p conflux-ui --no-default-features --features protocol-jitsi
-	cargo check -p conflux-ui --no-default-features --features protocol-matrix
+	RUSTFLAGS="-D warnings" cargo check -p conflux-cli --no-default-features --features protocol-sfb
+	RUSTFLAGS="-D warnings" cargo check -p conflux-cli --no-default-features --features protocol-bbb
+	RUSTFLAGS="-D warnings" cargo check -p conflux-cli --no-default-features --features protocol-livekit
+	RUSTFLAGS="-D warnings" cargo check -p conflux-cli --no-default-features --features protocol-cms
+	RUSTFLAGS="-D warnings" cargo check -p conflux-cli --no-default-features --features protocol-jitsi
+	RUSTFLAGS="-D warnings" cargo check -p conflux-cli --no-default-features --features protocol-matrix
+	RUSTFLAGS="-D warnings" cargo check -p conflux-ui --no-default-features --features protocol-sfb
+	RUSTFLAGS="-D warnings" cargo check -p conflux-ui --no-default-features --features protocol-bbb
+	RUSTFLAGS="-D warnings" cargo check -p conflux-ui --no-default-features --features protocol-livekit
+	RUSTFLAGS="-D warnings" cargo check -p conflux-ui --no-default-features --features protocol-cms
+	RUSTFLAGS="-D warnings" cargo check -p conflux-ui --no-default-features --features protocol-jitsi
+	RUSTFLAGS="-D warnings" cargo check -p conflux-ui --no-default-features --features protocol-matrix
 
 fmt:
 	cargo fmt --all
@@ -73,9 +78,11 @@ test-core:
 test-ux:
 	CONFLUX_UX_FILTER="$(FILTER)" cargo test -p conflux-ui --test ui_e2e headless_gtk4_ui_ux_regression_suite
 
-test-ui:
+test-ui-fast:
 	cargo test -p conflux-ui --lib
 	cargo test -p conflux-ui --test atspi_smoke
+
+test-ui: test-ui-fast
 	cargo test -p conflux-ui --test ui_e2e -- --test-threads=1
 	cargo test -p conflux-ui --test ui_snapshots -- --test-threads=1
 
@@ -119,6 +126,10 @@ install-release:
 	cp "$(CARGO_TARGET_DIR)/release/conflux-cli" "$(BINDIR)/conflux-cli.new"
 	mv -f "$(BINDIR)/conflux-cli.new" "$(BINDIR)/conflux-cli"
 	ls -lh "$(BINDIR)/conflux" "$(BINDIR)/conflux-cli"
+
+install-hooks:
+	ln -sf "../../scripts/git-pre-commit" .git/hooks/pre-commit
+	@echo "Installed .git/hooks/pre-commit -> scripts/git-pre-commit"
 
 privacy-scan:
 	python3 scripts/privacy_scan.py

@@ -81,7 +81,7 @@ The workspace dependency DAG is inverted so **composition roots depend downward 
   2. Run that test and confirm it fails for the expected reason before changing production code.
   3. Implement the fix and confirm the new test + full verification gate pass.
 - **Default grilling before non-trivial new features:** Before implementing a new user-facing feature (new UX flow, layout mode, shortcut, notification/default behavior change, or multi-monitor behavior), ask 2–4 concise, targeted clarifying questions up front (defaults, edge cases, protocol/DE differences) via `ask_question` before writing code — unless the user explicitly asks to decide autonomously or runs a self-contained `/goal` loop.
-- **Fast iteration, full gate before commit:** During active iteration, use `make check` + targeted single-crate tests or `make test-ux FILTER=...` for ~20–40 s feedback; before committing any round or milestone, always run the full verification suite (`make check`, `make privacy-scan`, `make test-core`, and `make test-ui`).
+- **Fast iteration, full gate before commit:** During active iteration, use `make check-fast` + targeted single-crate tests or `make test-ux FILTER=...` for ~15–30 s feedback; before committing any round or milestone, always run the full verification suite (`make check`, `make test-core`, and `make test-ui`).
 
 ## Canonical Commands
 
@@ -89,16 +89,20 @@ Use `make <target>` (or `just <target>` if `just` is installed). Default `CARGO_
 
 | Command | Purpose |
 |---|---|
-| `make check` | `size-check`, `cargo fmt --check`, `clippy --workspace --all-targets -- -D warnings`, all 7 standalone crate checks + `conflux-cli` & `conflux-ui` single-protocol feature-flag isolation checks |
+| `make check-fast` | Fast inner-loop static checks (~15 s): `size-check`, `boundary-check`, `privacy-scan`, `fmt --check`, `clippy --workspace --all-targets -- -D warnings` |
+| `make check` | `check-fast` + all 7 standalone crate checks + all 12 warning-free `conflux-cli` & `conflux-ui` single-protocol feature-flag isolation checks (`RUSTFLAGS="-D warnings"`) |
 | `make size-check` | Enforce 950-LOC cap for new Rust files + one-way legacy size ratchet (`scripts/check_file_sizes.py`) |
+| `make boundary-check` | Sub-second static architectural boundary guard (`scripts/check_boundaries.py`: zero UI/CLI protocol leaks, pure crates, portable icons) |
 | `make test-fast` | Fast pure-Rust unit tests (`conflux-ui --lib` + pure `default-members`: `common`, `rtc`, `core`, and all 6 protocol crates + adapters) |
 | `make test-parity` | Wire-parity & anti-leak unit tests across `conflux-{common,rtc,bbb,jitsi,livekit,matrix,cms,sfb}` |
 | `make test-core` | `conflux-core` + all 6 protocol crate adapters (`--lib`) + `conflux-cli --test resilience_faults` (`--test-threads=2`) |
 | `make test-ux FILTER=R22.3` | Run a single filtered UX regression case (or all if `FILTER` omitted) |
-| `make test-ui` | Full headless GTK4 `ui_e2e` + `atspi_smoke` + `ui_snapshots` (`--test-threads=1`) |
+| `make test-ui-fast` | Fast headless GTK4 check (~10 s): `conflux-ui --lib` + `atspi_smoke` |
+| `make test-ui` | Full headless GTK4 `test-ui-fast` + `ui_e2e` + `ui_snapshots` (`--test-threads=1`) |
 | `make test-matrix` | Run Tier 1 headless Docker DE/display/audio/no-GPU matrix (`sway\|kwin\|x11-hicolor\|minimal-nogpu-vp8`) |
 | `make verify-live PROTO=bbb4` | Start local Docker stack (`bbb3\|bbb4\|jitsi\|matrix\|livekit`), run live E2E, auto-teardown |
 | `make profile-live PROFILE_SECS=10` | Sample per-thread delta CPU%, RSS, FDs, GPU env, and redacted logs from a live `conflux` process |
 | `make test-all` | Full CI-equivalent check + workspace test suite |
 | `make install` | Release build + atomic install to `~/.local/bin/conflux` |
+| `make install-hooks` | Install opt-in `<2 s` local Git `pre-commit` hook (`privacy`, `size`, `boundaries`, `fmt`) |
 | `make privacy-scan` | Scan working tree diff for forbidden CMS domains/secrets or local recorders |

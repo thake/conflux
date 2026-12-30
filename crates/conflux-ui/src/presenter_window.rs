@@ -487,16 +487,19 @@ impl PresenterWindow {
     }
 
     #[cfg(any(debug_assertions, feature = "test-harness"))]
+    #[allow(dead_code)]
     pub(crate) fn chat_btn(&self) -> &Button {
         &self.chat_btn
     }
 
     #[cfg(any(debug_assertions, feature = "test-harness"))]
+    #[allow(dead_code)]
     pub(crate) fn next_page_btn(&self) -> &Button {
         &self.next_page_btn
     }
 
     #[cfg(any(debug_assertions, feature = "test-harness"))]
+    #[allow(dead_code)]
     pub(crate) fn page_label_text(&self) -> String {
         self.page_lbl.text().to_string()
     }
@@ -529,6 +532,7 @@ impl PresenterWindow {
     }
 
     #[cfg(any(debug_assertions, feature = "test-harness"))]
+    #[allow(dead_code)]
     pub(crate) fn tiles_box(&self) -> &GtkBox {
         &self.tiles_box
     }
@@ -538,6 +542,7 @@ impl PresenterWindow {
     }
 
     #[cfg(any(debug_assertions, feature = "test-harness"))]
+    #[allow(dead_code)]
     pub(crate) fn status_notice_state(&self) -> (Option<String>, Option<String>) {
         (
             self.window.title().map(Into::into),

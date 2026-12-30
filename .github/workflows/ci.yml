@@ -65,6 +65,9 @@ jobs:
       - name: Static Analysis — File Size Ratchet
         run: python3 scripts/check_file_sizes.py
 
+      - name: Static Analysis — Architectural Boundary Guard
+        run: python3 scripts/check_boundaries.py
+
       - name: Static Analysis — Formatting (rustfmt)
         run: cargo fmt --all -- --check
 
@@ -83,18 +86,18 @@ jobs:
           cargo check --locked -p conflux-cms --all-targets
           cargo check --locked -p conflux-jitsi --all-targets
           cargo check --locked -p conflux-matrix --all-targets
-          cargo check --locked -p conflux-cli --no-default-features --features protocol-sfb
-          cargo check --locked -p conflux-cli --no-default-features --features protocol-bbb
-          cargo check --locked -p conflux-cli --no-default-features --features protocol-livekit
-          cargo check --locked -p conflux-cli --no-default-features --features protocol-cms
-          cargo check --locked -p conflux-cli --no-default-features --features protocol-jitsi
-          cargo check --locked -p conflux-cli --no-default-features --features protocol-matrix
-          cargo check --locked -p conflux-ui --no-default-features --features protocol-sfb
-          cargo check --locked -p conflux-ui --no-default-features --features protocol-bbb
-          cargo check --locked -p conflux-ui --no-default-features --features protocol-livekit
-          cargo check --locked -p conflux-ui --no-default-features --features protocol-cms
-          cargo check --locked -p conflux-ui --no-default-features --features protocol-jitsi
-          cargo check --locked -p conflux-ui --no-default-features --features protocol-matrix
+          RUSTFLAGS="-D warnings" cargo check --locked -p conflux-cli --no-default-features --features protocol-sfb
+          RUSTFLAGS="-D warnings" cargo check --locked -p conflux-cli --no-default-features --features protocol-bbb
+          RUSTFLAGS="-D warnings" cargo check --locked -p conflux-cli --no-default-features --features protocol-livekit
+          RUSTFLAGS="-D warnings" cargo check --locked -p conflux-cli --no-default-features --features protocol-cms
+          RUSTFLAGS="-D warnings" cargo check --locked -p conflux-cli --no-default-features --features protocol-jitsi
+          RUSTFLAGS="-D warnings" cargo check --locked -p conflux-cli --no-default-features --features protocol-matrix
+          RUSTFLAGS="-D warnings" cargo check --locked -p conflux-ui --no-default-features --features protocol-sfb
+          RUSTFLAGS="-D warnings" cargo check --locked -p conflux-ui --no-default-features --features protocol-bbb
+          RUSTFLAGS="-D warnings" cargo check --locked -p conflux-ui --no-default-features --features protocol-livekit
+          RUSTFLAGS="-D warnings" cargo check --locked -p conflux-ui --no-default-features --features protocol-cms
+          RUSTFLAGS="-D warnings" cargo check --locked -p conflux-ui --no-default-features --features protocol-jitsi
+          RUSTFLAGS="-D warnings" cargo check --locked -p conflux-ui --no-default-features --features protocol-matrix
 
       - name: Run full workspace test suite (headless Xvfb + AT-SPI2 for GTK4)
         env:
