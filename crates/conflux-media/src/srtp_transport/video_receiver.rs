@@ -251,6 +251,13 @@ impl SrtpVideoReceiver {
             });
         }
 
+        if is_hardware_decoder && let Err(e) = dec.set_state(gst::State::Ready) {
+            let _ = pipeline.set_state(gst::State::Null);
+            return Err(MediaError::StateChange(format!(
+                "HW decoder {decoder_name} Ready failed: {e}"
+            )));
+        }
+
         info!(decoder = %dec_label, "Configured SDES-SRTP H.264 video receiver");
 
         Ok(Self {

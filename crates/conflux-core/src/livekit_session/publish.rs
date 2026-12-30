@@ -49,26 +49,35 @@ impl LiveKitSession {
             .await
             .map_err(|e| CoreError::Media(e.to_string()))?;
 
-        let (hw_auto_codec, av1_ok, hw_multi_session) = tokio::task::spawn_blocking(|| {
-            let caps = conflux_media::probe_capabilities();
-            let hw_enc = caps
-                .h264_enc
-                .as_deref()
-                .or(caps.vp8_enc.as_deref())
-                .or(caps.vp9_enc.as_deref())
-                .or(caps.av1_enc.as_deref());
-            // V4L2-M2M ARM64 hardware encoders often cap at 1–2 concurrent sessions; keep CPU
-            // scaling for those while allowing full 3-layer simulcast on multi-session VA/NVENC/QSV.
-            let multi =
-                conflux_media::is_hw_accel_enabled() && hw_enc.is_some_and(|n| !n.contains("v4l2"));
+        let (hw_auto_codec, av1_enc_ok, caps_snap) = tokio::task::spawn_blocking(|| {
             (
                 conflux_media::preferred_auto_video_codec(),
-                conflux_media::has_av1_support(),
-                multi,
+                conflux_media::has_av1_encode_support(),
+                conflux_media::probe_capabilities().clone(),
             )
         })
         .await
-        .unwrap_or((conflux_media::VideoCodec::Vp8, false, false));
+        .unwrap_or((
+            conflux_media::VideoCodec::Vp8,
+            false,
+            conflux_media::HwAccelCapabilities::default(),
+        ));
+        let (sim_policy, sim_codec_name) = conflux_media::livekit_simulcast_codec_plan(
+            conflux_media::effective_video_codec_policy_override(),
+            hw_auto_codec,
+            av1_enc_ok,
+        );
+        // Check hardware encoder availability for the ACTUAL planned outbound codec (not any
+        // arbitrary GPU encoder): e.g. NVIDIA/AMD have H.264 HW but no VP8 HW, so selecting
+        // VP8/VP9 on a 2–4 core CPU-only codec path must adapt layers for CPU encoding.
+        let planned_hw_enc = match sim_codec_name {
+            "h264" => caps_snap.h264_enc.as_deref(),
+            "vp9" => caps_snap.vp9_enc.as_deref(),
+            "av1" => caps_snap.av1_enc.as_deref(),
+            _ => caps_snap.vp8_enc.as_deref(),
+        };
+        let hw_multi_session = conflux_media::is_hw_accel_enabled()
+            && planned_hw_enc.is_some_and(|n| !n.contains("v4l2"));
 
         let want_simulcast = video_source == LiveKitTrackSource::Camera
             && !conflux_media::is_simulcast_env_disabled();
@@ -101,11 +110,6 @@ impl LiveKitSession {
             Vec::new()
         };
         let simulcast_rids: Vec<String> = lk_sim_layers.iter().map(|l| l.rid.clone()).collect();
-        let (sim_policy, sim_codec_name) = conflux_media::livekit_simulcast_codec_plan(
-            conflux_media::effective_video_codec_policy_override(),
-            hw_auto_codec,
-            av1_ok,
-        );
 
         let video_track = self
             .client

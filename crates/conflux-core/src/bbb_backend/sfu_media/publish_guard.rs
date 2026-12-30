@@ -82,10 +82,17 @@ pub(super) async fn resolve_bbb_stun_urls(urls: &[String]) -> Vec<SocketAddr> {
     let mut out = Vec::new();
     for raw in urls {
         let trimmed = raw.trim();
-        let rest = trimmed
-            .strip_prefix("stuns:")
-            .or_else(|| trimmed.strip_prefix("stun:"))
-            .unwrap_or(trimmed);
+        let lower_prefix = trimmed.get(..6).map(str::to_ascii_lowercase);
+        let rest = if lower_prefix.as_deref() == Some("stuns:") {
+            &trimmed[6..]
+        } else if trimmed
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("stun:"))
+        {
+            &trimmed[5..]
+        } else {
+            trimmed
+        };
         let rest = rest.strip_prefix("//").unwrap_or(rest);
         let host_port = rest.split(['?', '/']).next().unwrap_or("");
         let (host, port) = if let Some(after_lb) = host_port.strip_prefix('[') {
@@ -98,7 +105,8 @@ pub(super) async fn resolve_bbb_stun_urls(urls: &[String]) -> Vec<SocketAddr> {
             } else {
                 continue;
             }
-        } else if let Some((h, p_str)) = host_port.rsplit_once(':')
+        } else if host_port.matches(':').count() == 1
+            && let Some((h, p_str)) = host_port.rsplit_once(':')
             && let Ok(p) = p_str.parse::<u16>()
         {
             (h, p)

@@ -272,10 +272,10 @@ async fn sfb_both_oauth_and_webticket_failure_returns_combined_error_and_resets_
 
 #[tokio::test]
 async fn sfb_transport_error_on_oauth_skips_webticket_fallback_and_resets_state() {
-    // Bind and immediately drop a port so connecting to UCWA fails with TCP connection refused.
+    // Keep `dead_listener` bound until after `spy_listener` and `launcher_listener` are bound so
+    // the OS kernel can never immediately reuse `dead_port` for either test listener!
     let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dead_port = dead_listener.local_addr().unwrap().port();
-    drop(dead_listener);
 
     // Launcher points `ucwa-public-url` to the dead port and `ucwa-url` to a spy listener.
     let spy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -291,6 +291,7 @@ async fn sfb_transport_error_on_oauth_skips_webticket_fallback_and_resets_state(
 
     let launcher_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let launcher_port = launcher_listener.local_addr().unwrap().port();
+    drop(dead_listener);
     let launcher_srv = tokio::spawn(async move {
         if let Ok((mut s, _)) = launcher_listener.accept().await {
             let mut b = [0u8; 2048];

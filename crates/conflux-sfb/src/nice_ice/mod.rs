@@ -366,7 +366,12 @@ impl NiceIceSession {
                 if first_relay_target.is_none() {
                     first_relay_target = Some((r.host_name.clone(), port));
                 }
-                if let Ok(addrs) = tokio::net::lookup_host((r.host_name.as_str(), port)).await {
+                if let Ok(Ok(addrs)) = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    tokio::net::lookup_host((r.host_name.as_str(), port)),
+                )
+                .await
+                {
                     let addrs: Vec<SocketAddr> = addrs.collect();
                     let chosen_v4 = addrs.iter().copied().find(SocketAddr::is_ipv4);
                     let chosen_v6 = addrs.iter().copied().find(SocketAddr::is_ipv6);

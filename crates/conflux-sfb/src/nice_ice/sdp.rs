@@ -383,9 +383,17 @@ impl NiceIceSession {
                 foundation += 1;
             }
         }
+        let mut relay_foundations: Vec<String> = Vec::new();
         for (comp, prio, ip, port, raddr, rport) in &udp_relays {
+            let rf = match relay_foundations.iter().position(|existing| existing == ip) {
+                Some(idx) => 2 + idx,
+                None => {
+                    relay_foundations.push(ip.clone());
+                    2 + relay_foundations.len() - 1
+                }
+            };
             cand_lines.push(format!(
-                "a=candidate:2 {comp} UDP {prio} {ip} {port} typ relay raddr {raddr} rport {rport}"
+                "a=candidate:{rf} {comp} UDP {prio} {ip} {port} typ relay raddr {raddr} rport {rport}"
             ));
         }
 

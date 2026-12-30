@@ -9,7 +9,9 @@ use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, S
 use std::os::fd::{AsRawFd, OwnedFd};
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
-use tracing::{info, warn};
+use tracing::info;
+#[cfg(target_os = "linux")]
+use tracing::warn;
 
 /// Active desktop screen-capture session.
 ///

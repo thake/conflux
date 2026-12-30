@@ -391,8 +391,16 @@ pub fn make_camera_source(device: Option<&str>) -> Result<gst::Element> {
             }
             return make_v4l2_camera_source(None);
         }
-        // Prefer v4l2src on Linux when no specific PipeWire target-object is chosen:
-        // untargeted pipewiresrc can bind to a non-camera node or reject scaled RGBA caps (-22).
+        // When no explicit camera is configured, resolve the first non-IR camera discovered by
+        // GStreamer DeviceMonitor (handling IR-first `/dev/video0` laptops and Intel IPU6 /
+        // Raspberry Pi 5 `libcamera` PipeWire cameras) before falling back to untargeted v4l2src.
+        if let Some(first_target) = crate::devices::list_cameras()
+            .into_iter()
+            .find_map(|c| c.target_object)
+            && let Ok(el) = make_camera_source(Some(&first_target))
+        {
+            return Ok(el);
+        }
         make_v4l2_camera_source(None)
             .or_else(|_| {
                 gst::ElementFactory::make("pipewiresrc")
@@ -499,6 +507,8 @@ fn make_v4l2_camera_source(device: Option<&str>) -> Result<gst::Element> {
         };
         let mut raw_fast_hd = false;
         let mut jpeg_fast_hd = false;
+        let mut has_any_raw = false;
+        let mut has_any_jpeg = false;
         let has_fast_fps = |s: &gst::StructureRef| -> bool {
             if let Ok(f) = s.get::<gst::Fraction>("framerate") {
                 return f.numer() * 10 >= f.denom().max(1) * 240;
@@ -527,12 +537,22 @@ fn make_v4l2_camera_source(device: Option<&str>) -> Result<gst::Element> {
         };
         for s in caps.iter() {
             match s.name().as_str() {
-                "video/x-raw" if is_hd_width(s) && has_fast_fps(s) => raw_fast_hd = true,
-                "image/jpeg" if is_hd_width(s) && has_fast_fps(s) => jpeg_fast_hd = true,
+                "video/x-raw" => {
+                    has_any_raw = true;
+                    if is_hd_width(s) && has_fast_fps(s) {
+                        raw_fast_hd = true;
+                    }
+                }
+                "image/jpeg" => {
+                    has_any_jpeg = true;
+                    if is_hd_width(s) && has_fast_fps(s) {
+                        jpeg_fast_hd = true;
+                    }
+                }
                 _ => {}
             }
         }
-        !raw_fast_hd && jpeg_fast_hd
+        (!raw_fast_hd && jpeg_fast_hd) || (!has_any_raw && has_any_jpeg)
     })();
 
     if !need_mjpeg {

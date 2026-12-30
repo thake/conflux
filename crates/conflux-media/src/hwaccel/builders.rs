@@ -85,6 +85,26 @@ pub(super) fn has_prop(elem: &gst::Element, name: &str) -> bool {
     elem.find_property(name).is_some()
 }
 
+/// Non-panicking replacement for `elem.set_property_from_str(prop, val)` so driver-dynamic
+/// VA-API/NVENC `GEnum` properties (e.g. `rate-control=cbr` on drivers exposing only `cqp`/`vbr`,
+/// or deprecated NVENC `preset=low-latency-hq` on SDK 11+) never panic and poison `OnceLock`.
+pub(super) fn try_set_property_from_str(elem: &gst::Element, prop: &str, val_str: &str) -> bool {
+    let Some(pspec) = elem.find_property(prop) else {
+        return false;
+    };
+    let Ok(val) = gst::glib::Value::deserialize(val_str, pspec.value_type()) else {
+        debug!(
+            element = %elem.name(),
+            prop,
+            val_str,
+            "Skipping unsupported GStreamer enum/string property value"
+        );
+        return false;
+    };
+    elem.set_property_from_value(prop, &val);
+    true
+}
+
 /// Applies content- and resolution-aware software libvpx tuning matching Chromium/libwebrtc
 /// (`libvpx_vp8_encoder.cc`) and GStreamer real-time WebRTC best practices, without affecting
 /// hardware encoders or non-VPX codecs.
@@ -127,18 +147,12 @@ pub fn tune_vpx_encoder(built: &BuiltVideoEncoder, is_screenshare: bool, height:
     if has_prop(&built.element, "threads") {
         built.element.set_property("threads", threads);
     }
-    if has_prop(&built.element, "token-partitions") {
-        built
-            .element
-            .set_property_from_str("token-partitions", token_partitions);
-    }
+    try_set_property_from_str(&built.element, "token-partitions", token_partitions);
     if built.element_name == "vp9enc" && has_prop(&built.element, "tile-columns") {
         let tile_cols = if threads >= 4 { 2i32 } else { 1i32 };
         built.element.set_property("tile-columns", tile_cols);
     }
-    if has_prop(&built.element, "end-usage") {
-        built.element.set_property_from_str("end-usage", "cbr");
-    }
+    try_set_property_from_str(&built.element, "end-usage", "cbr");
     if has_prop(&built.element, "lag-in-frames") {
         built.element.set_property("lag-in-frames", 0i32);
     }
@@ -249,49 +263,47 @@ pub(super) fn make_configured_encoder(
 
     let (input_format, bitrate_ctrl) = match name {
         "x264enc" => {
-            elem.set_property_from_str("tune", "zerolatency");
-            elem.set_property_from_str("speed-preset", "ultrafast");
-            elem.set_property("bitrate", kbps);
-            elem.set_property("key-int-max", gop);
-            elem.set_property("threads", sw_threads);
-            elem.set_property("sliced-threads", sw_threads > 1);
-            elem.set_property("aud", false);
-            if has_prop(&elem, "bframes") {
-                elem.set_property("bframes", 0u32);
+            try_set_property_from_str(&elem, "tune", "zerolatency");
+            try_set_property_from_str(&elem, "speed-preset", "ultrafast");
+            set_prop_u32_or_i32(&elem, "bitrate", kbps);
+            set_prop_u32_or_i32(&elem, "key-int-max", gop);
+            set_prop_u32_or_i32(&elem, "threads", sw_threads);
+            if has_prop(&elem, "sliced-threads") {
+                elem.set_property("sliced-threads", sw_threads > 1);
             }
+            if has_prop(&elem, "aud") {
+                elem.set_property("aud", false);
+            }
+            set_prop_u32_or_i32(&elem, "bframes", 0);
             if has_prop(&elem, "option-string") {
                 elem.set_property("option-string", "ref=1:rc-lookahead=0:b-pyramid=none");
             }
             ("I420", BitrateControl::KbpsU32("bitrate"))
         }
         "openh264enc" => {
-            if has_prop(&elem, "bitrate") {
-                elem.set_property("bitrate", initial_bitrate_bps.clamp(64_000, 12_000_000));
-            }
-            if has_prop(&elem, "gop-size") {
-                elem.set_property("gop-size", gop);
-            }
-            if has_prop(&elem, "usage-type") {
-                elem.set_property_from_str("usage-type", "camera");
-            }
+            set_prop_u32_or_i32(
+                &elem,
+                "bitrate",
+                initial_bitrate_bps.clamp(64_000, 12_000_000),
+            );
+            set_prop_u32_or_i32(&elem, "gop-size", gop);
+            try_set_property_from_str(&elem, "usage-type", "camera");
             ("I420", BitrateControl::BpsU32("bitrate"))
         }
         "vp8enc" | "vp9enc" => {
             elem.set_property("deadline", 1i64);
-            elem.set_property("cpu-used", 6i32);
-            elem.set_property("keyframe-max-dist", keyframe_interval.max(15));
+            set_prop_u32_or_i32(&elem, "cpu-used", 6);
+            set_prop_u32_or_i32(&elem, "keyframe-max-dist", gop);
             if name == "vp9enc" && has_prop(&elem, "row-mt") {
                 elem.set_property("row-mt", true);
             }
             let init_vpx_bps = if name == "vp9enc" {
-                initial_bitrate_bps.clamp(90_000, 12_000_000) as i32
+                initial_bitrate_bps.clamp(90_000, 12_000_000)
             } else {
-                initial_bitrate_bps.clamp(64_000, 12_000_000) as i32
+                initial_bitrate_bps.clamp(64_000, 12_000_000)
             };
-            elem.set_property("target-bitrate", init_vpx_bps);
-            if has_prop(&elem, "error-resilient") {
-                elem.set_property_from_str("error-resilient", "default");
-            }
+            set_prop_u32_or_i32(&elem, "target-bitrate", init_vpx_bps);
+            try_set_property_from_str(&elem, "error-resilient", "default");
             // Enable 3-layer Temporal Scalability (L1T3 SVC) on VP9 with strict per-frame
             // reference/update flags so SFUs can drop T2/T1 frames cleanly without corrupting T0.
             if name == "vp9enc" && has_prop(&elem, "temporal-scalability-number-layers") {
@@ -346,23 +358,17 @@ pub(super) fn make_configured_encoder(
             }
         }
         "av1enc" => {
-            if has_prop(&elem, "usage-profile") {
-                elem.set_property_from_str("usage-profile", "realtime");
-            }
+            try_set_property_from_str(&elem, "usage-profile", "realtime");
             set_prop_u32_or_i32(&elem, "cpu-used", 8);
             set_prop_u32_or_i32(&elem, "threads", sw_threads);
-            if has_prop(&elem, "end-usage") {
-                elem.set_property_from_str("end-usage", "cbr");
-            }
+            try_set_property_from_str(&elem, "end-usage", "cbr");
             set_prop_u32_or_i32(&elem, "lag-in-frames", 0);
             set_prop_u32_or_i32(&elem, "keyframe-max-dist", gop);
             set_prop_u32_or_i32(&elem, "target-bitrate", kbps);
             ("I420", BitrateControl::KbpsU32("target-bitrate"))
         }
         "vah264enc" | "vah264lpenc" | "vaapih264enc" | "qsvh264enc" => {
-            if has_prop(&elem, "rate-control") {
-                elem.set_property_from_str("rate-control", "cbr");
-            }
+            try_set_property_from_str(&elem, "rate-control", "cbr");
             set_prop_u32_or_i32(&elem, "bitrate", kbps);
             if has_prop(&elem, "key-int-max") {
                 set_prop_u32_or_i32(&elem, "key-int-max", gop);
@@ -390,11 +396,10 @@ pub(super) fn make_configured_encoder(
             ("NV12", BitrateControl::KbpsU32("bitrate"))
         }
         "nvautogpuh264enc" | "nvcudah264enc" | "nvh264enc" => {
-            if has_prop(&elem, "rc-mode") {
-                elem.set_property_from_str("rc-mode", "cbr");
-            }
-            if has_prop(&elem, "preset") {
-                elem.set_property_from_str("preset", "low-latency-hq");
+            try_set_property_from_str(&elem, "rc-mode", "cbr");
+            try_set_property_from_str(&elem, "tune", "low-latency");
+            if !try_set_property_from_str(&elem, "preset", "p4") {
+                try_set_property_from_str(&elem, "preset", "low-latency-hq");
             }
             if has_prop(&elem, "zerolatency") {
                 elem.set_property("zerolatency", true);
@@ -441,9 +446,7 @@ pub(super) fn make_configured_encoder(
             if has_prop(&elem, "low-latency") {
                 elem.set_property("low-latency", true);
             }
-            if has_prop(&elem, "rc-mode") {
-                elem.set_property_from_str("rc-mode", "cbr");
-            }
+            try_set_property_from_str(&elem, "rc-mode", "cbr");
             set_prop_u32_or_i32(&elem, "bitrate", kbps);
             set_prop_u32_or_i32(&elem, "gop-size", gop);
             set_prop_u32_or_i32(&elem, "bframes", 0);
@@ -451,9 +454,7 @@ pub(super) fn make_configured_encoder(
         }
         "vavp8enc" | "vavp8lpenc" | "vaapivp8enc" | "vavp9enc" | "vavp9lpenc" | "vaapivp9enc"
         | "qsvvp9enc" | "vaav1enc" | "vaav1lpenc" | "qsvav1enc" => {
-            if has_prop(&elem, "rate-control") {
-                elem.set_property_from_str("rate-control", "cbr");
-            }
+            try_set_property_from_str(&elem, "rate-control", "cbr");
             set_prop_u32_or_i32(&elem, "bitrate", kbps);
             if has_prop(&elem, "key-int-max") {
                 set_prop_u32_or_i32(&elem, "key-int-max", gop);
@@ -467,11 +468,10 @@ pub(super) fn make_configured_encoder(
             ("NV12", BitrateControl::KbpsU32("bitrate"))
         }
         "nvautogpuav1enc" | "nvcudaav1enc" | "nvav1enc" => {
-            if has_prop(&elem, "rc-mode") {
-                elem.set_property_from_str("rc-mode", "cbr");
-            }
-            if has_prop(&elem, "preset") {
-                elem.set_property_from_str("preset", "low-latency-hq");
+            try_set_property_from_str(&elem, "rc-mode", "cbr");
+            try_set_property_from_str(&elem, "tune", "low-latency");
+            if !try_set_property_from_str(&elem, "preset", "p4") {
+                try_set_property_from_str(&elem, "preset", "low-latency-hq");
             }
             if has_prop(&elem, "zerolatency") {
                 elem.set_property("zerolatency", true);
@@ -545,9 +545,7 @@ pub fn tune_software_video_decoder(built: &BuiltVideoDecoder, is_screenshare: bo
             }
             // Force slice-level threading so libavcodec never activates `FF_THREAD_FRAME`
             // multi-frame lookahead (which buffers 3–4 frames and stalls 1–2 fps screenshares).
-            if has_prop(&built.element, "thread-type") {
-                built.element.set_property_from_str("thread-type", "slice");
-            }
+            try_set_property_from_str(&built.element, "thread-type", "slice");
         }
         "dav1ddec" if has_prop(&built.element, "n-threads") => {
             set_prop_u32_or_i32(&built.element, "n-threads", threads);

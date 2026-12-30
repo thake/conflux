@@ -21,6 +21,22 @@ const HAND_SVG_TMPL: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="2
 
 fn fallback_svg_entry(icon_name: &str) -> Option<(&'static str, &'static str)> {
     match icon_name {
+        "audio-input-microphone-symbolic" => Some((
+            "audio-input-microphone-symbolic",
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="CURRENT_COLOR" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>"##,
+        )),
+        "camera-web-symbolic" => Some((
+            "camera-web-symbolic",
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="CURRENT_COLOR" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 8-6 4 6 4V8Z"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>"##,
+        )),
+        "call-stop-symbolic" => Some((
+            "call-stop-symbolic",
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="CURRENT_COLOR" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91"/><line x1="22" y1="2" x2="2" y2="22"/></svg>"##,
+        )),
+        "view-fullscreen-symbolic" => Some((
+            "view-fullscreen-symbolic",
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="CURRENT_COLOR" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>"##,
+        )),
         "conflux-hand-symbolic" => Some(("conflux-hand-symbolic", HAND_SVG_TMPL)),
         "screen-shared-symbolic" => Some((
             "screen-shared-symbolic",
@@ -97,7 +113,9 @@ fn cached_colored_svg_texture(
         } else {
             format!("rgba({r},{g},{b},{a:.3})")
         };
-        let svg = tmpl.replace("CURRENT_COLOR", &css_color);
+        let svg = tmpl
+            .replace(r#"width="24" height="24""#, r#"width="48" height="48""#)
+            .replace("CURRENT_COLOR", &css_color);
         let tex = gdk::Texture::from_bytes(&glib::Bytes::from_owned(svg.into_bytes())).ok()?;
         let mut map = c.borrow_mut();
         if map.len() >= 128 {

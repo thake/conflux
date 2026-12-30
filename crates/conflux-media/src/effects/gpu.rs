@@ -109,55 +109,46 @@ impl SharedGpuContext {
     }
 
     fn init() -> Result<Self, String> {
-        // 1. Probe Vulkan (preferred) then GLES and reject software CPU adapters (e.g. llvmpipe
-        //    in headless CI/VMs) BEFORE initializing `tract-wgpu`'s global context so software
-        //    rasterizers are never installed process-wide.
+        // Probe Vulkan then GLES, rejecting CPU adapters and downlevel limits before tract-wgpu init.
         let probe_backend = |backends: wgpu::Backends| {
             let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
             desc.backends = backends;
-            let instance = wgpu::Instance::new(desc);
-            pollster_block(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-                apply_limit_buckets: false,
-            }))
+            pollster_block(wgpu::Instance::new(desc).request_adapter(
+                &wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                    apply_limit_buckets: false,
+                },
+            ))
             .ok()
-            .map(|a| a.get_info())
+            .map(|a| (a.get_info(), a.limits()))
         };
-        let info = probe_backend(wgpu::Backends::VULKAN)
+        let (info, adapter_limits) = probe_backend(wgpu::Backends::VULKAN)
             .or_else(|| probe_backend(wgpu::Backends::GL))
             .ok_or_else(|| "no GPU compute adapter (Vulkan or GLES)".to_string())?;
         if info.device_type == wgpu::DeviceType::Cpu {
-            return Err(format!(
-                "refusing software GPU adapter '{}' (CPU fallback is faster)",
-                info.name
-            ));
+            return Err(format!("refusing software GPU adapter '{}'", info.name));
         }
         let adapter_name = format!("{} ({:?})", info.name, info.backend);
+        let check_limits = |kind: &str, lim: &wgpu::Limits| -> Result<(), String> {
+            if lim.max_storage_buffers_per_shader_stage < 8
+                || lim.max_compute_invocations_per_workgroup < 256
+                || lim.max_compute_workgroup_size_x < 16
+                || lim.max_compute_workgroup_size_y < 16
+            {
+                return Err(format!(
+                    "{kind} '{adapter_name}' compute limits below minimum"
+                ));
+            }
+            Ok(())
+        };
+        check_limits("GPU adapter", &adapter_limits)?;
 
-        // 2. Initialize tract-wgpu's unified GPU context and verify device compute limits
-        //    before compiling shaders/bind-groups so GLES 3.1 / downlevel GPUs fall back cleanly
-        //    to CPU instead of panicking inside wgpu validation.
         let tract_ctx = tract_wgpu::try_wgpu_context()
             .map_err(|e| format!("tract-wgpu context init failed: {e}"))?;
-        let device = tract_ctx.device().clone();
-        let queue = tract_ctx.queue().clone();
-        let limits = device.limits();
-        if limits.max_storage_buffers_per_shader_stage < 8
-            || limits.max_compute_invocations_per_workgroup < 256
-            || limits.max_compute_workgroup_size_x < 16
-            || limits.max_compute_workgroup_size_y < 16
-        {
-            return Err(format!(
-                "GPU adapter '{}' compute limits below minimum (storage_buffers={}, workgroup_invocations={}, wg={}x{})",
-                adapter_name,
-                limits.max_storage_buffers_per_shader_stage,
-                limits.max_compute_invocations_per_workgroup,
-                limits.max_compute_workgroup_size_x,
-                limits.max_compute_workgroup_size_y,
-            ));
-        }
+        let (device, queue) = (tract_ctx.device().clone(), tract_ctx.queue().clone());
+        check_limits("GPU device", &device.limits())?;
 
         let entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
             binding,

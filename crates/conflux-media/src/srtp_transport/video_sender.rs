@@ -829,6 +829,15 @@ impl SrtpVideoSender {
             preview_sink = helpers::attach_preview_branch(&pipeline, &tee, mirror_preview)?;
         }
 
+        // Verify hardware encoder opens its GPU device/session cleanly (`Ready`) so NVENC
+        // session limits or VA-API/V4L2-M2M device errors fall back transparently to CPU.
+        if is_hardware_encoder && let Err(e) = enc.set_state(gst::State::Ready) {
+            let _ = pipeline.set_state(gst::State::Null);
+            return Err(MediaError::StateChange(format!(
+                "HW encoder {encoder_name} Ready failed: {e}"
+            )));
+        }
+
         info!(encoder = %enc_label, "Configured SDES-SRTP H.264 video sender");
 
         Ok(Self {

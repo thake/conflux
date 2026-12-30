@@ -4,6 +4,7 @@
 //! with optional RFC 1929 auth, IPv4/IPv6 CIDR `NO_PROXY` rules, and IPv6-literal proxy hosts)
 //! plus bounded connection timeouts.
 
+#[cfg(feature = "net-proxy")]
 use std::io;
 use std::net::IpAddr;
 use std::time::Duration;

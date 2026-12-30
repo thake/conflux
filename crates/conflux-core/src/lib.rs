@@ -596,9 +596,13 @@ mod sfb_media_bridge {
             SfbError::MediaNegotiation("applicationSharing SDP missing SRTP key".into())
         })?;
 
-        let peer: SocketAddr = format!("{rip}:{rport}").parse().map_err(|e| {
-            SfbError::MediaNegotiation(format!("Invalid applicationSharing peer: {e}"))
-        })?;
+        let peer_ip: std::net::IpAddr =
+            rip.trim().trim_matches(['[', ']']).parse().map_err(|e| {
+                SfbError::MediaNegotiation(format!(
+                    "Invalid applicationSharing peer IP '{rip}': {e}"
+                ))
+            })?;
+        let peer = SocketAddr::new(peer_ip, rport);
 
         let mut tr = connect_appsharing_xdata(
             peer,

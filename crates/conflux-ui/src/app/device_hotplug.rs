@@ -74,15 +74,21 @@ pub(crate) fn handle_devices_initialized(ctx: &AppContext, snapshot: DeviceSnaps
     );
     ctx.settings.suppress_device_sync.set(false);
 
-    let mut m = ctx.media.borrow_mut();
-    if mic_res.fell_back_to_default {
-        m.selected_mic = None;
-    }
-    if spk_res.fell_back_to_default {
-        m.selected_speaker = None;
-    }
-    if cam_res.fell_back_to_default {
-        m.selected_camera = None;
+    let retry_prejoin_mic = {
+        let mut m = ctx.media.borrow_mut();
+        if mic_res.fell_back_to_default {
+            m.selected_mic = None;
+        }
+        if spk_res.fell_back_to_default {
+            m.selected_speaker = None;
+        }
+        if cam_res.fell_back_to_default {
+            m.selected_camera = None;
+        }
+        mic_res.fell_back_to_default && m.mic_monitor.is_none()
+    };
+    if retry_prejoin_mic && ctx.stack.visible_child_name().as_deref() == Some("join") {
+        ctx.ensure_prejoin_mic_monitor();
     }
     info!(
         mics = snapshot.mics.len(),

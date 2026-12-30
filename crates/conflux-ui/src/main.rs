@@ -52,7 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Honor `--no-hw-accel` (and saved `hardware_acceleration = false`) for GTK4 GSK rendering
     // too so older Intel/Nouveau/broken-Vulkan GPUs and VMs fall back cleanly to Cairo unless
     // the user explicitly configured `GSK_RENDERER`.
-    if std::env::var_os("GSK_RENDERER").is_none() && (cli_no_hw || !hw_accel_saved) {
+    if std::env::var_os("GSK_RENDERER").is_none() && !conflux_media::is_hw_accel_enabled() {
         // SAFETY: Called once at process startup before spawning any worker threads or initializing GTK.
         unsafe {
             std::env::set_var("GSK_RENDERER", "cairo");

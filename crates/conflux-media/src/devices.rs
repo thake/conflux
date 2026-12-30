@@ -145,7 +145,9 @@ fn extract_target(d: &gstreamer::Device) -> Option<String> {
     {
         return Some(format!("pulse:{pa_name}"));
     }
-    // ALSA provider targets (`alsasrc` / `alsasink` `device=plughw:CARD=<id>,DEV=<dev>` or valid path)
+    // ALSA provider targets (`alsasrc` / `alsasink` `device=plughw:CARD=<card_id>,DEV=<dev>`).
+    // Note: `alsa.id` in gstalsadeviceprovider is the human PCM stream name (e.g. "ALC256 Analog"),
+    // NOT the ALSA card ID (`alsa.card_id`, e.g. "PCH") or numeric card index (`alsa.card`).
     if let Ok(path) = props.get::<String>("device.path")
         && (path.starts_with("plughw:")
             || path.starts_with("hw:")
@@ -155,24 +157,38 @@ fn extract_target(d: &gstreamer::Device) -> Option<String> {
     {
         return Some(format!("alsa:{path}"));
     }
-    if let Ok(alsa_id) = props.get::<String>("alsa.id")
-        && !alsa_id.is_empty()
+    let alsa_dev_idx = props
+        .get::<i32>("alsa.device")
+        .ok()
+        .or_else(|| {
+            props
+                .get::<String>("alsa.device")
+                .ok()
+                .and_then(|s| s.parse::<i32>().ok())
+        })
+        .unwrap_or(0)
+        .max(0);
+    if let Ok(card_id) = props.get::<String>("alsa.card_id")
+        && !card_id.is_empty()
     {
-        let dev_idx = props
-            .get::<i32>("alsa.device")
-            .ok()
-            .or_else(|| {
-                props
-                    .get::<String>("alsa.device")
-                    .ok()
-                    .and_then(|s| s.parse::<i32>().ok())
-            })
-            .unwrap_or(0)
-            .max(0);
-        return Some(format!("alsa:plughw:CARD={alsa_id},DEV={dev_idx}"));
+        return Some(format!("alsa:plughw:CARD={card_id},DEV={alsa_dev_idx}"));
+    }
+    if let Some(card_num) = props
+        .get::<i32>("alsa.card")
+        .ok()
+        .or_else(|| {
+            props
+                .get::<String>("alsa.card")
+                .ok()
+                .and_then(|s| s.parse::<i32>().ok())
+        })
+        .filter(|&c| c >= 0)
+    {
+        return Some(format!("alsa:plughw:{card_num},{alsa_dev_idx}"));
     }
     if let Ok(path) = props.get::<String>("device.path")
         && !path.is_empty()
+        && !path.starts_with("/dev/snd/")
     {
         return Some(path);
     }

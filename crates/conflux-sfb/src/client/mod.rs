@@ -651,7 +651,7 @@ impl MeetingClient {
                 )
             })?;
 
-        let local_ip = detect_local_ipv4().unwrap_or_else(|| "127.0.0.1".to_string());
+        let local_ip = conflux_common::discover_primary_ip().to_string();
         // Discover our public reflexive IP via MRAS TURN so the SfB Edge server installs a
         // firewall/TURN permission for our real public NAT address on its tcp-pass relay port!
         let public_ip = if let Ok(mras) = self.fetch_media_relay_token().await {
@@ -823,10 +823,6 @@ impl MeetingClient {
         *self.state.write().await = new_state.clone();
         let _ = self.events_tx.send(MeetingEvent::StateChanged(new_state));
     }
-}
-
-fn detect_local_ipv4() -> Option<String> {
-    conflux_common::discover_primary_ipv4().map(|ip| ip.to_string())
 }
 
 fn random_ice_token(len: usize) -> String {

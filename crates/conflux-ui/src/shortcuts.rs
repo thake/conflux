@@ -213,10 +213,16 @@ pub fn matches_binding(binding_str: &str, key: gdk::Key, mods: gdk::ModifierType
     actual_mods == expected.mods && actual_key == expected.key
 }
 
+fn is_ascii_latin_alnum(key: gdk::Key) -> bool {
+    key.to_unicode()
+        .is_some_and(|ch| ch.is_ascii_alphanumeric())
+}
+
 /// Matches a GTK key event `(key, keycode, mods)` against a configured binding string, falling
 /// back to the hardware `keycode`'s keysym across all configured XKB groups via
 /// `gdk::Display::map_keycode()` when the active layout is non-Latin (Cyrillic, Greek, Arabic,
-/// Hebrew, Ukrainian) or AZERTY.
+/// Hebrew, Ukrainian). Skips cross-group fallback when BOTH `key` and `expected.key` are ASCII
+/// Latin alphanumerics so dual-layout AZERTY/Dvorak/QWERTZ users never have Latin keys hijacked.
 pub fn matches_binding_with_keycode(
     binding_str: &str,
     key: gdk::Key,
@@ -230,6 +236,9 @@ pub fn matches_binding_with_keycode(
         return false;
     };
     if normalize_mods(mods) != expected.mods {
+        return false;
+    }
+    if is_ascii_latin_alnum(key) && is_ascii_latin_alnum(expected.key) {
         return false;
     }
     use gtk4::gdk::prelude::DisplayExtManual;
@@ -253,7 +262,7 @@ pub fn matches_key_only(binding_str: &str, key: gdk::Key) -> bool {
     normalize_event_key(key) == expected.key
 }
 
-/// Matches just the key of a Push-to-Talk binding across any XKB layout group using `keycode`.
+/// Matches just the key of a Push-to-Talk binding across non-Latin XKB layout groups using `keycode`.
 pub fn matches_key_only_with_keycode(binding_str: &str, key: gdk::Key, keycode: u32) -> bool {
     if matches_key_only(binding_str, key) {
         return true;
@@ -261,6 +270,9 @@ pub fn matches_key_only_with_keycode(binding_str: &str, key: gdk::Key, keycode: 
     let Some(expected) = parse_binding(binding_str) else {
         return false;
     };
+    if is_ascii_latin_alnum(key) && is_ascii_latin_alnum(expected.key) {
+        return false;
+    }
     use gtk4::gdk::prelude::DisplayExtManual;
     let Some(display) = gdk::Display::default() else {
         return false;

@@ -11,7 +11,7 @@ async fn parses_sfb_remote_sdp_candidates_into_libnice() {
             false,
         )
         .unwrap();
-    assert!(offer.contains("o=- 0 0 IN IP4 "));
+    assert!(offer.contains("o=- 0 0 IN IP4 ") || offer.contains("o=- 0 0 IN IP6 "));
     assert!(offer.contains("m=audio "));
     assert!(offer.contains("m=video "));
     assert!(
@@ -82,7 +82,7 @@ async fn parses_sfb_remote_sdp_candidates_into_libnice() {
             true,
         )
         .unwrap();
-    assert!(reneg.contains("o=- 0 1 IN IP4 "));
+    assert!(reneg.contains("o=- 0 1 IN IP4 ") || reneg.contains("o=- 0 1 IN IP6 "));
     assert!(reneg.contains("a=remote-candidates:1 10.0.0.5 53062 2 10.0.0.5 53063"));
     assert!(reneg.contains("a=remote-candidates:1 10.0.0.5 54062 2 10.0.0.5 54063"));
 }
@@ -101,7 +101,7 @@ async fn enforces_sfb_2019_multiplexed_gallery_sdp_and_recvonly_invariants() {
         )
         .unwrap();
 
-    assert!(offer.contains("o=- 0 1 IN IP4 "));
+    assert!(offer.contains("o=- 0 1 IN IP4 ") || offer.contains("o=- 0 1 IN IP6 "));
 
     // Split into m= sections to verify [MS-SDPEXT] §3.1.5.34.1 invariants verbatim
     let video_blocks: Vec<&str> = offer

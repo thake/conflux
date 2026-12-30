@@ -280,11 +280,12 @@ pub fn build_audio_sdp_offer(
             )
             .collect::<String>()
     );
+    let ip_ver = if local_ip.contains(':') { "IP6" } else { "IP4" };
     format!(
         "v=0\r\n\
-         o=- {session_id} 1 IN IP4 {local_ip}\r\n\
+         o=- {session_id} 1 IN {ip_ver} {local_ip}\r\n\
          s=session\r\n\
-         c=IN IP4 {local_ip}\r\n\
+         c=IN {ip_ver} {local_ip}\r\n\
          b=CT:99980\r\n\
          t=0 0\r\n\
          m=audio {rtp_port} RTP/SAVP 9 0 8 101\r\n\
@@ -320,11 +321,12 @@ pub fn build_video_sdp_offer(
     } else {
         "a=content:main\r\n"
     };
+    let ip_ver = if local_ip.contains(':') { "IP6" } else { "IP4" };
     format!(
         "v=0\r\n\
-         o=- {session_id} 1 IN IP4 {local_ip}\r\n\
+         o=- {session_id} 1 IN {ip_ver} {local_ip}\r\n\
          s=session\r\n\
-         c=IN IP4 {local_ip}\r\n\
+         c=IN {ip_ver} {local_ip}\r\n\
          t=0 0\r\n\
          m=video {rtp_port} RTP/SAVP 122 96\r\n\
          {content_attr}\
@@ -386,7 +388,10 @@ pub fn parse_sdp_sections(sdp: &str) -> Vec<ParsedSdpMediaSection> {
             continue;
         }
 
-        if let Some(rest) = line.strip_prefix("c=IN IP4 ") {
+        if let Some(rest) = line
+            .strip_prefix("c=IN IP4 ")
+            .or_else(|| line.strip_prefix("c=IN IP6 "))
+        {
             let ip = rest.split('/').next().unwrap_or(rest).trim().to_string();
             if let Some(sec) = sections.last_mut() {
                 sec.remote_ip = ip;
@@ -462,7 +467,10 @@ pub fn parse_sdp_answer(sdp: &str) -> Option<ParsedSdpAnswer> {
 
     for raw_line in sdp.lines() {
         let line = raw_line.trim();
-        if let Some(rest) = line.strip_prefix("c=IN IP4 ") {
+        if let Some(rest) = line
+            .strip_prefix("c=IN IP4 ")
+            .or_else(|| line.strip_prefix("c=IN IP6 "))
+        {
             remote_ip = Some(rest.split('/').next().unwrap_or(rest).trim().to_string());
         } else if line.starts_with("m=audio ")
             || line.starts_with("m=video ")
@@ -601,11 +609,12 @@ pub fn build_application_sharing_sdp_offer(
         ),
         None => ("a=connection:new", String::new()),
     };
+    let ip_ver = if conn_ip.contains(':') { "IP6" } else { "IP4" };
     format!(
         "v=0\r\n\
-         o=- 0 {sdp_version} IN IP4 {conn_ip}\r\n\
+         o=- 0 {sdp_version} IN {ip_ver} {conn_ip}\r\n\
          s=session\r\n\
-         c=IN IP4 {conn_ip}\r\n\
+         c=IN {ip_ver} {conn_ip}\r\n\
          b=CT:53980\r\n\
          t=0 0\r\n\
          m=applicationsharing {media_port} TCP/RTP/SAVP 127\r\n\

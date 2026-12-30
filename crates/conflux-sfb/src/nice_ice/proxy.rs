@@ -1,5 +1,7 @@
 use std::ffi::{CString, c_char, c_uint, c_void};
-use tracing::info;
+use std::net::SocketAddr;
+use std::time::Duration;
+use tracing::{info, warn};
 
 const NICE_PROXY_TYPE_SOCKS5: c_uint = 1;
 const NICE_PROXY_TYPE_HTTP: c_uint = 2;
@@ -16,6 +18,28 @@ pub(super) struct NiceProxyCfg {
     pub(super) password: Option<String>,
 }
 
+fn percent_decode_str(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Resolves an optional corporate HTTP/SOCKS5 proxy from environment variables for `libnice`
 /// TCP/TURN relay traversal.
 pub(super) async fn resolve_nice_proxy(
@@ -26,6 +50,12 @@ pub(super) async fn resolve_nice_proxy(
     let proxy_type = match proxy_url.scheme() {
         "http" => NICE_PROXY_TYPE_HTTP,
         "socks5" | "socks5h" => NICE_PROXY_TYPE_SOCKS5,
+        "https" => {
+            warn!(
+                "libnice does not support TLS https:// proxies; direct/MS-TURN fallback will be used"
+            );
+            return None;
+        }
         _ => return None,
     };
     let raw_host = proxy_url.host_str()?;
@@ -41,19 +71,37 @@ pub(super) async fn resolve_nice_proxy(
     let ip = if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
         ip.to_string()
     } else {
-        tokio::net::lookup_host((clean_host, pport))
-            .await
-            .ok()?
-            .next()?
-            .ip()
-            .to_string()
+        let addrs: Vec<SocketAddr> = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::net::lookup_host((clean_host, pport)),
+        )
+        .await
+        .ok()?
+        .ok()?
+        .collect();
+        let has_v4 = conflux_common::discover_primary_ipv4().is_some();
+        let chosen = if has_v4 {
+            addrs
+                .iter()
+                .copied()
+                .find(SocketAddr::is_ipv4)
+                .or_else(|| addrs.into_iter().next())
+        } else {
+            addrs
+                .iter()
+                .copied()
+                .find(SocketAddr::is_ipv6)
+                .or_else(|| addrs.into_iter().next())
+        }?;
+        chosen.ip().to_string()
     };
     Some(NiceProxyCfg {
         proxy_type,
         ip,
         port: c_uint::from(pport),
-        username: (!proxy_url.username().is_empty()).then(|| proxy_url.username().to_string()),
-        password: proxy_url.password().map(ToString::to_string),
+        username: (!proxy_url.username().is_empty())
+            .then(|| percent_decode_str(proxy_url.username())),
+        password: proxy_url.password().map(percent_decode_str),
     })
 }
 

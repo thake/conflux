@@ -273,7 +273,7 @@ where
                 .and_then(|v| extract_portal_u32(&v)),
         };
         if let Some(code) = initial_val {
-            update_portal_scheme(code, &on_change);
+            update_portal_scheme(code, false, &on_change);
         }
 
         // Subscribe to live `SettingChanged(namespace, key, value)` D-Bus signal.
@@ -290,7 +290,7 @@ where
                 && let Some(val_v) = params.try_child_value(2)
                 && let Some(code) = extract_portal_u32(&val_v)
             {
-                update_portal_scheme(code, &on_change);
+                update_portal_scheme(code, true, &on_change);
             }
             None
         });
@@ -314,15 +314,19 @@ fn extract_portal_u32(v: &glib::Variant) -> Option<u32> {
     None
 }
 
-fn update_portal_scheme<F: Fn(bool)>(code: u32, on_change: &F) {
-    // Freedesktop spec: 0 = no preference (light default on GNOME), 1 = prefer dark, 2 = prefer light
+fn update_portal_scheme<F: Fn(bool)>(code: u32, from_signal: bool, on_change: &F) {
+    // Freedesktop spec: 0 = no preference (used by GNOME/Ubuntu when switching Dark Style OFF),
+    // 1 = prefer dark, 2 = prefer light. On initial startup read, keep `0` as unknown so GTK-only
+    // dark themes without portal color-scheme keep working; on live `SettingChanged`, map `0` to
+    // explicit Light (`2`) so GNOME Dark -> Light toggles never get stuck on startup Dark mode.
     let encoded = match code {
         1 => 1u8,
         2 => 2u8,
+        _ if from_signal => 2u8,
         _ => 0u8,
     };
     let prev = PORTAL_COLOR_SCHEME.swap(encoded, Ordering::Relaxed);
-    if prev != encoded {
+    if prev != encoded && encoded != 0 {
         on_change(encoded == 1);
     }
 }

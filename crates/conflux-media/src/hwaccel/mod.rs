@@ -441,22 +441,31 @@ pub fn should_prefer_h264_encode() -> bool {
     is_hw_accel_enabled() && probe_capabilities().h264_enc.is_some()
 }
 
-/// Returns `true` when at least one usable local GStreamer AV1 encoder or decoder is available
-/// (honoring `--no-hw-accel` / Settings toggle and live-verified GPU capabilities) so WebRTC
-/// SDP offers only advertise AV1 when the host can actually encode/decode it.
-pub fn has_av1_support() -> bool {
-    let sw_ok = gst::ElementFactory::find("svtav1enc").is_some()
-        || gst::ElementFactory::find("av1enc").is_some()
-        || gst::ElementFactory::find("dav1ddec").is_some()
-        || gst::ElementFactory::find("av1dec").is_some();
-    if sw_ok {
+/// Returns `true` when at least one usable local GStreamer AV1 **encoder** is available
+/// (honoring `--no-hw-accel` / Settings toggle and live-verified GPU capabilities).
+pub fn has_av1_encode_support() -> bool {
+    if gst::ElementFactory::find("av1enc").is_some()
+        || gst::ElementFactory::find("svtav1enc").is_some()
+    {
         return true;
     }
-    if !is_hw_accel_enabled() {
-        return false;
+    is_hw_accel_enabled() && probe_capabilities().av1_enc.is_some()
+}
+
+/// Returns `true` when at least one usable local GStreamer AV1 **decoder** is available
+/// (honoring `--no-hw-accel` / Settings toggle and live-verified GPU capabilities).
+pub fn has_av1_decode_support() -> bool {
+    if gst::ElementFactory::find("dav1ddec").is_some()
+        || gst::ElementFactory::find("av1dec").is_some()
+    {
+        return true;
     }
-    let caps = probe_capabilities();
-    caps.av1_enc.is_some() || caps.av1_dec.is_some()
+    is_hw_accel_enabled() && probe_capabilities().av1_dec.is_some()
+}
+
+/// Returns `true` when BOTH AV1 encode and decode are available on this host.
+pub fn has_av1_support() -> bool {
+    has_av1_encode_support() && has_av1_decode_support()
 }
 
 /// Returns a display summary of the active acceleration state without probing GPU drivers when

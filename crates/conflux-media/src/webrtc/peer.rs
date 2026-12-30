@@ -98,11 +98,18 @@ impl WebRtcPeer {
             ))));
         }
         let policy_override = effective_video_codec_policy_override();
-        let (hw_auto_codec, av1_ok) = tokio::task::spawn_blocking(|| {
-            (
-                hwaccel::preferred_auto_video_codec(),
-                hwaccel::has_av1_support(),
-            )
+        let receives_video = (cfg.video && cfg.direction != WebRtcDirection::SendOnly)
+            || (cfg.screen_video
+                && cfg.screen_video_direction.unwrap_or(cfg.direction)
+                    != WebRtcDirection::SendOnly);
+        let (hw_auto_codec, av1_ok) = tokio::task::spawn_blocking(move || {
+            let av1 = match (sends_video, receives_video) {
+                (true, true) => hwaccel::has_av1_support(),
+                (true, false) => hwaccel::has_av1_encode_support(),
+                (false, true) => hwaccel::has_av1_decode_support(),
+                (false, false) => false,
+            };
+            (hwaccel::preferred_auto_video_codec(), av1)
         })
         .await
         .unwrap_or((VideoCodec::Vp8, false));

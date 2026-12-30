@@ -171,12 +171,19 @@ impl MeetingBackend for JitsiBackend {
         let (preset_w, preset_h) = conflux_media::camera_resolution_preset().dimensions();
         let hw_multi_session = tokio::task::spawn_blocking(|| {
             let caps = conflux_media::probe_capabilities();
-            let hw_enc = caps
-                .h264_enc
-                .as_deref()
-                .or(caps.vp8_enc.as_deref())
-                .or(caps.vp9_enc.as_deref())
-                .or(caps.av1_enc.as_deref());
+            let auto_codec = conflux_media::preferred_auto_video_codec();
+            let av1_enc_ok = conflux_media::has_av1_encode_support();
+            let (_, planned_codec) = conflux_media::livekit_simulcast_codec_plan(
+                conflux_media::effective_video_codec_policy_override(),
+                auto_codec,
+                av1_enc_ok,
+            );
+            let hw_enc = match planned_codec {
+                "h264" => caps.h264_enc.as_deref(),
+                "vp9" => caps.vp9_enc.as_deref(),
+                "av1" => caps.av1_enc.as_deref(),
+                _ => caps.vp8_enc.as_deref(),
+            };
             conflux_media::is_hw_accel_enabled() && hw_enc.is_some_and(|n| !n.contains("v4l2"))
         })
         .await
