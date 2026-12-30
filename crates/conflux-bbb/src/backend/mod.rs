@@ -80,6 +80,10 @@ impl MeetingProvider for BbbProvider {
         BbbMeetingUrl::match_score(url)
     }
 
+    fn extract_signed_display_name(&self, raw_url: &str) -> Option<String> {
+        BbbMeetingUrl::extract_signed_full_name(raw_url)
+    }
+
     fn create_backend(&self) -> CoreResult<Box<dyn MeetingBackend>> {
         Ok(Box::new(BbbBackend::new()?))
     }

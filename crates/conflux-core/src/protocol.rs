@@ -793,6 +793,11 @@ pub trait MeetingProvider: Send + Sync {
     fn unwrap_url_for_host_key(&self, _raw_url: &str) -> Option<String> {
         None
     }
+    /// Optionally extracts an authoritative user display name embedded in a cryptographically
+    /// signed join link (e.g., BBB `/bigbluebutton/api/join?fullName=...&checksum=...`).
+    fn extract_signed_display_name(&self, _raw_url: &str) -> Option<String> {
+        None
+    }
     fn capabilities(&self) -> Capabilities;
     /// Returns `0` if this provider cannot handle `url`, or `1..=100` confidence score.
     fn matches_url(&self, url: &str) -> u8;

@@ -8,7 +8,6 @@ publish = false
 [[bin]]
 name = "conflux-cli"
 path = "src/main.rs"
-required-features = ["protocol-sfb"]
 
 [features]
 default = ["protocol-sfb", "protocol-bbb", "protocol-livekit", "protocol-cms", "protocol-jitsi", "protocol-matrix"]

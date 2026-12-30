@@ -228,7 +228,7 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
                 m.is_reconnecting = false;
                 m.last_disconnect_error = None;
                 m.e2ee_mismatch_warned = false;
-                if crate::app::prejoin_wiring::extract_signed_bbb_full_name(&url).is_none() {
+                if default_registry().extract_signed_display_name(&url).is_none() {
                     m.settings.record_host_display_name(&url, &name);
                 }
                 m.settings.record_recent_meeting(&url);

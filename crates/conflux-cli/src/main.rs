@@ -1,7 +1,9 @@
 mod bots;
 mod ivf;
 mod ivf_io;
+#[cfg(feature = "protocol-sfb")]
 mod join;
+#[cfg(feature = "protocol-sfb")]
 mod probe;
 
 use clap::{Parser, Subcommand};
@@ -19,17 +21,19 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Read-only probe of a meet. URL to inspect SfB server version and Join Launcher metadata
+    /// Read-only probe of any supported Conflux meeting URL to inspect protocol & server metadata
     Probe {
-        /// Meeting URL (e.g. `<https://meet.example.com/user/MEETINGID>`)
+        /// Meeting URL (any compiled-in Conflux protocol)
         url: String,
     },
     /// Fetch live MRAS TURN credentials and allocate an Edge relay port via [MS-TURN] Pseudo-TLS 443
+    #[cfg(feature = "protocol-sfb")]
     TurnProbe {
         /// Meeting URL
         url: String,
     },
     /// Join a meeting and test live RDP applicationSharing (ICE-TCP + SRTP x-data PT=127)
+    #[cfg(feature = "protocol-sfb")]
     AppshareProbe {
         /// Meeting URL
         url: String,
@@ -43,7 +47,8 @@ enum Commands {
         #[arg(long)]
         dump_dir: Option<std::path::PathBuf>,
     },
-    /// Join a meeting anonymously as a guest (lobby + chat + live ICE/SRTP audio)
+    /// Join a Skype for Business meeting anonymously as a guest (lobby + chat + live ICE/SRTP audio)
+    #[cfg(feature = "protocol-sfb")]
     Join {
         /// Meeting URL
         url: String,
@@ -180,8 +185,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Probe { url } => probe::run_probe(url).await?,
+        Commands::Probe { url } => run_unified_probe(url).await?,
+        #[cfg(feature = "protocol-sfb")]
         Commands::TurnProbe { url } => probe::run_turn_probe(url).await?,
+        #[cfg(feature = "protocol-sfb")]
         Commands::Join {
             url,
             name,
@@ -208,6 +215,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .await?;
         }
+        #[cfg(feature = "protocol-sfb")]
         Commands::AppshareProbe {
             url,
             name,
@@ -287,5 +295,49 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    Ok(())
+}
+
+async fn run_unified_probe(raw_url: String) -> Result<(), Box<dyn std::error::Error>> {
+    let registry = conflux_cli::default_registry();
+    let url = registry.normalize_url(&raw_url);
+    let provider = registry.detect(&url).ok_or_else(|| {
+        format!(
+            "Unsupported meeting URL (compiled protocols: {})",
+            registry
+                .providers()
+                .iter()
+                .map(|p| p.protocol_id())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })?;
+    #[cfg(feature = "protocol-sfb")]
+    if provider.protocol_id() == "sfb" {
+        return probe::run_probe(url).await;
+    }
+    let backend = provider.create_backend()?;
+    let report = backend.probe(&url).await?;
+    println!("=== Meeting Probe Report ===");
+    println!(
+        "  Protocol:     {} ({})",
+        report.protocol_name, report.protocol_id
+    );
+    println!("  Server Host:  {}", report.server_host);
+    println!(
+        "  URL:          {}",
+        conflux_common::redact_url_secrets(&report.normalized_url)
+    );
+    println!("  Summary:      {}", report.summary);
+    println!(
+        "  Capabilities: audio={} video={} screenshare={} chat={} polls={} breakouts={} whiteboard={}",
+        report.capabilities.audio,
+        report.capabilities.video,
+        report.capabilities.screenshare,
+        report.capabilities.chat,
+        report.capabilities.polls,
+        report.capabilities.breakout_rooms,
+        report.capabilities.presentation_view,
+    );
     Ok(())
 }

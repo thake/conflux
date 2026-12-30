@@ -128,6 +128,53 @@ impl BbbMeetingUrl {
         }
         0
     }
+
+    /// Extracts the URL-decoded `fullName` query parameter from a signed BigBlueButton
+    /// `/api/join` URL (only when `checksum=` is also present, since unsigned links allow
+    /// custom user-chosen names).
+    pub fn extract_signed_full_name(raw_url: &str) -> Option<String> {
+        let query = raw_url.trim().split_once('?')?.1.split('#').next()?;
+        let mut full_name: Option<String> = None;
+        let mut has_checksum = false;
+        for pair in query.split('&') {
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            if k.eq_ignore_ascii_case("fullName") && !v.is_empty() {
+                full_name = Some(percent_decode_query_value(v));
+            } else if k.eq_ignore_ascii_case("checksum") && !v.is_empty() {
+                has_checksum = true;
+            }
+        }
+        if has_checksum {
+            full_name.filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        }
+    }
+}
+
+fn percent_decode_query_value(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(b) = u8::from_str_radix(hex, 16)
+        {
+            out.push(b);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).trim().to_string()
 }
 
 #[cfg(test)]
@@ -172,6 +219,23 @@ mod tests {
         assert!(
             red.contains("meetingID=demo"),
             "non-secret param lost: {red}"
+        );
+    }
+
+    #[test]
+    fn extracts_signed_full_name_only_when_checksum_present() {
+        assert_eq!(
+            BbbMeetingUrl::extract_signed_full_name(
+                "https://bbb.example.org/bigbluebutton/api/join?fullName=Dr.+Alice+M%C3%BCller&meetingID=m1&checksum=abc123"
+            )
+            .as_deref(),
+            Some("Dr. Alice Müller")
+        );
+        assert_eq!(
+            BbbMeetingUrl::extract_signed_full_name(
+                "https://bbb.example.org/bigbluebutton/api/join?fullName=Unsigned&meetingID=m1"
+            ),
+            None
         );
     }
 }

@@ -122,6 +122,20 @@ impl ProtocolRegistry {
             Some(normalized.to_string())
         }
     }
+
+    /// Asks the matching registered provider (if any) whether `raw_url` embeds an authoritative
+    /// signed user display name (so UIs can pre-fill the name field without knowing protocol
+    /// query parameter formats).
+    pub fn extract_signed_display_name(&self, raw_url: &str) -> Option<String> {
+        if let Some(p) = self.detect(raw_url)
+            && let Some(name) = p.extract_signed_display_name(raw_url)
+        {
+            return Some(name);
+        }
+        self.providers
+            .iter()
+            .find_map(|p| p.extract_signed_display_name(raw_url))
+    }
 }
 
 /// Redacts SDES-SRTP master keys (`a=crypto:`), ICE passwords (`a=ice-pwd:`), and DTLS
