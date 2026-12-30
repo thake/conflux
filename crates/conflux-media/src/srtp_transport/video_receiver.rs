@@ -518,9 +518,19 @@ impl MultiStreamVideoReceiver {
                 let built_dec =
                     crate::hwaccel::build_video_decoder(crate::hwaccel::VideoCodec::H264, allow_hw)
                         .ok()?;
+                let is_hw = built_dec.is_hardware;
                 let dec_label = built_dec.display_label();
                 let parse = gst::ElementFactory::make("h264parse").build().ok();
                 let dec = built_dec.element;
+                if is_hw {
+                    // Verify HW decoder can actually initialize/acquire a session (NVDEC/V4L2-M2M
+                    // drivers often fail on READY once concurrent HW decode slots are exhausted).
+                    if dec.set_state(gst::State::Ready).is_err() {
+                        let _ = dec.set_state(gst::State::Null);
+                        return None;
+                    }
+                    let _ = dec.set_state(gst::State::Null);
+                }
                 let conv = gst::ElementFactory::make("videoconvert").build().ok()?;
                 let sink = if headless_test {
                     gst::ElementFactory::make("fakesink")
@@ -555,6 +565,15 @@ impl MultiStreamVideoReceiver {
                     let _ = branch_bin.set_state(gst::State::Null);
                     return None;
                 }
+                if pipe.add(&branch_bin).is_err() {
+                    let _ = branch_bin.set_state(gst::State::Null);
+                    return None;
+                }
+                if branch_bin.sync_state_with_parent().is_err() {
+                    let _ = pipe.remove(&branch_bin);
+                    let _ = branch_bin.set_state(gst::State::Null);
+                    return None;
+                }
                 Some((branch_bin, dec, sink, dec_label, ghost))
             };
             let hw_enabled = crate::hwaccel::is_hw_accel_enabled();
@@ -563,7 +582,7 @@ impl MultiStreamVideoReceiver {
                     if hw_enabled {
                         tracing::warn!(
                             ssrc,
-                            "Gallery H.264 HW branch link failed; falling back to software decoder"
+                            "Gallery H.264 HW branch failed to initialize; falling back to software decoder"
                         );
                         try_build_branch(false)
                     } else {
@@ -573,11 +592,6 @@ impl MultiStreamVideoReceiver {
             else {
                 return;
             };
-            if pipe.add(&branch_bin).is_err() {
-                let _ = branch_bin.set_state(gst::State::Null);
-                return;
-            }
-            let _ = branch_bin.sync_state_with_parent();
 
             let last_seen_ms = Arc::new(AtomicU64::new(now_ms));
             let last_seen_probe = Arc::clone(&last_seen_ms);

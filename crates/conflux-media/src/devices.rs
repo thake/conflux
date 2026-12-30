@@ -145,9 +145,27 @@ fn extract_target(d: &gstreamer::Device) -> Option<String> {
     {
         return Some(format!("pulse:{pa_name}"));
     }
-    // ALSA provider targets (`alsasrc` / `alsasink` `device=plughw:CARD=<card_id>,DEV=<dev>`).
-    // Note: `alsa.id` in gstalsadeviceprovider is the human PCM stream name (e.g. "ALC256 Analog"),
-    // NOT the ALSA card ID (`alsa.card_id`, e.g. "PCH") or numeric card index (`alsa.card`).
+    // ALSA provider targets (`alsasrc` / `alsasink`): `gstalsadeviceprovider` only exposes
+    // `alsa.card` and `alsa.id` (PCM stream name) in device properties, NOT `alsa.device`, so
+    // non-zero PCMs (e.g. HDMI `hw:0,8`, headset `hw:1,1`) must be read from the NULL-state
+    // template element's `device` property (never opens hardware) and rewritten `hw:` -> `plughw:`.
+    let is_alsa_api = props
+        .get::<String>("device.api")
+        .ok()
+        .is_some_and(|a| a.eq_ignore_ascii_case("alsa"));
+    if is_alsa_api
+        && let Ok(el) = d.create_element(None)
+        && el.find_property("device").is_some()
+        && let Some(raw_dev) = el.property::<Option<String>>("device")
+        && !raw_dev.is_empty()
+    {
+        let normalized = if let Some(rest) = raw_dev.strip_prefix("hw:") {
+            format!("plughw:{rest}")
+        } else {
+            raw_dev
+        };
+        return Some(format!("alsa:{normalized}"));
+    }
     if let Ok(path) = props.get::<String>("device.path")
         && (path.starts_with("plughw:")
             || path.starts_with("hw:")
@@ -155,7 +173,12 @@ fn extract_target(d: &gstreamer::Device) -> Option<String> {
             || path.starts_with("sysdefault:")
             || path.starts_with("front:"))
     {
-        return Some(format!("alsa:{path}"));
+        let normalized = if let Some(rest) = path.strip_prefix("hw:") {
+            format!("plughw:{rest}")
+        } else {
+            path
+        };
+        return Some(format!("alsa:{normalized}"));
     }
     let alsa_dev_idx = props
         .get::<i32>("alsa.device")

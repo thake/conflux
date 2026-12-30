@@ -398,10 +398,15 @@ pub fn decode_video_frames_to_png(
     if frames.is_empty() {
         return Ok((0, 0, 0, 0.0));
     }
+    let h264_dec = if gst::ElementFactory::find("avdec_h264").is_some() {
+        "h264parse ! avdec_h264"
+    } else {
+        "h264parse ! openh264dec"
+    };
     let (caps, decoder) = match codec.to_ascii_lowercase().as_str() {
         s if s.contains("h264") => (
             "video/x-h264,stream-format=byte-stream,alignment=au",
-            "h264parse ! avdec_h264",
+            h264_dec,
         ),
         s if s.contains("vp9") => ("video/x-vp9", "vp9dec"),
         _ => ("video/x-vp8", "vp8dec"),

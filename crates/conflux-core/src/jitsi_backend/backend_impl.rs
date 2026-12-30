@@ -173,10 +173,12 @@ impl MeetingBackend for JitsiBackend {
             let caps = conflux_media::probe_capabilities();
             let auto_codec = conflux_media::preferred_auto_video_codec();
             let av1_enc_ok = conflux_media::has_av1_encode_support();
+            let h264_enc_ok = conflux_media::has_h264_encode_support();
             let (_, planned_codec) = conflux_media::livekit_simulcast_codec_plan(
                 conflux_media::effective_video_codec_policy_override(),
                 auto_codec,
                 av1_enc_ok,
+                h264_enc_ok,
             );
             let hw_enc = match planned_codec {
                 "h264" => caps.h264_enc.as_deref(),

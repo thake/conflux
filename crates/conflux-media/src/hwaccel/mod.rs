@@ -468,6 +468,33 @@ pub fn has_av1_support() -> bool {
     has_av1_encode_support() && has_av1_decode_support()
 }
 
+/// Returns `true` when at least one usable local GStreamer H.264 **encoder** is available
+/// (honoring `--no-hw-accel` / Settings toggle and live-verified GPU capabilities).
+pub fn has_h264_encode_support() -> bool {
+    if gst::ElementFactory::find("x264enc").is_some()
+        || gst::ElementFactory::find("openh264enc").is_some()
+    {
+        return true;
+    }
+    is_hw_accel_enabled() && probe_capabilities().h264_enc.is_some()
+}
+
+/// Returns `true` when at least one usable local GStreamer H.264 **decoder** is available
+/// (honoring `--no-hw-accel` / Settings toggle and live-verified GPU capabilities).
+pub fn has_h264_decode_support() -> bool {
+    if gst::ElementFactory::find("avdec_h264").is_some()
+        || gst::ElementFactory::find("openh264dec").is_some()
+    {
+        return true;
+    }
+    is_hw_accel_enabled() && probe_capabilities().h264_dec.is_some()
+}
+
+/// Returns `true` when BOTH H.264 encode and decode are available on this host.
+pub fn has_h264_support() -> bool {
+    has_h264_encode_support() && has_h264_decode_support()
+}
+
 /// Returns a display summary of the active acceleration state without probing GPU drivers when
 /// hardware acceleration is disabled.
 pub fn active_summary_label() -> String {

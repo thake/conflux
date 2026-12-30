@@ -49,23 +49,27 @@ impl LiveKitSession {
             .await
             .map_err(|e| CoreError::Media(e.to_string()))?;
 
-        let (hw_auto_codec, av1_enc_ok, caps_snap) = tokio::task::spawn_blocking(|| {
-            (
-                conflux_media::preferred_auto_video_codec(),
-                conflux_media::has_av1_encode_support(),
-                conflux_media::probe_capabilities().clone(),
-            )
-        })
-        .await
-        .unwrap_or((
-            conflux_media::VideoCodec::Vp8,
-            false,
-            conflux_media::HwAccelCapabilities::default(),
-        ));
+        let (hw_auto_codec, av1_enc_ok, h264_enc_ok, caps_snap) =
+            tokio::task::spawn_blocking(|| {
+                (
+                    conflux_media::preferred_auto_video_codec(),
+                    conflux_media::has_av1_encode_support(),
+                    conflux_media::has_h264_encode_support(),
+                    conflux_media::probe_capabilities().clone(),
+                )
+            })
+            .await
+            .unwrap_or((
+                conflux_media::VideoCodec::Vp8,
+                false,
+                false,
+                conflux_media::HwAccelCapabilities::default(),
+            ));
         let (sim_policy, sim_codec_name) = conflux_media::livekit_simulcast_codec_plan(
             conflux_media::effective_video_codec_policy_override(),
             hw_auto_codec,
             av1_enc_ok,
+            h264_enc_ok,
         );
         // Check hardware encoder availability for the ACTUAL planned outbound codec (not any
         // arbitrary GPU encoder): e.g. NVIDIA/AMD have H.264 HW but no VP8 HW, so selecting

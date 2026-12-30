@@ -102,25 +102,32 @@ impl WebRtcPeer {
             || (cfg.screen_video
                 && cfg.screen_video_direction.unwrap_or(cfg.direction)
                     != WebRtcDirection::SendOnly);
-        let (hw_auto_codec, av1_ok) = tokio::task::spawn_blocking(move || {
+        let (hw_auto_codec, av1_ok, h264_ok) = tokio::task::spawn_blocking(move || {
             let av1 = match (sends_video, receives_video) {
                 (true, true) => hwaccel::has_av1_support(),
                 (true, false) => hwaccel::has_av1_encode_support(),
                 (false, true) => hwaccel::has_av1_decode_support(),
                 (false, false) => false,
             };
-            (hwaccel::preferred_auto_video_codec(), av1)
+            let h264 = match (sends_video, receives_video) {
+                (true, true) => hwaccel::has_h264_support(),
+                (true, false) => hwaccel::has_h264_encode_support(),
+                (false, true) => hwaccel::has_h264_decode_support(),
+                (false, false) => false,
+            };
+            (hwaccel::preferred_auto_video_codec(), av1, h264)
         })
         .await
-        .unwrap_or((VideoCodec::Vp8, false));
+        .unwrap_or((VideoCodec::Vp8, false, false));
         let effective_policy = codec_plan::resolve_offer_codec_policy(
             cfg.video_codec_policy,
             cfg.opus_vp8_only,
             policy_override,
             hw_auto_codec,
         );
-        let initial_codec = codec_plan::initial_codec_for_policy(effective_policy, av1_ok);
-        builder = codec_plan::configure_rtc_codecs(builder, effective_policy, av1_ok, false);
+        let initial_codec = codec_plan::initial_codec_for_policy(effective_policy, av1_ok, h264_ok);
+        builder =
+            codec_plan::configure_rtc_codecs(builder, effective_policy, av1_ok, h264_ok, false);
         let mut rtc = builder.build(Instant::now());
         sockets.register_host_candidates(&mut rtc)?;
         let gathered_srflx = sockets
@@ -370,29 +377,50 @@ impl WebRtcPeer {
                     .saturating_add(quality.config().audio_reserve_bps),
             ))));
         }
+        // Conflux does not ship H.265/H.266 decoders; disable str0m's defaults unconditionally so
+        // answering peers never accept undecodable HEVC/VVC tracks.
+        builder = builder.enable_h265(false).enable_h266(false);
         // Only apply local hardware-encode codec priority when the remote offer actually requests
         // local video transmission (e.g. Jitsi `sendrecv`/`recvonly`), preserving remote sender
-        // preference on receive-only subscriber offers (LiveKit/BBB 3.0 viewers).
+        // preference on receive-only subscriber offers (LiveKit/BBB 3.0 viewers) while filtering
+        // out codecs that lack local GStreamer decoders (AV1 / H.264 on stock Fedora/openSUSE).
         if codec_plan::offer_requests_local_video_send(&effective_offer) {
             let policy_override = if requested_codec_policy != WebRtcVideoCodecPolicy::Auto {
                 Some(requested_codec_policy)
             } else {
                 effective_video_codec_policy_override()
             };
-            let (hw_auto_codec, av1_ok) = tokio::task::spawn_blocking(|| {
+            let (hw_auto_codec, av1_ok, h264_ok) = tokio::task::spawn_blocking(|| {
                 (
                     hwaccel::preferred_auto_video_codec(),
                     hwaccel::has_av1_support(),
+                    hwaccel::has_h264_support(),
                 )
             })
             .await
-            .unwrap_or((VideoCodec::Vp8, false));
+            .unwrap_or((VideoCodec::Vp8, false, false));
             if let Some(answer_policy) = codec_plan::resolve_answer_codec_policy(
                 &effective_offer,
                 policy_override,
                 hw_auto_codec,
             ) {
-                builder = codec_plan::configure_rtc_codecs(builder, answer_policy, av1_ok, true);
+                builder =
+                    codec_plan::configure_rtc_codecs(builder, answer_policy, av1_ok, h264_ok, true);
+            }
+        } else {
+            let (av1_dec_ok, h264_dec_ok) = tokio::task::spawn_blocking(|| {
+                (
+                    hwaccel::has_av1_decode_support(),
+                    hwaccel::has_h264_decode_support(),
+                )
+            })
+            .await
+            .unwrap_or((false, false));
+            if !av1_dec_ok {
+                builder = builder.enable_av1(false);
+            }
+            if !h264_dec_ok {
+                builder = builder.enable_h264(false);
             }
         }
         let mut rtc = builder.build(Instant::now());

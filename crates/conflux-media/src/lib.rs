@@ -69,9 +69,9 @@ pub use error::{MediaError, Result};
 pub use hwaccel::{
     BuiltVideoDecoder, BuiltVideoEncoder, HwAccelCapabilities, VideoCodec, active_summary_label,
     build_video_decoder, build_video_encoder, force_disable_hw_accel, has_av1_decode_support,
-    has_av1_encode_support, has_av1_support, is_hw_accel_enabled, is_hw_accel_force_disabled,
-    preferred_auto_video_codec, preferred_hw_encode_codec, probe_capabilities,
-    set_hw_accel_enabled, should_prefer_h264_encode,
+    has_av1_encode_support, has_av1_support, has_h264_decode_support, has_h264_encode_support,
+    has_h264_support, is_hw_accel_enabled, is_hw_accel_force_disabled, preferred_auto_video_codec,
+    preferred_hw_encode_codec, probe_capabilities, set_hw_accel_enabled, should_prefer_h264_encode,
 };
 pub use quality::{
     AdaptiveBitrateConfig, AdaptiveVideoQuality, CameraResolutionPreset, RtcpVideoFeedback,

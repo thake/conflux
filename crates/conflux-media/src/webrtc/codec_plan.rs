@@ -102,11 +102,15 @@ pub fn livekit_simulcast_codec_plan(
     env_override: Option<WebRtcVideoCodecPolicy>,
     hw_auto_codec: VideoCodec,
     av1_ok: bool,
+    h264_ok: bool,
 ) -> (WebRtcVideoCodecPolicy, &'static str) {
     let raw_policy =
         env_override.unwrap_or_else(|| WebRtcVideoCodecPolicy::from_preferred_codec(hw_auto_codec));
     match raw_policy {
-        WebRtcVideoCodecPolicy::PreferH264 => (WebRtcVideoCodecPolicy::PreferH264, "h264"),
+        WebRtcVideoCodecPolicy::PreferH264 if h264_ok => {
+            (WebRtcVideoCodecPolicy::PreferH264, "h264")
+        }
+        WebRtcVideoCodecPolicy::PreferH264 => (WebRtcVideoCodecPolicy::PreferVp8, "vp8"),
         WebRtcVideoCodecPolicy::PreferVp9 => (WebRtcVideoCodecPolicy::PreferVp9, "vp9"),
         WebRtcVideoCodecPolicy::PreferAv1 if av1_ok => (WebRtcVideoCodecPolicy::PreferAv1, "av1"),
         WebRtcVideoCodecPolicy::PreferAv1 => (WebRtcVideoCodecPolicy::PreferVp9, "vp9"),
@@ -117,11 +121,16 @@ pub fn livekit_simulcast_codec_plan(
     }
 }
 
-/// Maps an effective [`WebRtcVideoCodecPolicy`] and `av1_ok` flag to its initial expected
-/// [`VideoCodec`] before the remote SDP answer arrives.
-pub(crate) fn initial_codec_for_policy(policy: WebRtcVideoCodecPolicy, av1_ok: bool) -> VideoCodec {
+/// Maps an effective [`WebRtcVideoCodecPolicy`] and `av1_ok`/`h264_ok` flags to its initial
+/// expected [`VideoCodec`] before the remote SDP answer arrives.
+pub(crate) fn initial_codec_for_policy(
+    policy: WebRtcVideoCodecPolicy,
+    av1_ok: bool,
+    h264_ok: bool,
+) -> VideoCodec {
     match policy {
-        WebRtcVideoCodecPolicy::PreferH264 => VideoCodec::H264,
+        WebRtcVideoCodecPolicy::PreferH264 if h264_ok => VideoCodec::H264,
+        WebRtcVideoCodecPolicy::PreferH264 => VideoCodec::Vp8,
         WebRtcVideoCodecPolicy::PreferVp9 => VideoCodec::Vp9,
         WebRtcVideoCodecPolicy::PreferAv1 if av1_ok => VideoCodec::Av1,
         WebRtcVideoCodecPolicy::PreferAv1 => VideoCodec::Vp9,
@@ -170,6 +179,7 @@ pub(crate) fn configure_rtc_codecs(
     mut builder: RtcConfig,
     policy: WebRtcVideoCodecPolicy,
     av1_ok: bool,
+    h264_ok: bool,
     include_extended_h264_profiles: bool,
 ) -> RtcConfig {
     match policy {
@@ -181,7 +191,9 @@ pub(crate) fn configure_rtc_codecs(
         }
         WebRtcVideoCodecPolicy::PreferH264 => {
             builder = builder.clear_codecs().enable_opus(true, false);
-            register_h264_profiles(&mut builder, include_extended_h264_profiles);
+            if h264_ok {
+                register_h264_profiles(&mut builder, include_extended_h264_profiles);
+            }
             builder = builder.enable_vp8(true).enable_vp9(true);
             if av1_ok {
                 builder = builder.enable_av1(true);
@@ -192,7 +204,9 @@ pub(crate) fn configure_rtc_codecs(
                 .clear_codecs()
                 .enable_opus(true, false)
                 .enable_vp9(true);
-            register_h264_profiles(&mut builder, include_extended_h264_profiles);
+            if h264_ok {
+                register_h264_profiles(&mut builder, include_extended_h264_profiles);
+            }
             builder = builder.enable_vp8(true);
             if av1_ok {
                 builder = builder.enable_av1(true);
@@ -204,7 +218,9 @@ pub(crate) fn configure_rtc_codecs(
                 builder = builder.enable_av1(true);
             }
             builder = builder.enable_vp9(true);
-            register_h264_profiles(&mut builder, include_extended_h264_profiles);
+            if h264_ok {
+                register_h264_profiles(&mut builder, include_extended_h264_profiles);
+            }
             builder = builder.enable_vp8(true);
         }
         WebRtcVideoCodecPolicy::PreferVp8 | WebRtcVideoCodecPolicy::Auto => {
@@ -212,7 +228,9 @@ pub(crate) fn configure_rtc_codecs(
                 .clear_codecs()
                 .enable_opus(true, false)
                 .enable_vp8(true);
-            register_h264_profiles(&mut builder, include_extended_h264_profiles);
+            if h264_ok {
+                register_h264_profiles(&mut builder, include_extended_h264_profiles);
+            }
             builder = builder.enable_vp9(true);
             if av1_ok {
                 builder = builder.enable_av1(true);
@@ -357,33 +375,67 @@ mod tests {
     #[test]
     fn livekit_simulcast_plan_aligns_policy_and_codec_name_with_hw_and_env() {
         assert_eq!(
-            livekit_simulcast_codec_plan(None, VideoCodec::H264, false),
+            livekit_simulcast_codec_plan(None, VideoCodec::H264, false, true),
             (WebRtcVideoCodecPolicy::PreferH264, "h264")
         );
         assert_eq!(
-            livekit_simulcast_codec_plan(None, VideoCodec::Vp9, false),
-            (WebRtcVideoCodecPolicy::PreferVp9, "vp9")
-        );
-        assert_eq!(
-            livekit_simulcast_codec_plan(None, VideoCodec::Vp8, false),
+            livekit_simulcast_codec_plan(None, VideoCodec::H264, false, false),
             (WebRtcVideoCodecPolicy::PreferVp8, "vp8")
         );
         assert_eq!(
-            livekit_simulcast_codec_plan(None, VideoCodec::Av1, true),
+            livekit_simulcast_codec_plan(None, VideoCodec::Vp9, false, true),
+            (WebRtcVideoCodecPolicy::PreferVp9, "vp9")
+        );
+        assert_eq!(
+            livekit_simulcast_codec_plan(None, VideoCodec::Vp8, false, true),
+            (WebRtcVideoCodecPolicy::PreferVp8, "vp8")
+        );
+        assert_eq!(
+            livekit_simulcast_codec_plan(None, VideoCodec::Av1, true, true),
             (WebRtcVideoCodecPolicy::PreferAv1, "av1")
         );
         assert_eq!(
-            livekit_simulcast_codec_plan(None, VideoCodec::Av1, false),
+            livekit_simulcast_codec_plan(None, VideoCodec::Av1, false, true),
             (WebRtcVideoCodecPolicy::PreferVp9, "vp9")
         );
         assert_eq!(
             livekit_simulcast_codec_plan(
                 Some(WebRtcVideoCodecPolicy::PreferVp8),
                 VideoCodec::H264,
-                true
+                true,
+                true,
             ),
             (WebRtcVideoCodecPolicy::PreferVp8, "vp8")
         );
+    }
+
+    #[test]
+    fn configure_rtc_codecs_omits_h264_when_unavailable_and_falls_back_to_vp8() {
+        assert_eq!(
+            initial_codec_for_policy(WebRtcVideoCodecPolicy::PreferH264, false, false),
+            VideoCodec::Vp8
+        );
+        assert_eq!(
+            initial_codec_for_policy(WebRtcVideoCodecPolicy::PreferH264, false, true),
+            VideoCodec::H264
+        );
+        let mut cfg = configure_rtc_codecs(
+            RtcConfig::new(),
+            WebRtcVideoCodecPolicy::PreferH264,
+            false,
+            false,
+            true,
+        );
+        let codecs: Vec<str0m::format::Codec> = cfg
+            .codec_config()
+            .params()
+            .iter()
+            .map(|p| p.spec().codec)
+            .collect();
+        assert!(!codecs.contains(&str0m::format::Codec::H264));
+        assert!(!codecs.contains(&str0m::format::Codec::H265));
+        assert!(!codecs.contains(&str0m::format::Codec::H266));
+        assert!(codecs.contains(&str0m::format::Codec::Vp8));
     }
 
     #[test]
