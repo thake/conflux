@@ -41,15 +41,6 @@ use conflux_media::{
     VideoPipeline, VideoSource, WebRtcAudioPlayer, WebRtcMicSender, WebRtcVideoDecoderTile,
     WebRtcVideoSender, play_sound_cue, play_test_chime, request_wayland_screencast,
 };
-use conflux_sfb::{AppSharingRole, MeetingEvent, MeetingState, NiceIceSession, SrtpKeyMaterial};
-use conflux_sfb::{
-    SharerFrameSource, activate_av_bridges, renegotiate_av_video_rw, run_appsharing_session,
-    start_av_negotiation_rw,
-};
-use conflux_sfb_media::{
-    MultiStreamVideoReceiver, RdpFrame, RemoteVideoStream, ScreenCaptureSource, SrtpAudioTransport,
-    SrtpEndpointConfig, SrtpVideoSender,
-};
 use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
@@ -72,10 +63,9 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
     let active_passphrase_mode = Rc::clone(&ctx.active_passphrase_mode);
     let active_polls = Arc::clone(&ctx.active_polls);
     let app = ctx.app.clone();
-    let sfb_media = Arc::clone(&ctx.sfb_media);
     let breakout_event_task = Arc::clone(&ctx.breakout_event_task);
     let cam_btn = ctx.meeting.cam_btn.clone();
-    let sfb_client_slot = Arc::clone(&ctx.sfb_client);
+    let native_media_slot = Arc::clone(&ctx.native_media_ctrl);
     let e2ee_entry = ctx.prejoin.e2ee_entry.clone();
     let in_breakout_mode = Arc::clone(&ctx.in_breakout_mode);
     let join_btn = ctx.prejoin.join_btn.clone();
@@ -117,11 +107,9 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
         let tx = ui_tx.clone();
         let sc_gen_share = Arc::clone(&session_gen);
         let media = Rc::clone(&media);
-        let sfb_share = Arc::clone(&sfb_client_slot);
-        let offer_slot = Arc::clone(&sfb_media.app_sharing_offer);
+        let native_share = Arc::clone(&native_media_slot);
         let share_btn_clone = share_btn.clone();
         let presenter_dock_share = presenter_dock_btn.clone();
-        let sharer_rx_share = Arc::clone(&sfb_media.sharer_frame_rx);
         let status_pill_share = status_pill.clone();
         let active_backend_share = Arc::clone(&active_backend);
         let ctx_share = Rc::clone(ctx);
@@ -189,77 +177,48 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                         }
                         return;
                     }
-                    let is_sfb = sfb_share.lock().ok().is_some_and(|g| g.is_some());
-                    if !is_sfb
-                        && active_backend_share
-                            .try_lock()
-                            .ok()
-                            .is_some_and(|g| g.is_some())
+                    let native_opt = native_share.lock().ok().and_then(|g| g.clone());
+                    if let Some(native) = native_opt {
+                        let share_audio =
+                            m.settings.share_screen_audio && ctx_share.can_audio.get();
+                        m.fake_screen_sharing = true;
+                        drop(m);
+                        if let Err(err) = native.start_fake_screenshare(rt.handle(), share_audio) {
+                            media.borrow_mut().fake_screen_sharing = false;
+                            let _ = tx.try_send(UiMsg::ActionErrorToast(format!(
+                                "Screen share failed: {err}"
+                            )));
+                        }
+                        return;
+                    }
+                    if active_backend_share
+                        .try_lock()
+                        .ok()
+                        .is_some_and(|g| g.is_some())
                     {
                         let _ = tx.try_send(UiMsg::ActionErrorToast(
                             "Screen sharing unavailable — media is not connected".into(),
                         ));
                         return;
                     }
-                    // SfB 2019 / SE (or synthetic test) outbound screen share alongside active SRTP webcam
+                    // Synthetic offline UI test mode (no backend connected): flip local share UI
+                    // state cleanly without opening an interactive Wayland portal dialog.
+                    m.fake_screen_sharing = true;
+                    m.start_screen_audio();
+                    presenter_dock_share.set_visible(true);
+                    set_dock_btn_state(
+                        &share_btn_clone,
+                        "screen-shared-symbolic",
+                        &tr("dock.stop_share"),
+                        DockStyle::Danger,
+                    );
+                    status_pill_share.set_tooltip_text(Some("Sharing screen (640x360)"));
                     drop(m);
-                    if crate::app::vbss::try_start_fake_vbss_share(&ctx_share) {
-                        return;
-                    }
-                    let mut m = media.borrow_mut();
-                    if let Ok((cap, frame_rx)) =
-                        ScreenCaptureSource::new_test_pattern("smpte", 640, 360)
-                    {
-                        m.screen_capture = Some(cap);
-                        m.fake_screen_sharing = true;
-                        m.start_screen_audio();
-                        presenter_dock_share.set_visible(true);
-                        set_dock_btn_state(
-                            &share_btn_clone,
-                            "screen-shared-symbolic",
-                            &tr("dock.stop_share"),
-                            DockStyle::Danger,
-                        );
-                        status_pill_share.set_tooltip_text(Some("Sharing screen (640x360)"));
-                        drop(m);
-                        crate::presenter_window::show_presenter_window_deferred(&media, false);
-                        if let Some(c) = sfb_share.lock().ok().and_then(|g| g.clone()) {
-                            let offer_slot = Arc::clone(&offer_slot);
-                            let rx_slot = Arc::clone(&sharer_rx_share);
-                            let tx_rdp = tx.clone();
-                            let sgen_rdp = sc_gen_share.load(std::sync::atomic::Ordering::SeqCst);
-                            rt.spawn(async move {
-                                *rx_slot.lock().await = Some((frame_rx, 640, 360));
-                                match c
-                                    .read()
-                                    .await
-                                    .start_application_sharing_with_role(AppSharingRole::Sharer)
-                                    .await
-                                {
-                                    Ok(offer) => {
-                                        *offer_slot.lock().await = Some(offer);
-                                    }
-                                    Err(e) => {
-                                        error!(error = %e, "Failed to start fake RDP screen sharing");
-                                        let _ = tx_rdp
-                                            .send(UiMsg::SessionScoped {
-                                                session_gen: sgen_rdp,
-                                                msg: Box::new(UiMsg::Conference(
-                                                    ConferenceEvent::ScreenShareFailed {
-                                                        reason: e.to_string(),
-                                                    },
-                                                )),
-                                            })
-                                            .await;
-                                    }
-                                }
-                            });
-                        }
-                        return;
-                    }
+                    crate::presenter_window::show_presenter_window_deferred(&media, false);
+                    return;
                 }
             }
-            if sfb_share.lock().ok().is_none_or(|g| g.is_none())
+            if native_share.lock().ok().is_none_or(|g| g.is_none())
                 && (!matches!(active_backend_share.try_lock(), Ok(g) if g.is_none())
                     || media.borrow().webrtc_media_started)
                 && media.borrow().webrtc_outbound_tx.is_none()
@@ -287,7 +246,9 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
             let x11_mon_rect = ctx_share
                 .window
                 .surface()
-                .and_then(|s| gtk4::prelude::WidgetExt::display(&ctx_share.window).monitor_at_surface(&s))
+                .and_then(|s| {
+                    gtk4::prelude::WidgetExt::display(&ctx_share.window).monitor_at_surface(&s)
+                })
                 .or_else(|| {
                     gtk4::prelude::WidgetExt::display(&ctx_share.window)
                         .monitors()
@@ -328,12 +289,11 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
 
     // Cleanly disconnect from the meeting if the window is closed or the process receives SIGTERM/SIGINT.
     {
-        let sfb_close = Arc::clone(&sfb_client_slot);
+        let native_close = Arc::clone(&native_media_slot);
         let backend_slot = Arc::clone(&active_backend);
         let parked_slot = Arc::clone(&parked_main_backend);
         let main_task_close = Arc::clone(&main_event_task);
         let br_task_close = Arc::clone(&breakout_event_task);
-        let sfb_media_close = Arc::clone(&sfb_media);
         let webrtc_start_gen_close = Arc::clone(&ctx.webrtc_start_gen);
         let webrtc_start_task_close = Arc::clone(&ctx.webrtc_start_task);
         let stage_close = ctx.meeting.stage_container.clone();
@@ -377,16 +337,18 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                 }
                 m.webrtc_outbound_tx = None;
                 m.drain_media_pipelines_async(&rt);
+                if let Some(h) = m.native_media_task.take() {
+                    h.abort();
+                }
+                if let Some(native) = m.native_media.take() {
+                    native.shutdown(rt.handle());
+                }
                 if let Some(h) = m.webrtc_rx_task.take() {
                     h.abort();
                 }
                 if let Some(h) = m.webrtc_speakers_task.take() {
                     h.abort();
                 }
-                if let Some(h) = m.rdp_task.take() {
-                    h.abort();
-                }
-                crate::app::vbss::clear_vbss_state(&mut m, &rt, &sfb_media_close.vbss_gen);
                 (m.popout_window.take(), m.presenter_window.take())
             };
             if let Some(pw) = pw_to_destroy {
@@ -400,15 +362,15 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                 w.set_child(None::<&gtk4::Widget>);
                 w.destroy();
             }
-            sfb_media_close.abort_sync_tasks();
-            if let Ok(mut g) = sfb_close.lock() {
-                *g = None;
+            if let Ok(mut g) = native_close.lock()
+                && let Some(native) = g.take()
+            {
+                native.shutdown(rt.handle());
             }
             let b = Arc::clone(&backend_slot);
             let p = Arc::clone(&parked_slot);
             let mt = Arc::clone(&main_task_close);
             let bt = Arc::clone(&br_task_close);
-            let sfb_m = Arc::clone(&sfb_media_close);
             rt.block_on(async move {
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async move {
                     if let Some(h) = mt.lock().await.take() {
@@ -417,7 +379,6 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                     if let Some(h) = bt.lock().await.take() {
                         h.abort();
                     }
-                    sfb_m.shutdown_on_exit().await;
                     if let Some(mut backend) = b.lock().await.take() {
                         let _ = backend.leave().await;
                     }

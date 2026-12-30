@@ -8,45 +8,25 @@ impl AppContext {
     /// presenter companion, and screen-sleep inhibition.
     pub(crate) fn teardown_media(&self) {
         let (popout_to_close, pw_to_hide, should_restore_main, was_auto_fs) = {
-            let expected_sgen = self.session_gen.load(Ordering::SeqCst);
-            let expected_wgen = self.webrtc_start_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            self.webrtc_start_gen.fetch_add(1, Ordering::SeqCst);
             self.screencast_gen.fetch_add(1, Ordering::SeqCst);
             self.portal_session_gen.fetch_add(1, Ordering::SeqCst);
-            self.sfb_media.bump_vbss_gen();
             self.screencast_request_in_flight.set(None);
             if let Ok(mut g) = self.webrtc_start_task.lock()
                 && let Some(h) = g.take()
             {
                 h.abort();
             }
-            self.sfb_media.abort_sync_tasks();
-            {
-                let sgen_ref = Arc::clone(&self.session_gen);
-                let wgen_ref = Arc::clone(&self.webrtc_start_gen);
-                let sfb_media = Arc::clone(&self.sfb_media);
-                self.rt.spawn(async move {
-                    let _ = sfb_media
-                        .teardown_media_if_owner(|| {
-                            sgen_ref.load(Ordering::SeqCst) == expected_sgen
-                                && wgen_ref.load(Ordering::SeqCst) == expected_wgen
-                        })
-                        .await;
-                });
+            if let Some(native) = self.active_native_media() {
+                native.teardown_media(self.rt.handle());
             }
             let mut m = self.media.borrow_mut();
             m.share_placement_gen = m.share_placement_gen.wrapping_add(1);
             m.auto_unfullscreen_placement_gen = None;
             m.release_call_inhibit(&self.app);
-            m.video_tx_port = None;
-            m.audio_endpoint = None;
-            m.local_audio_ssrc = None;
-            m.local_video_ssrc = None;
-            m.sdp_version = 0;
-            m.local_srtp_key = conflux_sfb::SrtpKeyMaterial::generate();
-            m.local_video_srtp_key = conflux_sfb::SrtpKeyMaterial::generate();
             m.stop_screenshare_pipelines_async(&self.rt);
             // Structurally reset ALL ephemeral per-meeting state (roster, pending swaps, polls,
-            // remote tiles, pins, unread chat, whiteboard/RDP flags, typing, reactions, timers).
+            // remote tiles, pins, unread chat, whiteboard/stage flags, typing, reactions, timers).
             m.reset_active_meeting();
             let was_auto_fs = std::mem::replace(&mut m.auto_fullscreened_for_share, false);
             m.prejoin_cam_wanted = false;
@@ -60,7 +40,6 @@ impl AppContext {
             m.webrtc_screen_quality = None;
             m.webrtc_sfu_subscribed_mask = None;
             m.webrtc_e2ee = None;
-            m.srtp_video_quality = None;
             let should_restore = m.take_restore_main_window();
             m.webrtc_simulcast_rids.clear();
             m.webrtc_video_codec = conflux_media::VideoCodec::Vp8;
@@ -72,16 +51,16 @@ impl AppContext {
             m.webrtc_audio_rx_packets.store(0, Ordering::Relaxed);
             m.webrtc_media_started = false;
             m.webrtc_media_pending = false;
+            m.native_media_started = false;
+            if let Some(h) = m.native_media_task.take() {
+                h.abort();
+            }
             if let Some(h) = m.webrtc_rx_task.take() {
                 h.abort();
             }
             if let Some(h) = m.webrtc_speakers_task.take() {
                 h.abort();
             }
-            if let Some(h) = m.rdp_task.take() {
-                h.abort();
-            }
-            super::super::vbss::clear_vbss_state(&mut m, &self.rt, &self.sfb_media.vbss_gen);
             (
                 m.popout_window.take(),
                 m.presenter_window.clone(),
@@ -182,13 +161,13 @@ impl AppContext {
     }
 
     /// Single source of truth for stopping an active local screen share across ALL protocols
-    /// (WebRTC, SfB VbSS, SfB Legacy RDP) — invoked from the dock Share button, Minimal Mode Stop,
+    /// (WebRTC and native media sessions) — invoked from the dock Share button, Minimal Mode Stop,
     /// capability revocation, and external GNOME/Wayland PipeWire termination.
     pub(crate) fn stop_local_screen_share(&self) -> bool {
         let (
             was_sharing,
             was_webrtc,
-            cleared_rdp,
+            cleared_stage_content,
             pw_to_hide,
             should_restore_main,
             should_unfullscreen,
@@ -198,21 +177,12 @@ impl AppContext {
             self.portal_session_gen.fetch_add(1, Ordering::SeqCst);
             m.share_placement_gen = m.share_placement_gen.wrapping_add(1);
             m.auto_unfullscreen_placement_gen = None;
-            let active = m.screencast.is_some()
-                || m.screen_capture.is_some()
-                || m.vbss_video_tx.is_some()
-                || m.webrtc_screen_tx.is_some()
-                || m.fake_screen_sharing;
+            let active = m.is_local_screen_sharing();
             if !active {
                 let restore = m.take_restore_main_window();
                 let unfs = std::mem::replace(&mut m.auto_fullscreened_for_share, false);
                 (false, false, false, None, restore, unfs)
             } else {
-                if let Some(h) = m.rdp_task.take() {
-                    h.abort();
-                }
-                self.sfb_media.abort_as_init_task();
-                crate::app::vbss::clear_vbss_state(&mut m, &self.rt, &self.sfb_media.vbss_gen);
                 let was_webrtc = m.webrtc_cmd_tx.is_some();
                 if was_webrtc && let Some(ref cmd_tx) = m.webrtc_cmd_tx {
                     let _ =
@@ -226,7 +196,7 @@ impl AppContext {
                 m.stop_screen_audio_async(&self.rt);
                 m.stop_screenshare_pipelines_async(&self.rt);
                 m.fake_screen_sharing = false;
-                let cleared_rdp = if !m.stage_is_whiteboard && m.stage_content_active {
+                let cleared_stage = if !m.stage_is_whiteboard && m.stage_content_active {
                     m.stage_content_active = false;
                     m.screen_popped_out = false;
                     m.stage_content_resolution = None;
@@ -240,7 +210,7 @@ impl AppContext {
                 (
                     true,
                     was_webrtc,
-                    cleared_rdp,
+                    cleared_stage,
                     m.presenter_window.clone(),
                     restore,
                     unfs,
@@ -260,7 +230,7 @@ impl AppContext {
         if !was_sharing {
             return false;
         }
-        if cleared_rdp {
+        if cleared_stage_content {
             self.meeting
                 .video_picture
                 .set_paintable(None::<&gdk::Paintable>);
@@ -288,14 +258,8 @@ impl AppContext {
         self.header
             .status_pill
             .set_tooltip_text(Some("Connected to meeting"));
-        if !was_webrtc && let Some(client) = self.active_sfb_client() {
-            let offer_slot = Arc::clone(&self.sfb_media.app_sharing_offer);
-            self.rt.spawn(async move {
-                *offer_slot.lock().await = None;
-                if let Err(e) = client.read().await.stop_application_sharing().await {
-                    tracing::error!(error = %e, "Stop RDP screen sharing failed");
-                }
-            });
+        if !was_webrtc && let Some(native) = self.active_native_media() {
+            native.stop_screenshare(self.rt.handle());
         }
         true
     }

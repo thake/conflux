@@ -42,6 +42,10 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
             {
                 *ctx.main_room_self_participant_id.borrow_mut() = Some(sid.clone());
             }
+            if let Some(native) = ctx.active_native_media() {
+                let local_name = name_entry_for_media.text().trim().to_string();
+                native.update_self_identity(Some(sid.clone()), local_name);
+            }
             let (changed, prev_restore) = {
                 let mut m = media.borrow_mut();
                 let prev_sid = m.self_participant_id.replace(sid.clone());
@@ -642,7 +646,11 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
             super::screen_share::handle_screen_share_stopped(ctx, presenter_id);
         }
         ConferenceEvent::ScreenShareFailed { reason } => {
-            super::super::vbss::handle_screen_share_failed(ctx, &reason);
+            if ctx.stack.visible_child_name().as_deref() != Some("meeting") {
+                return;
+            }
+            let _ = ctx.stop_local_screen_share();
+            ctx.show_toast(&format!("Screen share failed: {reason}"), 5);
         }
 
         ConferenceEvent::LocalAudioMuted(muted) => {
@@ -655,11 +663,8 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     if let Some(ref mic) = m.webrtc_mic {
                         mic.set_muted(true);
                     }
-                    // SfB 2019 audio runs on `m.srtp_audio` (not `webrtc_mic`): mute SRTP audio
-                    // immediately on host force-mute and stop any mixed desktop audio so live mic
-                    // audio never keeps transmitting while the UI shows red "Muted".
-                    if let Some(ref mut srtp) = m.srtp_audio {
-                        srtp.set_muted(true);
+                    if let Some(ref native) = m.native_media {
+                        let _ = native.set_mic_muted(true);
                         if m.screen_audio_active {
                             m.stop_screen_audio_async(&rt_for_media);
                         }
@@ -837,22 +842,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 if tiles_changed {
                     ctx.rebuild_stage();
                 }
-                let msis = Arc::clone(&ctx.sfb_media.active_video_msis);
-                rt_for_media.spawn(async move {
-                    let mut guard = msis.lock().await;
-                    if active {
-                        guard.insert(msi, name);
-                    } else {
-                        guard.remove(&msi);
-                    }
-                });
             }
-        }
-        ConferenceEvent::AudioVideoNegotiated { sdp_answer } => {
-            super::sfb_media::handle_audio_video_negotiated(ctx, sdp_answer);
-        }
-        ConferenceEvent::ApplicationSharingNegotiated { sdp_answer } => {
-            super::sfb_media::handle_application_sharing_negotiated(ctx, sdp_answer);
         }
         ConferenceEvent::Error(err) => {
             let err = conflux_common::redact_url_secrets(&err);

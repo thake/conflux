@@ -5,7 +5,11 @@ pub(super) fn handle_screen_share_started(
     presenter_id: String,
     presenter_name: String,
 ) {
-    let chat_list = ctx.meeting.chat_list.clone();
+    // Native media sessions manage screen-share takeover, viewer negotiation, and notices
+    // directly via `NativeMediaEvent`.
+    if ctx.active_native_media().is_some() {
+        return;
+    }
     let media = Rc::clone(&ctx.media);
     let name_entry = ctx.prejoin.name_entry.clone();
     let presenter_dock = ctx.meeting.presenter_dock_btn.clone();
@@ -36,13 +40,7 @@ pub(super) fn handle_screen_share_started(
     };
     let remote_takeover = {
         let m = media.borrow();
-        (m.screencast.is_some()
-            || m.screen_capture.is_some()
-            || m.webrtc_screen_tx.is_some()
-            || m.vbss_video_tx.is_some()
-            || m.fake_screen_sharing)
-            && !is_self_presenter
-            && presenter_name != "Presenter"
+        m.is_local_screen_sharing() && !is_self_presenter && presenter_name != "Presenter"
     };
     if remote_takeover {
         info!(%presenter_name, "Another participant took over screen sharing — stopping local share and switching to viewer");
@@ -54,11 +52,6 @@ pub(super) fn handle_screen_share_started(
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             m.share_placement_gen = m.share_placement_gen.wrapping_add(1);
             m.auto_unfullscreen_placement_gen = None;
-            if let Some(h) = m.rdp_task.take() {
-                h.abort();
-            }
-            ctx.sfb_media.abort_as_init_task();
-            super::super::vbss::clear_vbss_state(&mut m, &rt, &ctx.sfb_media.vbss_gen);
             m.stop_screen_audio_async(&rt);
             m.fake_screen_sharing = false;
             m.stop_screenshare_pipelines_async(&rt);
@@ -92,21 +85,12 @@ pub(super) fn handle_screen_share_started(
         );
         status_pill.set_tooltip_text(Some(&format!("Viewing {presenter_name}'s screen")));
     }
-    if let Some(sfb_c) = ctx.active_sfb_client()
-        && !is_self_presenter
-    {
-        let now_hhmm = jiff::Zoned::now().strftime("%H:%M").to_string();
-        append_chat_row_capped(
-            &chat_list,
-            &make_system_divider(&format!("{presenter_name} started sharing"), &now_hhmm),
-            MAX_CHAT_ROWS,
-        );
-        super::super::vbss::spawn_sfb_screen_viewer(ctx, sfb_c, presenter_id, remote_takeover);
-    }
 }
 
 pub(super) fn handle_screen_share_stopped(ctx: &Rc<AppContext>, presenter_id: String) {
-    let chat_list = ctx.meeting.chat_list.clone();
+    if ctx.active_native_media().is_some() {
+        return;
+    }
     let media = Rc::clone(&ctx.media);
     let presenter_dock_for_loop = ctx.meeting.presenter_dock_btn.clone();
     let share_btn_for_loop = ctx.meeting.share_btn.clone();
@@ -114,15 +98,6 @@ pub(super) fn handle_screen_share_stopped(ctx: &Rc<AppContext>, presenter_id: St
     let video_picture = ctx.meeting.video_picture.clone();
     let local_preview_for_loop = ctx.meeting.local_preview_frame.clone();
     let layout_btn_for_loop = ctx.header.layout_btn.clone();
-    let is_sfb = ctx.active_sfb_client().is_some();
-    if is_sfb {
-        let now_hhmm = jiff::Zoned::now().strftime("%H:%M").to_string();
-        append_chat_row_capped(
-            &chat_list,
-            &make_system_divider("Screen sharing stopped", &now_hhmm),
-            MAX_CHAT_ROWS,
-        );
-    }
     let (stopped_local, restored_layout) = {
         let mut m = media.borrow_mut();
         let is_local_presenter = presenter_id.is_empty()
@@ -134,15 +109,10 @@ pub(super) fn handle_screen_share_stopped(ctx: &Rc<AppContext>, presenter_id: St
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             m.share_placement_gen = m.share_placement_gen.wrapping_add(1);
             m.auto_unfullscreen_placement_gen = None;
-            let was_rdp_sharing = m.screen_capture.is_some();
-            if was_rdp_sharing && let Some(h) = m.rdp_task.take() {
-                h.abort();
-            }
-            let had_vbss = m.vbss_video_tx.is_some();
             let had_pipes = m.stop_screenshare_pipelines_async(&ctx.rt);
             let had_fake = std::mem::replace(&mut m.fake_screen_sharing, false);
             m.stop_screen_audio_async(&ctx.rt);
-            let stopped = was_rdp_sharing || had_pipes || had_vbss || had_fake;
+            let stopped = had_pipes || had_fake;
             if stopped && let Some(ref cmd_tx) = m.webrtc_cmd_tx {
                 let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
                     active: false,
@@ -257,7 +227,4 @@ pub(super) fn handle_screen_share_stopped(ctx: &Rc<AppContext>, presenter_id: St
         );
     }
     ctx.sync_whiteboard_toolbar_visibility();
-    if is_sfb {
-        crate::app::vbss::handle_rdp_screen_stopped(ctx);
-    }
 }

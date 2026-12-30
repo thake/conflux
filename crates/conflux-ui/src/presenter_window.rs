@@ -848,11 +848,7 @@ pub(crate) fn show_presenter_window_deferred(media: &Rc<RefCell<MediaState>>, fo
     glib::idle_add_local_once(move || {
         let (pw, allow) = {
             let m = media_c.borrow();
-            let still_sharing = m.webrtc_screen_tx.is_some()
-                || m.screen_capture.is_some()
-                || m.screencast.is_some()
-                || m.vbss_video_tx.is_some()
-                || m.fake_screen_sharing;
+            let still_sharing = m.is_local_screen_sharing();
             (
                 m.presenter_window.clone(),
                 still_sharing && (force || m.settings.presenter_window_on_share),

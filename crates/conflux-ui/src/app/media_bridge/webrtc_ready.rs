@@ -313,10 +313,8 @@ pub(super) fn handle_webrtc_media_ready(
                                             session_gen: rx_session_gen,
                                             webrtc_gen: rx_webrtc_gen,
                                             msg: Box::new(UiMsg::GalleryStreamLabeledAdded {
-                                                stream: RemoteVideoStream {
-                                                    ssrc,
-                                                    sink: tile.sink_element().clone(),
-                                                },
+                                                ssrc,
+                                                sink: tile.sink_element().clone(),
                                                 mid: Some(mid.clone()),
                                                 label: fmt_label,
                                             }),

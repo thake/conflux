@@ -22,7 +22,7 @@ async fn cms_unreachable_malformed_and_invalid_passcode_fail_cleanly() {
         "CMS must reject malformed URL"
     );
 
-    // 3. Wrong passcode returns CoreError::Auth
+    // 3. Wrong passcode returns CoreError::PasscodeRequired
     let mock = MockCmsServer::start(MockCmsConfig {
         expected_numeric_id: Some("5543327".into()),
         expected_passcode: Some("9850559056".into()),
@@ -35,8 +35,8 @@ async fn cms_unreachable_malformed_and_invalid_passcode_fail_cleanly() {
         .await
         .expect_err("wrong CMS passcode must fail");
     assert!(
-        matches!(err, CoreError::Auth(_)),
-        "expected CoreError::Auth on 401 invalidPasscode, got {err:?}"
+        matches!(err, CoreError::PasscodeRequired(_)),
+        "expected CoreError::PasscodeRequired on 401 invalidPasscode, got {err:?}"
     );
 
     // 4. HTTP 500 on /api/join fails cleanly without panic

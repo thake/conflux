@@ -20,13 +20,7 @@ pub(crate) fn wire_window_focus_and_chat_visibility_hooks(ctx: &Rc<AppContext>) 
             m.pip_drag_active = false;
             if m.ptt_active {
                 m.ptt_active = false;
-                if let Some(wmic) = m.webrtc_mic.as_ref() {
-                    wmic.set_muted(true);
-                    m.sync_webrtc_server_mic_mute();
-                }
-                if let Some(srtp) = m.srtp_audio.as_mut() {
-                    srtp.set_muted(true);
-                }
+                let _ = m.set_active_mic_muted_for_ptt(true);
                 if let Some(ref pw) = m.presenter_window {
                     pw.sync_control_states(&m);
                 }

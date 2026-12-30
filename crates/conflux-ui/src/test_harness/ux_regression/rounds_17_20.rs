@@ -397,40 +397,38 @@ pub(super) async fn run_rounds_17_20(
                 ));
         }
 
-        // While on Lobby, SrtpAudioReady / SrtpVideoReady must be ignored
+        // While on Lobby, NativeMedia events must be ignored
         let _ = ui_tx_u
             .send(UiMsg::Conference(ConferenceEvent::StateChanged(
                 ConferenceState::InLobby,
             )))
             .await;
         tick().await;
+        let frame_slot = Arc::new(std::sync::Mutex::new(Some(
+            conflux_media::NativeMediaFrame {
+                width: 4,
+                height: 4,
+                rgba: vec![255u8; 64],
+            },
+        )));
+        let pending_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let _ = ui_tx_u
-            .send(UiMsg::SrtpAudioReady {
-                local_rx_port: 54321,
-                remote_tx_port: 54322,
-                remote_key: [0u8; 30],
-                local_ssrc: 1_234_567_000,
-            })
+            .send(UiMsg::NativeMedia(
+                conflux_media::NativeMediaEvent::AudioStarted { mic_muted: false },
+            ))
             .await;
         let _ = ui_tx_u
-            .send(UiMsg::SrtpVideoReady {
-                local_rx_port: 54323,
-                remote_tx_port: 54324,
-                remote_key: [0u8; 30],
-                payload_type: 121,
-                local_ssrc: 1_234_568_000,
-                video_quality: None,
-            })
+            .send(UiMsg::NativeMedia(
+                conflux_media::NativeMediaEvent::ScreenShareFrameReady {
+                    slot: frame_slot,
+                    pending: pending_flag,
+                },
+            ))
             .await;
         tick().await;
-        let (ep_set, vport_set) = {
-            let m = media_u.borrow();
-            (m.audio_endpoint.is_some(), m.video_tx_port.is_some())
-        };
-        if ep_set || vport_set {
-            failures.push(format!(
-                    "R20.1c: SrtpAudioReady/SrtpVideoReady activated SRTP media while on Lobby (audio_ep={ep_set}, video_port={vport_set})"
-                ));
+        let leaked_stage = media_u.borrow().stage_content_active;
+        if leaked_stage {
+            failures.push("R20.1c: NativeMediaEvent activated media stage while on Lobby".into());
         }
         leave_btn_u.emit_clicked();
         tick().await;

@@ -454,22 +454,16 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
                 stats_audio_t.set_text(&m.audio_stats_summary());
                 let ssrcs: Vec<String> =
                     m.remote_tiles.iter().map(|t| t.ssrc.to_string()).collect();
+                let native_tel = m.native_media.as_ref().map(|n| n.telemetry());
                 let tx_codec_str = m
                     .webrtc_video_tx
                     .as_ref()
                     .map(|v| format!(" · Enc: {}", v.encoder_label()))
                     .or_else(|| {
-                        m.srtp_video_tx.as_ref().map(|s| {
-                            format!(
-                                " · Enc: H.264 ({}, {})",
-                                s.encoder_name(),
-                                if s.is_hardware_encoder() {
-                                    "GPU"
-                                } else {
-                                    "CPU"
-                                }
-                            )
-                        })
+                        native_tel
+                            .as_ref()
+                            .and_then(|t| t.tx_video_encoder_label.as_ref())
+                            .map(|lbl| format!(" · Enc: {lbl}"))
                     })
                     .unwrap_or_else(|| {
                         if m.webrtc_outbound_tx.is_some() {
@@ -481,7 +475,11 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
                 let tx_quality_str = m
                     .webrtc_quality
                     .as_ref()
-                    .or(m.srtp_video_quality.as_ref())
+                    .or_else(|| {
+                        native_tel
+                            .as_ref()
+                            .and_then(|t| t.tx_video_quality.as_ref())
+                    })
                     .map(|q| format!(" · Tx: {}", q.summary()))
                     .unwrap_or_default();
                 if ssrcs.is_empty() {
@@ -541,8 +539,11 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
                         "Screen Share: {res} ({}% zoom)",
                         (m.screen_zoom * 100.0).round() as i32
                     ));
-                } else if m.screen_capture.is_some() {
-                    stats_screen_t.set_text("Screen Share: Sharing your screen (16bpp RLE)");
+                } else if let Some(lbl) = native_tel
+                    .as_ref()
+                    .and_then(|t| t.screen_share_label.as_deref())
+                {
+                    stats_screen_t.set_text(&format!("Screen Share: {lbl}"));
                 } else {
                     stats_screen_t.set_text("Screen Share: Inactive");
                 }
@@ -569,28 +570,25 @@ pub(crate) fn spawn_polling_timers(ctx: &Rc<AppContext>, is_snapshot: bool) {
 }
 
 pub(crate) fn format_diagnostics_hud_text(m: &crate::state::MediaState) -> String {
+    let native_tel = m.native_media.as_ref().map(|n| n.telemetry());
     let codec_line = m
         .webrtc_video_tx
         .as_ref()
         .map(|v| format!("{} ({}p)", v.encoder_label(), v.current_encoded_height()))
         .or_else(|| {
-            m.srtp_video_tx.as_ref().map(|s| {
-                format!(
-                    "H.264 ({}, {})",
-                    s.encoder_name(),
-                    if s.is_hardware_encoder() {
-                        "GPU"
-                    } else {
-                        "CPU"
-                    }
-                )
-            })
+            native_tel
+                .as_ref()
+                .and_then(|t| t.tx_video_encoder_label.clone())
         })
         .unwrap_or_else(|| format!("{} (camera off)", m.webrtc_video_codec.as_str()));
     let quality_line = m
         .webrtc_quality
         .as_ref()
-        .or(m.srtp_video_quality.as_ref())
+        .or_else(|| {
+            native_tel
+                .as_ref()
+                .and_then(|t| t.tx_video_quality.as_ref())
+        })
         .map(|q| {
             format!(
                 "{} · {} kbps · loss {:.1}% · {} adapts",
@@ -624,10 +622,10 @@ pub(crate) fn format_diagnostics_hud_text(m: &crate::state::MediaState) -> Strin
         .as_ref()
         .map(|w| w.sent_packet_count())
         .unwrap_or(0);
-    let audio_rx = m
-        .srtp_audio
+    let audio_rx = native_tel
         .as_ref()
-        .map(|s| s.rx_decoded_frames())
+        .filter(|t| t.audio_active)
+        .map(|t| t.rx_audio_frames)
         .unwrap_or_else(|| {
             m.webrtc_audio_rx_packets
                 .load(std::sync::atomic::Ordering::Relaxed)
@@ -638,10 +636,7 @@ pub(crate) fn format_diagnostics_hud_text(m: &crate::state::MediaState) -> Strin
         .filter(|t| crate::state::is_screen_share_tile(t.ssrc, &t.label))
         .count()
         + usize::from(m.stage_content_active && !m.stage_is_whiteboard);
-    let local_sharing = m.webrtc_screen_tx.is_some()
-        || m.vbss_video_tx.is_some()
-        || m.screen_capture.is_some()
-        || m.fake_screen_sharing;
+    let local_sharing = m.is_local_screen_sharing();
     let screen_line = match (local_sharing, remote_ss_count) {
         (true, 0) => "Sharing local screen".to_string(),
         (true, n) => format!("Sharing local screen (+ {n} remote)"),

@@ -6,6 +6,14 @@
 mod e2e;
 mod media_e2e;
 mod self_test;
+#[cfg(all(
+    feature = "protocol-sfb",
+    feature = "protocol-bbb",
+    feature = "protocol-cms",
+    feature = "protocol-jitsi",
+    feature = "protocol-livekit",
+    feature = "protocol-matrix"
+))]
 mod ux_regression;
 
 use crate::state::{MediaState, UiMsg};
@@ -16,7 +24,28 @@ use std::sync::{Arc, OnceLock};
 pub(crate) use e2e::spawn_bbb_e2e_test;
 pub(crate) use media_e2e::spawn_media_e2e_test;
 pub(crate) use self_test::spawn_self_test;
+#[cfg(all(
+    feature = "protocol-sfb",
+    feature = "protocol-bbb",
+    feature = "protocol-cms",
+    feature = "protocol-jitsi",
+    feature = "protocol-livekit",
+    feature = "protocol-matrix"
+))]
 pub(crate) use ux_regression::spawn_ux_regression_test;
+
+#[cfg(not(all(
+    feature = "protocol-sfb",
+    feature = "protocol-bbb",
+    feature = "protocol-cms",
+    feature = "protocol-jitsi",
+    feature = "protocol-livekit",
+    feature = "protocol-matrix"
+)))]
+pub(crate) fn spawn_ux_regression_test(h: TestHarnessHandles) {
+    tracing::error!("UX regression harness requires all 6 protocol-* features enabled");
+    gtk4::prelude::ApplicationExt::quit(&h.app);
+}
 
 static UX_FILTER_OVERRIDE: OnceLock<Option<String>> = OnceLock::new();
 
@@ -30,6 +59,7 @@ pub fn set_ux_filter(filter: Option<String>) {
 
 /// Returns `true` if the UX regression case `case_id` should run under the active
 /// `CONFLUX_UX_FILTER` / `--ux-filter` setting (case-insensitive substring match).
+#[allow(dead_code)]
 pub(crate) fn ux_should_run(case_id: &str) -> bool {
     if let Some(override_filter) = UX_FILTER_OVERRIDE.get() {
         return match override_filter {
@@ -50,6 +80,7 @@ pub(crate) fn ux_should_run(case_id: &str) -> bool {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone)]
 pub(crate) struct TestHarnessHandles {
     pub(crate) active_backend:

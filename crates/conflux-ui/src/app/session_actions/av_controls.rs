@@ -9,7 +9,7 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
     let app = ctx.app.clone();
     let breakout_event_task = Arc::clone(&ctx.breakout_event_task);
     let cam_btn = ctx.meeting.cam_btn.clone();
-    let sfb_client_slot = Arc::clone(&ctx.sfb_client);
+    let native_media_slot = Arc::clone(&ctx.native_media_ctrl);
     let e2ee_entry = ctx.prejoin.e2ee_entry.clone();
     let in_breakout_mode = Arc::clone(&ctx.in_breakout_mode);
     let join_btn = ctx.prejoin.join_btn.clone();
@@ -22,7 +22,6 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
     let mic_btn = ctx.meeting.mic_btn.clone();
     let mic_level_bar = ctx.settings.mic_level_bar.clone();
     let name_entry = ctx.prejoin.name_entry.clone();
-    let nice_ice = Arc::clone(&ctx.sfb_media.nice_ice);
     let parked_main_backend = Arc::clone(&ctx.parked_main_backend);
     let pending_leave_task = Arc::clone(&ctx.pending_leave_task);
     let prejoin_mic_bar = ctx.prejoin.prejoin_mic_bar.clone();
@@ -51,7 +50,7 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
         let media = Rc::clone(&media);
         let mic_btn_clone = mic_btn.clone();
         let active_backend_mic = Arc::clone(&active_backend);
-        let sfb_mic = Arc::clone(&sfb_client_slot);
+        let native_mic = Arc::clone(&native_media_slot);
         let tx_mic_err = ui_tx.clone();
         let can_audio_mic = Rc::clone(&ctx.can_audio);
         mic_btn.connect_clicked(move |_| {
@@ -120,7 +119,33 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                 }
                 return;
             }
-            if sfb_mic.lock().ok().is_none_or(|g| g.is_none())
+            if let Some(native) = m.native_media.as_ref() {
+                let t = native.telemetry();
+                if t.audio_active {
+                    let next = !t.mic_muted;
+                    native.set_mic_muted(next);
+                    let mic_lbl = tr(if next { "dock.muted" } else { "dock.mic" });
+                    set_dock_btn_state(
+                        &mic_btn_clone,
+                        if next {
+                            "microphone-disabled-symbolic"
+                        } else {
+                            "audio-input-microphone-symbolic"
+                        },
+                        &mic_lbl,
+                        if next {
+                            DockStyle::Danger
+                        } else {
+                            DockStyle::Normal
+                        },
+                    );
+                    if let Some(ref pw) = m.presenter_window {
+                        pw.sync_control_states(&m);
+                    }
+                    return;
+                }
+            }
+            if native_mic.lock().ok().is_none_or(|g| g.is_none())
                 && active_backend_mic
                     .try_lock()
                     .ok()
@@ -129,29 +154,6 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                 let _ = tx_mic_err.try_send(UiMsg::ActionErrorToast(
                     "Microphone unavailable — audio media is not connected".into(),
                 ));
-                return;
-            }
-            if let Some(srtp) = m.srtp_audio.as_mut() {
-                let next = !srtp.is_muted();
-                srtp.set_muted(next);
-                let mic_lbl = tr(if next { "dock.muted" } else { "dock.mic" });
-                set_dock_btn_state(
-                    &mic_btn_clone,
-                    if next {
-                        "microphone-disabled-symbolic"
-                    } else {
-                        "audio-input-microphone-symbolic"
-                    },
-                    &mic_lbl,
-                    if next {
-                        DockStyle::Danger
-                    } else {
-                        DockStyle::Normal
-                    },
-                );
-                if let Some(ref pw) = m.presenter_window {
-                    pw.sync_control_states(&m);
-                }
                 return;
             }
             if m.audio.is_none() {
@@ -190,8 +192,7 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
 
     {
         let media = Rc::clone(&media);
-        let sfb_cam = Arc::clone(&sfb_client_slot);
-        let nice_ice = Arc::clone(&nice_ice);
+        let native_cam = Arc::clone(&native_media_slot);
         let rt = Arc::clone(&rt);
         let video_picture = video_picture.clone();
         let stage_container_cam = ctx.meeting.stage_container.clone();
@@ -332,7 +333,81 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                 info!("WebRTC media bridge still connecting; queued webcam activation");
                 return;
             }
-            if sfb_cam.lock().ok().is_none_or(|g| g.is_none())
+            if let Some(native) = m.native_media.clone() {
+                if native.telemetry().camera_active {
+                    let _ = native.set_camera_active(
+                        rt.handle(),
+                        false,
+                        m.selected_camera.clone(),
+                        Arc::clone(&m.background_effect),
+                    );
+                    local_preview_picture.set_paintable(None::<&gdk::Paintable>);
+                    local_preview_frame.set_visible(false);
+                    set_dock_btn_state(
+                        &cam_btn_clone,
+                        "camera-disabled-symbolic",
+                        &tr("dock.camera"),
+                        DockStyle::Danger,
+                    );
+                    if let Some(ref pw) = m.presenter_window {
+                        pw.sync_control_states(&m);
+                    }
+                    let need_stage_sync =
+                        m.settings.enlarge_self_view || m.docked_self_tile.is_some();
+                    drop(m);
+                    if need_stage_sync {
+                        rebuild_stage(
+                            &stage_container_cam,
+                            &video_picture,
+                            &local_preview_frame,
+                            &media,
+                            &layout_btn_cam,
+                        );
+                    }
+                    return;
+                }
+                match native.set_camera_active(
+                    rt.handle(),
+                    true,
+                    m.selected_camera.clone(),
+                    Arc::clone(&m.background_effect),
+                ) {
+                    Ok(preview_opt) => {
+                        if let Some(sink) = preview_opt {
+                            let paintable = crate::video_paintable::coalesce_video_paintable(
+                                sink.property::<gdk::Paintable>("paintable"),
+                            );
+                            local_preview_picture.set_paintable(Some(&paintable));
+                            local_preview_frame.set_visible(m.should_show_floating_self_pip());
+                        }
+                        set_dock_btn_state(
+                            &cam_btn_clone,
+                            "camera-web-symbolic",
+                            &tr("dock.camera"),
+                            DockStyle::Normal,
+                        );
+                        if let Some(ref pw) = m.presenter_window {
+                            pw.sync_control_states(&m);
+                        }
+                        let need_stage_sync = m.settings.enlarge_self_view;
+                        drop(m);
+                        if need_stage_sync {
+                            rebuild_stage(
+                                &stage_container_cam,
+                                &video_picture,
+                                &local_preview_frame,
+                                &media,
+                                &layout_btn_cam,
+                            );
+                        }
+                        return;
+                    }
+                    Err(e) => {
+                        error!(error = %e, "Native webcam sender start failed, falling back to local preview");
+                    }
+                }
+            }
+            if native_cam.lock().ok().is_none_or(|g| g.is_none())
                 && active_backend_cam
                     .try_lock()
                     .ok()
@@ -343,46 +418,18 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                 ));
                 return;
             }
-            if m.srtp_video_tx.is_some() || m.video.is_some() {
-                let old_srtp = m.srtp_video_tx.take();
-                let old_vid = m.video.take();
-                rt.spawn_blocking(move || {
-                    drop(old_srtp);
-                    drop(old_vid);
-                });
+            if let Some(old_vid) = m.video.take() {
+                rt.spawn_blocking(move || drop(old_vid));
                 local_preview_picture.set_paintable(None::<&gdk::Paintable>);
                 local_preview_frame.set_visible(false);
-                if m.srtp_video_rx.is_none() {
-                    video_picture.set_paintable(None::<&gdk::Paintable>);
-                }
-                                set_dock_btn_state(
-                                    &cam_btn_clone,
-                                    "camera-disabled-symbolic",
-                                    &tr("dock.camera"),
-                                    DockStyle::Danger,
-                                );
-                                if let Some(ref pw) = m.presenter_window {
-                                    pw.sync_control_states(&m);
-                                }
-                                if m.video_tx_port.is_some() {
-                    m.sdp_version += 1;
-                    let ver = m.sdp_version;
-                    let ak = m.local_srtp_key.to_sdp_inline_base64();
-                    let vk = m.local_video_srtp_key.to_sdp_inline_base64();
-                    let sfb_opt = sfb_cam.lock().ok().and_then(|g| g.clone());
-                    let nice_ice = Arc::clone(&nice_ice);
-                    if let Some(client) = sfb_opt {
-                        rt.spawn(async move {
-                            let guard = nice_ice.lock().await;
-                            if let Some(n) = guard.as_ref()
-                                && let Err(e) =
-                                    renegotiate_av_video_rw(&client, n, &ak, Some(&vk), ver, true)
-                                        .await
-                            {
-                                error!(error = %e, "Camera-off UCWA renegotiation failed");
-                            }
-                        });
-                    }
+                set_dock_btn_state(
+                    &cam_btn_clone,
+                    "camera-disabled-symbolic",
+                    &tr("dock.camera"),
+                    DockStyle::Danger,
+                );
+                if let Some(ref pw) = m.presenter_window {
+                    pw.sync_control_states(&m);
                 }
                 let need_stage_sync = m.settings.enlarge_self_view || m.docked_self_tile.is_some();
                 drop(m);
@@ -396,92 +443,6 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                     );
                 }
                 return;
-            }
-            if let Some(v_tx_port) = m.video_tx_port {
-                let vcfg = SrtpEndpointConfig {
-                    local_bind_port: 0,
-                    remote_host: "127.0.0.1".into(),
-                    remote_port: v_tx_port,
-                    local_key: m.local_video_srtp_key.raw,
-                    remote_key: m.local_video_srtp_key.raw,
-                };
-                match SrtpVideoSender::new_webcam_with_device_effect_and_ssrc(
-                    &vcfg,
-                    m.video_payload_type,
-                    true,
-                    m.selected_camera.as_deref(),
-                    Some(Arc::clone(&m.background_effect)),
-                    m.local_video_ssrc,
-                ) {
-                    Ok(tx) => {
-                        if let Some(sink) = tx.preview_sink_element() {
-                            let paintable = crate::video_paintable::coalesce_video_paintable(
-                                sink.property::<gdk::Paintable>("paintable"),
-                            );
-                            local_preview_picture.set_paintable(Some(&paintable));
-                            local_preview_frame.set_visible(m.should_show_floating_self_pip());
-                        }
-                        if let Some(ref q) = m.srtp_video_quality {
-                            tx.set_quality_controller(Arc::clone(q));
-                        }
-                        if let Err(e) = tx.start() {
-                            error!(error = %e, "Failed to start live SRTP webcam sender");
-                            local_preview_picture.set_paintable(None::<&gdk::Paintable>);
-                            local_preview_frame.set_visible(false);
-                        } else {
-                            info!("Started live SRTP webcam sender (pt={})", m.video_payload_type);
-                            m.srtp_video_tx = Some(tx);
-                            set_dock_btn_state(
-                                &cam_btn_clone,
-                                "camera-web-symbolic",
-                                &tr("dock.camera"),
-                                DockStyle::Normal,
-                            );
-                            if let Some(ref pw) = m.presenter_window {
-                                pw.sync_control_states(&m);
-                            }
-                            if m.sdp_version > 0 {
-                                m.sdp_version += 1;
-                                let ver = m.sdp_version;
-                                let ak = m.local_srtp_key.to_sdp_inline_base64();
-                                let vk = m.local_video_srtp_key.to_sdp_inline_base64();
-                                let sfb_opt = sfb_cam.lock().ok().and_then(|g| g.clone());
-                                let nice_ice = Arc::clone(&nice_ice);
-                                if let Some(client) = sfb_opt {
-                                    rt.spawn(async move {
-                                        let guard = nice_ice.lock().await;
-                                        if let Some(n) = guard.as_ref()
-                                            && let Err(e) = renegotiate_av_video_rw(
-                                                &client,
-                                                n,
-                                                &ak,
-                                                Some(&vk),
-                                                ver,
-                                                false,
-                                            )
-                                            .await
-                                        {
-                                            error!(error = %e, "Camera-on UCWA renegotiation failed");
-                                        }
-                                    });
-                                }
-                            }
-                            let need_stage_sync = m.settings.enlarge_self_view;
-                            drop(m);
-                            if need_stage_sync {
-                                rebuild_stage(
-                                    &stage_container_cam,
-                                    &video_picture,
-                                    &local_preview_frame,
-                                    &media,
-                                    &layout_btn_cam,
-                                );
-                            }
-                            return;
-                        }
-                    }
-                    Err(e) => error!(error = %e, "SRTP webcam sender init failed, falling back to local preview"),
-                }
             }
             match VideoPipeline::new_with_device_and_effect(
                 VideoSource::Webcam,
@@ -538,7 +499,7 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
         let media = Rc::clone(&media);
         let speaker_btn_clone = speaker_btn.clone();
         speaker_btn.connect_clicked(move |_| {
-            let mut m = media.borrow_mut();
+            let m = media.borrow();
             if m.webrtc_mic.is_some() || m.webrtc_speaker_dev_tx.is_some() {
                 let prev = m
                     .webrtc_speaker_muted
@@ -563,24 +524,27 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                 );
                 return;
             }
-            if let Some(srtp) = m.srtp_audio.as_mut() {
-                let next = !srtp.is_speaker_muted();
-                srtp.set_speaker_muted(next);
-                let spk_lbl = tr(if next { "dock.muted" } else { "dock.audio" });
-                set_dock_btn_state(
-                    &speaker_btn_clone,
-                    if next {
-                        "audio-volume-muted-symbolic"
-                    } else {
-                        "audio-volume-high-symbolic"
-                    },
-                    &spk_lbl,
-                    if next {
-                        DockStyle::Danger
-                    } else {
-                        DockStyle::Normal
-                    },
-                );
+            if let Some(native) = m.native_media.as_ref() {
+                let t = native.telemetry();
+                if t.audio_active {
+                    let next = !t.speaker_muted;
+                    native.set_speaker_muted(next);
+                    let spk_lbl = tr(if next { "dock.muted" } else { "dock.audio" });
+                    set_dock_btn_state(
+                        &speaker_btn_clone,
+                        if next {
+                            "audio-volume-muted-symbolic"
+                        } else {
+                            "audio-volume-high-symbolic"
+                        },
+                        &spk_lbl,
+                        if next {
+                            DockStyle::Danger
+                        } else {
+                            DockStyle::Normal
+                        },
+                    );
+                }
             }
         });
     }

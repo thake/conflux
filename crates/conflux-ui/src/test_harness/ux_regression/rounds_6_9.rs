@@ -162,7 +162,6 @@ pub(super) async fn run_rounds_6_9(
         *ran_cases += 1;
         stack_u.set_visible_child_name("meeting");
         media_u.borrow_mut().stage_content_active = false;
-        media_u.borrow_mut().screen_capture = None;
         media_u.borrow_mut().fake_screen_sharing = true;
         stats_popover_u.popup();
         glib::timeout_future(std::time::Duration::from_millis(1200)).await;
@@ -253,7 +252,6 @@ pub(super) async fn run_rounds_6_9(
         {
             let mut m = media_u.borrow_mut();
             m.stage_content_active = false;
-            m.screen_capture = None;
             m.webrtc_screen_tx = None;
             m.fake_screen_sharing = false;
             let dummy_tex: gtk4::gdk::Paintable = gtk4::gdk::MemoryTexture::new(
@@ -341,7 +339,6 @@ pub(super) async fn run_rounds_6_9(
             let mut m = media_u.borrow_mut();
             m.settings.presenter_window_on_share = true;
             m.webrtc_screen_tx = None;
-            m.screen_capture = None;
             m.screencast = None;
             m.fake_screen_sharing = false;
         }
@@ -875,7 +872,7 @@ pub(super) async fn run_rounds_6_9(
         prejoin_mic_bar_u.set_fraction(0.65);
         test_mic_btn_u.set_label(&tr("settings.stop_test"));
         mic_level_bar_u.set_fraction(0.65);
-        media_u.borrow_mut().av_started = true; // avoid spawning SfB ICE gather during synthetic state check
+        media_u.borrow_mut().native_media_started = true; // avoid spawning native media gather during synthetic state check
         let _ = ui_tx_u
             .send(UiMsg::Conference(ConferenceEvent::StateChanged(
                 ConferenceState::Connected,
@@ -896,7 +893,7 @@ pub(super) async fn run_rounds_6_9(
                     prejoin_mic_bar_u.fraction(),
                 ));
         }
-        media_u.borrow_mut().av_started = false;
+        media_u.borrow_mut().native_media_started = false;
     }
 
     // =========================================================================

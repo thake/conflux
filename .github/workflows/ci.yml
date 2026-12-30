@@ -89,6 +89,12 @@ jobs:
           cargo check --locked -p conflux-cli --no-default-features --features protocol-cms
           cargo check --locked -p conflux-cli --no-default-features --features protocol-jitsi
           cargo check --locked -p conflux-cli --no-default-features --features protocol-matrix
+          cargo check --locked -p conflux-ui --no-default-features --features protocol-sfb
+          cargo check --locked -p conflux-ui --no-default-features --features protocol-bbb
+          cargo check --locked -p conflux-ui --no-default-features --features protocol-livekit
+          cargo check --locked -p conflux-ui --no-default-features --features protocol-cms
+          cargo check --locked -p conflux-ui --no-default-features --features protocol-jitsi
+          cargo check --locked -p conflux-ui --no-default-features --features protocol-matrix
 
       - name: Run full workspace test suite (headless Xvfb + AT-SPI2 for GTK4)
         env:

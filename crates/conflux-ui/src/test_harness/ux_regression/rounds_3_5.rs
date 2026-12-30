@@ -500,8 +500,7 @@ pub(super) async fn run_rounds_3_5(
             m.webrtc_outbound_tx = None;
             m.audio = None;
             m.video = None;
-            m.srtp_audio = None;
-            m.srtp_video_tx = None;
+            m.native_media = None;
         }
         mic_btn_u.emit_clicked();
         cam_btn_u.emit_clicked();
@@ -612,24 +611,18 @@ pub(super) async fn run_rounds_3_5(
             let mut m = media_u.borrow_mut();
             m.webrtc_outbound_tx = None;
             m.webrtc_cmd_tx = None;
-            m.screen_capture = None;
             m.screencast = None;
             m.webrtc_screen_tx = None;
             m.fake_screen_sharing = false;
         }
         share_btn_u.emit_clicked();
         tick().await;
-        let leaked_share = {
-            let m = media_u.borrow();
-            m.fake_screen_sharing || m.screen_capture.is_some()
-        };
+        let leaked_share = media_u.borrow().is_local_screen_sharing();
         if leaked_share {
             failures.push(
-                "R4.5: share_btn fell through to SfB RDP share after WebRtcMediaFailed".into(),
+                "R4.5: share_btn fell through to native share after WebRtcMediaFailed".into(),
             );
-            let mut m = media_u.borrow_mut();
-            m.screen_capture = None;
-            m.fake_screen_sharing = false;
+            media_u.borrow_mut().fake_screen_sharing = false;
         }
         let slot2 = Arc::clone(&active_backend_u);
         rt_u.block_on(async move {

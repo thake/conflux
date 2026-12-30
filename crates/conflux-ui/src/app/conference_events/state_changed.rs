@@ -121,30 +121,20 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
             ctx.meeting.reaction_toast_label.set_text("");
             let (preserve_muted, preserve_cam, had_webrtc, had_live_media) = {
                 let m = media.borrow();
-                let muted = if let Some(ref w) = m.webrtc_mic {
-                    w.is_muted()
-                } else if let Some(ref s) = m.srtp_audio {
-                    s.is_muted()
+                let muted = if m.has_active_call_audio() {
+                    m.is_mic_muted()
                 } else {
                     m.prejoin_join_muted
                 };
-                let cam = m.webrtc_video_tx.is_some()
-                    || m.srtp_video_tx.is_some()
-                    || m.prejoin_cam_wanted;
+                let cam = m.is_camera_active() || m.prejoin_cam_wanted;
                 let had_w = m.webrtc_media_started || m.webrtc_media_pending;
                 let live = m.webrtc_mic.is_some()
                     || m.webrtc_cmd_tx.is_some()
                     || m.webrtc_video_tx.is_some()
                     || m.webrtc_screen_tx.is_some()
                     || m.webrtc_media_started
-                    || m.srtp_audio.is_some()
-                    || m.srtp_video_tx.is_some()
-                    || m.srtp_video_rx.is_some()
-                    || m.vbss_video_tx.is_some()
-                    || m.vbss_video_rx.is_some()
+                    || m.native_media_started
                     || m.screencast.is_some()
-                    || m.screen_capture.is_some()
-                    || m.rdp_task.is_some()
                     || m.inhibit_active;
                 (muted, cam, had_w, live)
             };
@@ -352,104 +342,66 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
                     "You have been admitted from the lobby.",
                 );
             }
-            // When connected via SfB 2019 (`SfbBackend`), start UCWA ICE/SRTP A/V
-            // negotiation and viewer application-sharing subscription.
-            if let Some(sfb_c) = ctx.active_sfb_client() {
-                let should_start_av = {
+            // When connected via a backend providing a native media session, start its
+            // media negotiation & transport pipelines (never started while in Lobby).
+            if let Some(native) = ctx.active_native_media() {
+                let start_cfg = {
                     let mut m = media.borrow_mut();
-                    if m.av_started {
-                        false
+                    if m.native_media_started {
+                        None
                     } else {
-                        m.av_started = true;
-                        true
+                        m.native_media_started = true;
+                        m.native_media = Some(Arc::clone(&native));
+                        let display_name = {
+                            let raw = ctx.prejoin.name_entry.text().trim().to_string();
+                            if !raw.is_empty() {
+                                raw
+                            } else {
+                                m.local_display_name.clone()
+                            }
+                        };
+                        Some(conflux_media::NativeMediaStartConfig {
+                            mic_device: m.selected_mic.clone(),
+                            speaker_device: m.selected_speaker.clone(),
+                            camera_device: m.selected_camera.clone(),
+                            initial_mic_muted: m.prejoin_join_muted,
+                            initial_speaker_muted: false,
+                            initial_camera_wanted: m.prejoin_cam_wanted,
+                            audio_dsp: Arc::clone(&m.audio_dsp),
+                            background_effect: Arc::clone(&m.background_effect),
+                            can_audio: ctx.can_audio.get(),
+                            can_video: ctx.can_video.get(),
+                            self_participant_id: m.self_participant_id.clone(),
+                            local_display_name: display_name,
+                        })
                     }
                 };
-                if should_start_av {
-                    // Bump `webrtc_start_gen` so any prior `teardown_media()` async cleanup task
-                    // from a Lobby/reconnect transition cannot clear this session's `nice_ice`,
-                    // `vsr_task`, or `app_sharing_offer`.
-                    ctx.webrtc_start_gen
-                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let c = Arc::clone(&sfb_c);
-                    let nice_slot = Arc::clone(&ctx.sfb_media.nice_ice);
+                if let Some(cfg) = start_cfg {
+                    let my_wgen = ctx
+                        .webrtc_start_gen
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        + 1;
+                    let my_sgen = session_gen_for_loop.load(std::sync::atomic::Ordering::SeqCst);
+                    let mut ev_rx = native.start(rt_for_media.handle(), cfg);
                     let tx = tx_for_media.clone();
-                    let (local_key_b64, local_vkey_b64) = {
-                        let m = media.borrow();
-                        (
-                            m.local_srtp_key.to_sdp_inline_base64(),
-                            m.local_video_srtp_key.to_sdp_inline_base64(),
-                        )
-                    };
-                    let mras_session_gen =
-                        session_gen_for_loop.load(std::sync::atomic::Ordering::SeqCst);
-                    let handle = rt_for_media.spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                        let mras = c.read().await.fetch_media_relay_token().await.ok();
-                        if let Some(ref tok) = mras {
-                            let relay_summary = tok
-                                .relays
-                                .first()
-                                .map(|r| r.host_name.clone())
-                                .unwrap_or_else(|| "direct".into());
-                            info!(relay = %relay_summary, "GTK4 session acquired MRAS TURN token");
-                            let _ = tx
-                                .send(UiMsg::SessionScoped {
-                                    session_gen: mras_session_gen,
-                                    msg: Box::new(UiMsg::MediaStatus(format!(
-                                        "Connected (ICE / {relay_summary})"
-                                    ))),
+                    let fwd = rt_for_media.spawn(async move {
+                        while let Some(ev) = ev_rx.recv().await {
+                            if tx
+                                .send(UiMsg::MediaScoped {
+                                    session_gen: my_sgen,
+                                    webrtc_gen: my_wgen,
+                                    msg: Box::new(UiMsg::NativeMedia(ev)),
                                 })
-                                .await;
-                        }
-                        match start_av_negotiation_rw(
-                            &c,
-                            mras.as_ref(),
-                            &local_key_b64,
-                            Some(&local_vkey_b64),
-                            true,
-                            false,
-                            false,
-                        )
-                        .await
-                        {
-                            Ok(nice) => {
-                                *nice_slot.lock().await = Some(nice);
+                                .await
+                                .is_err()
+                            {
+                                break;
                             }
-                            Err(e) => error!(error = %e, "GTK4 A/V negotiation failed"),
                         }
                     });
-                    ctx.sfb_media.replace_av_neg_task(handle);
-                }
-                let should_start_as = {
-                    let mut m = media.borrow_mut();
-                    if !m.app_sharing_started {
-                        m.app_sharing_started = true;
-                        true
-                    } else {
-                        false
+                    if let Some(prev) = media.borrow_mut().native_media_task.replace(fwd) {
+                        prev.abort();
                     }
-                };
-                if should_start_as {
-                    let c = Arc::clone(&sfb_c);
-                    let offer_slot = Arc::clone(&ctx.sfb_media.app_sharing_offer);
-                    let handle = rt_for_media.spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-                        if c.read().await.vbss_enabled().await {
-                            // VbSS servers (`RTCASMCU`) connect on demand when a
-                            // `ScreenShareStarted` event arrives or the user clicks Share.
-                            return;
-                        }
-                        match c.read().await.start_application_sharing().await {
-                            Ok(o) => {
-                                info!("GTK4 sent addApplicationSharing viewer offer");
-                                *offer_slot.lock().await = Some(o);
-                            }
-                            Err(e) => {
-                                info!(error = %e, "addApplicationSharing not started on initial connect (will retry on ScreenShareStarted)");
-                            }
-                        }
-                    });
-                    ctx.sfb_media.replace_as_init_task(handle);
                 }
             }
         }

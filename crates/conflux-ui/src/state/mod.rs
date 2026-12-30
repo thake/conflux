@@ -1,19 +1,15 @@
 use crate::config::UserSettings;
 use crate::presenter_window::PresenterWindow;
 use conflux_media::{
-    AdaptiveVideoQuality, AudioPipeline, MicLevelMonitor, ScreenAudioCapture, ScreenCastSession,
-    SharedAudioProcessing, SharedBackgroundEffect, VideoPipeline, WebRtcMicSender,
-    WebRtcScreenAudioSender, WebRtcVideoSender,
-};
-use conflux_sfb::{AppSharingRole, NiceIceSession, SrtpKeyMaterial};
-use conflux_sfb_media::{
-    MultiStreamVideoReceiver, RdpFrame, RemoteVideoStream, ScreenCaptureSource, SrtpAudioTransport,
-    SrtpVideoReceiver, SrtpVideoSender,
+    AdaptiveVideoQuality, AudioPipeline, MicLevelMonitor, NativeMediaEvent, NativeMediaSession,
+    ScreenAudioCapture, ScreenCastSession, SharedAudioProcessing, SharedBackgroundEffect,
+    VideoPipeline, WebRtcMicSender, WebRtcScreenAudioSender, WebRtcVideoSender,
 };
 use gtk4::Window;
 use gtk4::prelude::*;
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
+use std::sync::Arc;
 use tracing::{error, info};
 
 mod active_meeting;
@@ -45,20 +41,7 @@ pub(crate) enum UiMsg {
         video_summary: String,
         effects_gpu: Option<String>,
     },
-    SrtpAudioReady {
-        local_rx_port: u16,
-        remote_tx_port: u16,
-        remote_key: [u8; 30],
-        local_ssrc: u32,
-    },
-    SrtpVideoReady {
-        local_rx_port: u16,
-        remote_tx_port: u16,
-        remote_key: [u8; 30],
-        payload_type: u8,
-        local_ssrc: u32,
-        video_quality: Option<std::sync::Arc<AdaptiveVideoQuality>>,
-    },
+    NativeMedia(NativeMediaEvent),
     ScreenCastReady(Result<ScreenCastSession, String>),
     ScreenCastEndedExternally(u64),
     PortalScreenCastClosed(u64),
@@ -66,14 +49,14 @@ pub(crate) enum UiMsg {
         screencast_gen: u64,
         result: Result<WebRtcVideoSender, String>,
     },
-    GalleryStreamAdded(RemoteVideoStream),
     GalleryStreamAnnounced {
         ssrc: u32,
         mid: String,
         label: String,
     },
     GalleryStreamLabeledAdded {
-        stream: RemoteVideoStream,
+        ssrc: u32,
+        sink: conflux_media::gst::Element,
         mid: Option<String>,
         label: String,
     },
@@ -93,23 +76,6 @@ pub(crate) enum UiMsg {
     WebRtcVideoCodecChanged(conflux_media::VideoCodec),
     WebRtcSimulcastChanged(Vec<String>),
     WebRtcSpeakers(Vec<String>),
-    RdpScreenFrameReady {
-        slot: std::sync::Arc<std::sync::Mutex<Option<RdpFrame>>>,
-        pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    },
-    VbssMediaReady {
-        vbss_gen: u64,
-        role: AppSharingRole,
-        local_rx_port: u16,
-        remote_tx_port: u16,
-        local_key: [u8; 30],
-        remote_key: [u8; 30],
-        payload_type: u8,
-        local_ssrc: u32,
-        vsr_task: Option<AbortOnDropTask>,
-        video_quality: Option<std::sync::Arc<AdaptiveVideoQuality>>,
-    },
-    RdpScreenStopped,
     ChatSendFailed {
         text: String,
         error: String,
@@ -146,29 +112,6 @@ pub(crate) enum UiMsg {
     Quit,
 }
 
-/// RAII wrapper that aborts a spawned `JoinHandle` if dropped before being explicitly taken
-/// (e.g., when a stale `UiMsg::SessionScoped` containing `VbssMediaReady` is discarded).
-#[derive(Debug)]
-pub(crate) struct AbortOnDropTask(Option<tokio::task::JoinHandle<()>>);
-
-impl AbortOnDropTask {
-    pub(crate) fn new(handle: tokio::task::JoinHandle<()>) -> Self {
-        Self(Some(handle))
-    }
-
-    pub(crate) fn into_handle(mut self) -> tokio::task::JoinHandle<()> {
-        self.0.take().expect("AbortOnDropTask handle already taken")
-    }
-}
-
-impl Drop for AbortOnDropTask {
-    fn drop(&mut self) {
-        if let Some(h) = self.0.take() {
-            h.abort();
-        }
-    }
-}
-
 pub(crate) struct BreakoutTimerEntry {
     pub(crate) participant_count: usize,
     pub(crate) deadline: Option<std::time::Instant>,
@@ -187,19 +130,15 @@ pub(crate) fn format_breakout_countdown(remaining_secs: u64) -> String {
     }
 }
 
-pub(crate) struct VbssSessionSlot {
-    pub(crate) nice: NiceIceSession,
-    pub(crate) role: AppSharingRole,
-    pub(crate) local_key: SrtpKeyMaterial,
-    pub(crate) target_msi: Option<u32>,
-}
-
 pub(crate) struct MediaState {
     /// Ephemeral per-meeting UI state reset atomically via `reset_active_meeting()`.
     pub(crate) active: ActiveMeetingState,
     pub(crate) audio: Option<AudioPipeline>,
-    pub(crate) srtp_audio: Option<SrtpAudioTransport>,
-    pub(crate) srtp_video_rx: Option<MultiStreamVideoReceiver>,
+    /// Active protocol-blind native media session (if the active backend runs native GStreamer
+    /// transports instead of `ConferenceMediaBridge`).
+    pub(crate) native_media: Option<Arc<dyn NativeMediaSession>>,
+    pub(crate) native_media_task: Option<tokio::task::JoinHandle<()>>,
+    pub(crate) native_media_started: bool,
     pub(crate) local_display_name: String,
     pub(crate) webrtc_mic_wanted_muted: bool,
     pub(crate) layout_mode: LayoutMode,
@@ -216,27 +155,10 @@ pub(crate) struct MediaState {
     pub(crate) hide_whiteboard: bool,
     pub(crate) popout_window: Option<Window>,
     pub(crate) presenter_window: Option<Rc<PresenterWindow>>,
-    pub(crate) srtp_video_tx: Option<SrtpVideoSender>,
-    pub(crate) srtp_video_quality: Option<std::sync::Arc<AdaptiveVideoQuality>>,
-    pub(crate) video_tx_port: Option<u16>,
-    pub(crate) video_payload_type: u32,
-    pub(crate) local_audio_ssrc: Option<u32>,
-    pub(crate) local_video_ssrc: Option<u32>,
-    pub(crate) sdp_version: u32,
-    pub(crate) rdp_task: Option<tokio::task::JoinHandle<()>>,
-    pub(crate) vbss_video_tx: Option<SrtpVideoSender>,
-    pub(crate) vbss_video_rx: Option<SrtpVideoReceiver>,
-    pub(crate) vbss_vsr_task: Option<tokio::task::JoinHandle<()>>,
-    pub(crate) vbss_slot: std::sync::Arc<tokio::sync::Mutex<Option<VbssSessionSlot>>>,
-    pub(crate) local_audio_port: u16,
-    pub(crate) local_srtp_key: SrtpKeyMaterial,
-    pub(crate) local_video_srtp_key: SrtpKeyMaterial,
     pub(crate) video: Option<VideoPipeline>,
-    pub(crate) screen_capture: Option<ScreenCaptureSource>,
     pub(crate) selected_mic: Option<String>,
     pub(crate) selected_speaker: Option<String>,
     pub(crate) selected_camera: Option<String>,
-    pub(crate) audio_endpoint: Option<(u16, u16, [u8; 30])>,
     pub(crate) prejoin_join_muted: bool,
     pub(crate) prejoin_cam_wanted: bool,
     /// True when `apply_share_started_window_mode` moved Conflux fullscreen onto a 2nd monitor.
@@ -278,8 +200,8 @@ pub(crate) struct MediaState {
     pub(crate) webrtc_mic: Option<WebRtcMicSender>,
     pub(crate) webrtc_video_tx: Option<WebRtcVideoSender>,
     pub(crate) webrtc_screen_tx: Option<WebRtcVideoSender>,
-    /// Declared AFTER `screen_capture`, `vbss_video_tx`, and `webrtc_screen_tx` so even default
-    /// struct drop tears down every PipeWire GStreamer pipeline BEFORE closing the portal FD.
+    /// Declared AFTER `webrtc_screen_tx` so even default struct drop tears down PipeWire
+    /// GStreamer pipelines BEFORE closing the portal FD.
     pub(crate) screencast: Option<ScreenCastSession>,
     pub(crate) webrtc_screen_audio_mode: conflux_core::ScreenAudioMode,
     pub(crate) webrtc_screenshare_fps: u32,
@@ -346,10 +268,7 @@ impl Drop for MediaState {
         if let Some(pw) = self.presenter_window.take() {
             pw.destroy();
         }
-        if let Some(h) = self.vbss_vsr_task.take() {
-            h.abort();
-        }
-        if let Some(h) = self.rdp_task.take() {
+        if let Some(h) = self.native_media_task.take() {
             h.abort();
         }
         if let Some(h) = self.webrtc_rx_task.take() {
@@ -397,8 +316,9 @@ impl MediaState {
         Self {
             active: ActiveMeetingState::default(),
             audio: None,
-            srtp_audio: None,
-            srtp_video_rx: None,
+            native_media: None,
+            native_media_task: None,
+            native_media_started: false,
             local_display_name: String::new(),
             webrtc_mic_wanted_muted: true,
             layout_mode: LayoutMode::Gallery,
@@ -415,27 +335,10 @@ impl MediaState {
             hide_whiteboard: false,
             popout_window: None,
             presenter_window: None,
-            srtp_video_tx: None,
-            srtp_video_quality: None,
-            video_tx_port: None,
-            video_payload_type: 96,
-            local_audio_ssrc: None,
-            local_video_ssrc: None,
-            sdp_version: 0,
-            rdp_task: None,
-            vbss_video_tx: None,
-            vbss_video_rx: None,
-            vbss_vsr_task: None,
-            vbss_slot: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
-            local_audio_port: 54300,
-            local_srtp_key: SrtpKeyMaterial::generate(),
-            local_video_srtp_key: SrtpKeyMaterial::generate(),
             video: None,
-            screen_capture: None,
             selected_mic: None,
             selected_speaker: None,
             selected_camera: None,
-            audio_endpoint: None,
             prejoin_join_muted: true,
             prejoin_cam_wanted: false,
             auto_fullscreened_for_share: false,
@@ -588,18 +491,6 @@ impl MediaState {
                     }
                 }
             }
-        } else if let Some(ref srtp) = self.srtp_audio {
-            match ScreenAudioCapture::start(srtp.screen_audio_mixer()) {
-                Ok(cap) => {
-                    self.screen_audio_capture = Some(cap);
-                    self.screen_audio_active = true;
-                    info!("Started post-DSP SRTP mixed screen-share audio capture");
-                    return true;
-                }
-                Err(e) => {
-                    error!(error = %e, "Failed to start SRTP screen-share audio capture");
-                }
-            }
         }
         false
     }
@@ -626,18 +517,11 @@ impl MediaState {
         rt: &tokio::runtime::Runtime,
     ) -> bool {
         let webrtc_tx = self.webrtc_screen_tx.take();
-        let screen_cap = self.screen_capture.take();
-        let vbss_tx = self.vbss_video_tx.take();
         let screencast = self.screencast.take();
-        let had_any = webrtc_tx.is_some()
-            || screen_cap.is_some()
-            || vbss_tx.is_some()
-            || screencast.is_some();
+        let had_any = webrtc_tx.is_some() || screencast.is_some();
         if had_any {
             rt.spawn_blocking(move || {
                 drop(webrtc_tx);
-                drop(screen_cap);
-                drop(vbss_tx);
                 drop(screencast);
             });
         }
@@ -716,9 +600,6 @@ impl MediaState {
         let mic_monitor = self.mic_monitor.take();
         self.mic_monitor_is_auto_prejoin = false;
         let settings_test_video = self.settings_test_video.take();
-        let srtp_audio = self.srtp_audio.take();
-        let srtp_video_tx = self.srtp_video_tx.take();
-        let srtp_video_rx = self.srtp_video_rx.take();
         let video = self.video.take();
         let prejoin_video = self.prejoin_video.take();
         let webrtc_mic = self.webrtc_mic.take();
@@ -729,9 +610,6 @@ impl MediaState {
         let has_any = audio.is_some()
             || mic_monitor.is_some()
             || settings_test_video.is_some()
-            || srtp_audio.is_some()
-            || srtp_video_tx.is_some()
-            || srtp_video_rx.is_some()
             || video.is_some()
             || prejoin_video.is_some()
             || webrtc_mic.is_some()
@@ -743,9 +621,6 @@ impl MediaState {
                 drop(audio);
                 drop(mic_monitor);
                 drop(settings_test_video);
-                drop(srtp_audio);
-                drop(srtp_video_tx);
-                drop(srtp_video_rx);
                 drop(video);
                 drop(prejoin_video);
                 drop(webrtc_mic);
@@ -797,6 +672,10 @@ impl MediaState {
             self.sync_webrtc_server_mic_mute();
             return self.screen_audio_active;
         }
+        if let Some(ref native) = self.native_media {
+            self.screen_audio_active = native.toggle_screen_audio();
+            return self.screen_audio_active;
+        }
         // User started sharing without system audio and enabled it live from the Presenter bar
         let started = self.start_screen_audio_forced();
         if started
@@ -821,6 +700,8 @@ impl MediaState {
             sa.sent_packet_count()
         } else if let Some(ref cap) = self.screen_audio_capture {
             cap.captured_chunk_count()
+        } else if let Some(ref native) = self.native_media {
+            native.telemetry().screen_audio_tx_packets
         } else {
             0
         }

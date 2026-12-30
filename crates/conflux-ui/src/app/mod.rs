@@ -14,7 +14,6 @@ mod prejoin_wiring;
 mod presentation_controls;
 mod session_actions;
 pub(crate) mod settings_wiring;
-mod vbss;
 mod window_hooks;
 
 use crate::chat::{MAX_CHAT_ROWS, append_chat_row_capped, make_system_divider};
@@ -348,7 +347,7 @@ pub fn build_ui(
         editing_room_id: Rc::new(RefCell::new(None)),
         capturing_shortcut: Rc::new(RefCell::new(None)),
         rebuild_rooms_fn: RefCell::new(None),
-        sfb_client: Arc::new(std::sync::Mutex::new(None)),
+        native_media_ctrl: Arc::new(std::sync::Mutex::new(None)),
         active_backend: Arc::new(Mutex::new(None)),
         parked_main_backend: Arc::new(Mutex::new(None)),
         in_breakout_mode: Arc::new(AtomicBool::new(false)),
@@ -384,7 +383,6 @@ pub fn build_ui(
         wb_color_idx: Rc::new(Cell::new(0)),
         reaction_toast_gen: Rc::new(Cell::new(0)),
         probe_gen: Arc::new(AtomicU64::new(0)),
-        sfb_media: Arc::new(conflux_sfb::SfbMediaSession::new()),
         pending_leave_task: Arc::new(std::sync::Mutex::new(None)),
         webrtc_start_task: Arc::new(std::sync::Mutex::new(None)),
         webrtc_start_gen: Arc::new(AtomicU64::new(0)),
@@ -755,7 +753,7 @@ pub fn build_ui(
                             let _ = ctx.stop_local_screen_share();
                         }
                     }
-                    m @ (UiMsg::GalleryStreamAdded(_)
+                    m @ (UiMsg::NativeMedia(_)
                     | UiMsg::GalleryStreamAnnounced { .. }
                     | UiMsg::GalleryStreamLabeledAdded { .. }
                     | UiMsg::GalleryStreamRemoved(_)
@@ -764,11 +762,6 @@ pub fn build_ui(
                     | UiMsg::WebRtcSimulcastChanged(_)
                     | UiMsg::WebRtcVideoCodecChanged(_)
                     | UiMsg::WebRtcSpeakers(_)
-                    | UiMsg::RdpScreenFrameReady { .. }
-                    | UiMsg::VbssMediaReady { .. }
-                    | UiMsg::RdpScreenStopped
-                    | UiMsg::SrtpAudioReady { .. }
-                    | UiMsg::SrtpVideoReady { .. }
                     | UiMsg::ScreenCastReady(_)
                     | UiMsg::ScreenShareCodecRestarted { .. }) => {
                         media_bridge::handle_media_msg(&ctx, m);

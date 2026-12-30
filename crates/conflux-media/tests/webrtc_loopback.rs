@@ -1,7 +1,6 @@
 pub use conflux_media::synthetic::packetize_vp8_extended;
 pub use conflux_media::webrtc::*;
 pub use conflux_media::*;
-use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

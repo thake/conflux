@@ -3,7 +3,6 @@
 
 use super::MediaState;
 use conflux_media::{ScreenAudioCapture, WebRtcMicSender, WebRtcVideoSender};
-use conflux_sfb_media::{SrtpAudioTransport, SrtpEndpointConfig, SrtpVideoSender};
 use gtk4::gdk;
 use gtk4::prelude::*;
 use gtk4::{Overlay, Picture};
@@ -69,62 +68,16 @@ pub(crate) fn hot_switch_audio_devices_selective(
         }
     }
 
-    // 3. SfB SRTP audio hot-switch (still recovers if `srtp_audio` previously failed to open)
-    let Some((local_rx_port, remote_tx_port, remote_key)) = m.audio_endpoint else {
-        return ok;
-    };
-    let (mic_muted, spk_muted) = if let Some(old) = m.srtp_audio.take() {
-        let mm = old.is_muted();
-        let sm = old.is_speaker_muted();
-        drop(old);
-        m.webrtc_mic_wanted_muted = mm;
-        (mm, sm)
-    } else {
-        (m.webrtc_mic_wanted_muted, false)
-    };
-
-    let cfg = SrtpEndpointConfig {
-        local_bind_port: local_rx_port,
-        remote_host: "127.0.0.1".into(),
-        remote_port: remote_tx_port,
-        local_key: m.local_srtp_key.raw,
-        remote_key,
-    };
-    match SrtpAudioTransport::new_with_devices_dsp_and_ssrc(
-        &cfg,
-        false,
-        m.selected_mic.as_deref(),
-        m.selected_speaker.as_deref(),
-        std::sync::Arc::clone(&m.audio_dsp),
-        m.local_audio_ssrc,
-    ) {
-        Ok(mut transport) => {
-            transport.set_muted(mic_muted || !m.can_audio);
-            transport.set_speaker_muted(spk_muted);
-            if let Err(e) = transport.start() {
-                error!(error = %e, "Failed to restart SRTP audio on new device");
-                ok = false;
-            } else {
-                info!(
-                    mic = ?m.selected_mic,
-                    speaker = ?m.selected_speaker,
-                    "Hot-switched SRTP audio device mid-call"
-                );
-                if let Some(old_cap) = m.screen_audio_capture.take() {
-                    let was_sa_muted = old_cap.is_muted();
-                    drop(old_cap);
-                    if let Ok(new_cap) = ScreenAudioCapture::start(transport.screen_audio_mixer()) {
-                        new_cap.set_muted(was_sa_muted);
-                        m.screen_audio_capture = Some(new_cap);
-                    }
-                }
-                m.srtp_audio = Some(transport);
-            }
-        }
-        Err(e) => {
-            error!(error = %e, "Failed to re-init SRTP audio on new device");
-            ok = false;
-        }
+    // 3. Native media session audio hot-switch
+    if let Some(ref native) = m.native_media
+        && !native.switch_audio_devices(
+            m.selected_mic.clone(),
+            m.selected_speaker.clone(),
+            switch_mic,
+            switch_speaker,
+        )
+    {
+        ok = false;
     }
     ok
 }
@@ -201,57 +154,28 @@ pub(crate) fn hot_switch_camera_device(
         }
     }
 
-    // 2. SfB SRTP webcam hot-switch
-    let Some(v_tx_port) = m.video_tx_port else {
+    // 2. Native media session webcam hot-switch
+    let Some(native) = m.native_media.clone() else {
         return true;
     };
-    if m.srtp_video_tx.is_none() {
-        return true;
-    }
-    m.srtp_video_tx = None;
-
-    let vcfg = SrtpEndpointConfig {
-        local_bind_port: 0,
-        remote_host: "127.0.0.1".into(),
-        remote_port: v_tx_port,
-        local_key: m.local_video_srtp_key.raw,
-        remote_key: m.local_video_srtp_key.raw,
-    };
-    match SrtpVideoSender::new_webcam_with_device_effect_and_ssrc(
-        &vcfg,
-        m.video_payload_type,
-        true,
-        m.selected_camera.as_deref(),
-        Some(std::sync::Arc::clone(&m.background_effect)),
-        m.local_video_ssrc,
+    match native.switch_camera_device(
+        m.selected_camera.clone(),
+        std::sync::Arc::clone(&m.background_effect),
     ) {
-        Ok(tx) => {
-            if let Some(sink) = tx.preview_sink_element() {
-                let paintable = crate::video_paintable::coalesce_video_paintable(
-                    sink.property::<gdk::Paintable>("paintable"),
-                );
-                local_preview_picture.set_paintable(Some(&paintable));
-                crate::meeting_view::sync_docked_self_paintable(m, Some(&paintable));
-                local_preview_frame.set_visible(m.should_show_floating_self_pip());
-            }
-            if let Some(ref q) = m.srtp_video_quality {
-                tx.set_quality_controller(std::sync::Arc::clone(q));
-            }
-            if let Err(e) = tx.start() {
-                error!(error = %e, "Failed to restart SRTP webcam on new camera");
-                local_preview_picture.set_paintable(None::<&gdk::Paintable>);
-                crate::meeting_view::sync_docked_self_paintable(m, None);
-                local_preview_frame.set_visible(false);
-                false
-            } else {
-                info!(camera = ?m.selected_camera, "Hot-switched live webcam mid-call");
-                m.srtp_video_tx = Some(tx);
-                true
-            }
+        Ok(Some(sink)) => {
+            let paintable = crate::video_paintable::coalesce_video_paintable(
+                sink.property::<gdk::Paintable>("paintable"),
+            );
+            local_preview_picture.set_paintable(Some(&paintable));
+            crate::meeting_view::sync_docked_self_paintable(m, Some(&paintable));
+            local_preview_frame.set_visible(m.should_show_floating_self_pip());
+            true
         }
+        Ok(None) => true,
         Err(e) => {
-            error!(error = %e, "Failed to open newly selected camera");
+            error!(error = %e, "Failed to hot-switch native camera mid-call");
             local_preview_picture.set_paintable(None::<&gdk::Paintable>);
+            crate::meeting_view::sync_docked_self_paintable(m, None);
             local_preview_frame.set_visible(false);
             false
         }

@@ -228,7 +228,13 @@ pub(super) async fn run_rounds_21_22(
                 error: "closed".into(),
             })
             .await;
-        let _ = ui_tx_u.send(UiMsg::RdpScreenStopped).await;
+        let _ = ui_tx_u
+            .send(UiMsg::NativeMedia(
+                conflux_media::NativeMediaEvent::ScreenShareStopped {
+                    stopped_local: true,
+                },
+            ))
+            .await;
         tick().await;
         let leaked_chat = chat_buf_u
             .text(&chat_buf_u.start_iter(), &chat_buf_u.end_iter(), false)

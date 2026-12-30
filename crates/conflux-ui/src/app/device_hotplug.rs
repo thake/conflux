@@ -175,8 +175,7 @@ pub(crate) fn handle_devices_changed(ctx: &AppContext, snapshot: DeviceSnapshot)
             }
             if m.can_audio
                 && !hot_switch_audio_devices_selective(&mut m, true, false)
-                && m.webrtc_mic.is_none()
-                && m.srtp_audio.is_none()
+                && !m.has_active_call_audio()
             {
                 m.ptt_active = false;
                 m.sync_webrtc_server_mic_mute();
@@ -199,7 +198,7 @@ pub(crate) fn handle_devices_changed(ctx: &AppContext, snapshot: DeviceSnapshot)
         if spk_res.fell_back_to_default {
             m.selected_speaker = None;
             let switched = hot_switch_audio_devices_selective(&mut m, false, true);
-            if m.can_audio && !switched && m.webrtc_mic.is_none() && m.srtp_audio.is_none() {
+            if m.can_audio && !switched && !m.has_active_call_audio() {
                 m.ptt_active = false;
                 m.sync_webrtc_server_mic_mute();
                 m.stop_screen_audio_async(&ctx.rt);

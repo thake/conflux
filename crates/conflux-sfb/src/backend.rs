@@ -194,14 +194,21 @@ pub struct SfbBackend {
     caps: Arc<std::sync::Mutex<Capabilities>>,
     events_tx: broadcast::Sender<ConferenceEvent>,
     bridge_task: tokio::task::JoinHandle<()>,
+    #[cfg(feature = "media")]
+    native_media: Arc<crate::native_media::SfbNativeMediaSession>,
 }
 
 impl SfbBackend {
     pub fn new() -> CoreResult<Self> {
         let client = MeetingClient::new().map_err(|e| CoreError::Protocol(e.to_string()))?;
         let mut sfb_rx = client.subscribe();
+        #[cfg(feature = "media")]
+        let native_sfb_rx = client.subscribe();
         let moderation_handle = client.moderation_handle();
         let client = Arc::new(tokio::sync::RwLock::new(client));
+        #[cfg(feature = "media")]
+        let native_media =
+            crate::native_media::SfbNativeMediaSession::new(Arc::clone(&client), native_sfb_rx);
         let client_bg = Arc::clone(&client);
         let caps = Arc::new(std::sync::Mutex::new(sfb_capabilities()));
         let caps_bg = Arc::clone(&caps);
@@ -266,6 +273,8 @@ impl SfbBackend {
             caps,
             events_tx,
             bridge_task,
+            #[cfg(feature = "media")]
+            native_media,
         })
     }
 }
@@ -506,6 +515,13 @@ impl MeetingBackend for SfbBackend {
         Some(Arc::new(SfbModeratorAdapter {
             handle: self.moderation_handle.clone(),
         }))
+    }
+
+    #[cfg(feature = "media")]
+    fn native_media_controller(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        Some(Box::new(conflux_media::NativeMediaController::new(
+            Arc::clone(&self.native_media) as Arc<dyn conflux_media::NativeMediaSession>,
+        )))
     }
 
     fn as_any(&self) -> Option<&dyn std::any::Any> {

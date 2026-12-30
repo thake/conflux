@@ -17,8 +17,6 @@ use crate::test_harness::TestHarnessHandles;
 use crate::theme::{AppearanceMode, DockStyle, StatusKind, set_dock_btn_state, set_header_status};
 use crate::ui_helpers::{ChatRecipientList, attach_moderator_menu, sync_chat_recipient_dropdown};
 use conflux_core::{BreakoutController, MeetingBackend, PollController};
-use conflux_sfb::MeetingClient;
-use conflux_sfb::SfbMediaSession;
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -69,7 +67,8 @@ pub(crate) struct AppContext {
     pub(crate) capturing_shortcut: Rc<RefCell<Option<ShortcutAction>>>,
     pub(crate) rebuild_rooms_fn: RefCell<Option<Rc<dyn Fn()>>>,
 
-    pub(crate) sfb_client: Arc<std::sync::Mutex<Option<Arc<tokio::sync::RwLock<MeetingClient>>>>>,
+    pub(crate) native_media_ctrl:
+        Arc<std::sync::Mutex<Option<Arc<dyn conflux_media::NativeMediaSession>>>>,
     pub(crate) active_backend: Arc<Mutex<Option<Box<dyn MeetingBackend>>>>,
     pub(crate) parked_main_backend: Arc<Mutex<Option<Box<dyn MeetingBackend>>>>,
     pub(crate) in_breakout_mode: Arc<AtomicBool>,
@@ -105,7 +104,6 @@ pub(crate) struct AppContext {
     pub(crate) wb_color_idx: Rc<Cell<usize>>,
     pub(crate) reaction_toast_gen: Rc<Cell<u64>>,
     pub(crate) probe_gen: Arc<AtomicU64>,
-    pub(crate) sfb_media: Arc<SfbMediaSession>,
     pub(crate) pending_leave_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub(crate) webrtc_start_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub(crate) webrtc_start_gen: Arc<AtomicU64>,
@@ -124,13 +122,16 @@ pub(crate) struct AppContext {
 }
 
 impl AppContext {
-    pub(crate) fn active_sfb_client(&self) -> Option<Arc<tokio::sync::RwLock<MeetingClient>>> {
-        self.sfb_client.lock().ok().and_then(|g| g.clone())
+    pub(crate) fn active_native_media(&self) -> Option<Arc<dyn conflux_media::NativeMediaSession>> {
+        self.native_media_ctrl.lock().ok().and_then(|g| g.clone())
     }
 
-    pub(crate) fn set_sfb_client(&self, client: Option<Arc<tokio::sync::RwLock<MeetingClient>>>) {
-        if let Ok(mut g) = self.sfb_client.lock() {
-            *g = client;
+    pub(crate) fn set_native_media(
+        &self,
+        session: Option<Arc<dyn conflux_media::NativeMediaSession>>,
+    ) {
+        if let Ok(mut g) = self.native_media_ctrl.lock() {
+            *g = session;
         }
     }
 
@@ -277,6 +278,9 @@ impl AppContext {
         self.can_audio.set(caps.audio);
         self.can_video.set(caps.video);
         self.media.borrow_mut().can_audio = caps.audio;
+        if let Some(native) = self.active_native_media() {
+            native.update_capabilities(caps.audio, caps.video);
+        }
         self.meeting.mic_btn.set_visible(caps.audio);
         self.meeting.cam_btn.set_visible(caps.video);
         if let Some(ref pw) = self.media.borrow().presenter_window {
@@ -290,8 +294,8 @@ impl AppContext {
                 if let Some(wmic) = m.webrtc_mic.as_ref() {
                     wmic.set_muted(true);
                 }
-                if let Some(srtp) = m.srtp_audio.as_mut() {
-                    srtp.set_muted(true);
+                if let Some(native) = m.native_media.as_ref() {
+                    let _ = native.set_mic_muted(true);
                 }
                 m.webrtc_mic_wanted_muted = true;
                 m.sync_webrtc_server_mic_mute();
@@ -321,18 +325,25 @@ impl AppContext {
                         height: 480,
                     });
                 }
-                let stx = m.srtp_video_tx.take();
+                if let Some(native) = m.native_media.as_ref() {
+                    let _ = native.set_camera_active(
+                        self.rt.handle(),
+                        false,
+                        m.selected_camera.clone(),
+                        Arc::clone(&m.background_effect),
+                    );
+                }
                 let vid = m.video.take();
                 if let Some(ref pw) = m.presenter_window {
                     pw.sync_control_states(&m);
                 }
-                (wtx, stx, vid)
+                (wtx, vid)
             };
             let needs_stage_rebuild = {
                 let m = self.media.borrow();
                 m.settings.enlarge_self_view || m.docked_self_tile.is_some()
             };
-            if old_cam.0.is_some() || old_cam.1.is_some() || old_cam.2.is_some() {
+            if old_cam.0.is_some() || old_cam.1.is_some() {
                 self.rt.spawn_blocking(move || drop(old_cam));
             }
             self.meeting
@@ -612,7 +623,11 @@ impl AppContext {
             conflux_media::set_global_e2ee_passphrase(None);
             self.prejoin.e2ee_entry.set_text("");
         }
-        self.set_sfb_client(None);
+        if let Some(native) = self.active_native_media() {
+            native.shutdown(self.rt.handle());
+        }
+        self.set_native_media(None);
+        self.media.borrow_mut().native_media = None;
         self.breakout_gen.fetch_add(1, Ordering::SeqCst);
         let restored_layout = {
             let mut m = self.media.borrow_mut();
@@ -745,13 +760,11 @@ impl AppContext {
         let main_task_slot = Arc::clone(&self.main_event_task);
         self.in_breakout_mode.store(false, Ordering::SeqCst);
         let in_br_slot = Arc::clone(&self.in_breakout_mode);
-        let sfb_media = Arc::clone(&self.sfb_media);
         let cleanup_handle = self.rt.spawn(async move {
             if !abort_and_clear_session_slots(
                 &gen_ref,
                 expected_gen,
                 &in_br_slot,
-                &sfb_media,
                 &br_task_slot,
                 &main_task_slot,
                 &br_slot,
@@ -822,8 +835,6 @@ impl AppContext {
         let br_task_slot = Arc::clone(&self.breakout_event_task);
         let breakouts_slot = Arc::clone(&self.active_breakouts);
         let polls_slot = Arc::clone(&self.active_polls);
-        let sfb_media = Arc::clone(&self.sfb_media);
-        sfb_media.abort_sync_tasks();
         let leave_handle = self.rt.spawn(async move {
             in_br_slot.store(false, Ordering::SeqCst);
             if let Some(h) = br_task_slot.lock().await.take() {
@@ -832,7 +843,6 @@ impl AppContext {
             if let Some(h) = main_task_slot.lock().await.take() {
                 h.abort();
             }
-            sfb_media.shutdown_on_exit().await;
             *breakouts_slot.lock().await = None;
             *polls_slot.lock().await = None;
             if let Some(mut b) = backend_slot.lock().await.take() {

@@ -762,8 +762,14 @@ pub trait MeetingBackend: Send + Sync {
         }
     }
 
-    /// Optional type-safe downcast hook reserved strictly for legacy native media bridges
-    /// (e.g. Skype for Business SRTP/VbSS/RDP until folded behind [`ConferenceMediaBridge`]).
+    /// Optional type-erased controller for backends that run native media pipelines directly
+    /// (downcast to `conflux_media::NativeMediaController` by the host application without
+    /// coupling `conflux-core` to GStreamer or `conflux-ui` to any specific protocol crate).
+    fn native_media_controller(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        None
+    }
+
+    /// Optional type-safe downcast hook reserved strictly for diagnostic CLI tools & tests.
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         None
     }

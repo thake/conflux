@@ -41,15 +41,6 @@ use conflux_media::{
     VideoPipeline, VideoSource, WebRtcAudioPlayer, WebRtcMicSender, WebRtcVideoDecoderTile,
     WebRtcVideoSender, play_sound_cue, play_test_chime, request_wayland_screencast,
 };
-use conflux_sfb::{AppSharingRole, MeetingEvent, MeetingState, NiceIceSession, SrtpKeyMaterial};
-use conflux_sfb::{
-    SharerFrameSource, activate_av_bridges, renegotiate_av_video, run_appsharing_session,
-    start_av_negotiation,
-};
-use conflux_sfb_media::{
-    MultiStreamVideoReceiver, RdpFrame, RemoteVideoStream, ScreenCaptureSource, SrtpAudioTransport,
-    SrtpEndpointConfig, SrtpVideoSender,
-};
 use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
@@ -61,6 +52,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use tracing::{error, info};
 
+mod native_media;
 pub(crate) mod screencast;
 mod slot_book;
 mod webrtc_ready;
@@ -71,12 +63,9 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
     let local_preview_for_loop = ctx.meeting.local_preview_frame.clone();
     let local_preview_pic_for_loop = ctx.meeting.local_preview_picture.clone();
     let media = Rc::clone(&ctx.media);
-    let mic_btn_for_media = ctx.meeting.mic_btn.clone();
-    let sfb_media = Arc::clone(&ctx.sfb_media);
     let popout_check_for_loop = ctx.header.popout_screen_check.clone();
     let reaction_gen_for_loop = Rc::clone(&ctx.reaction_toast_gen);
     let reaction_toast_for_loop = ctx.meeting.reaction_toast_label.clone();
-    let rt_for_media = Arc::clone(&ctx.rt);
     let stack = ctx.stack.clone();
     let stage_container = ctx.meeting.stage_container.clone();
     let status_badge = ctx.header.status_badge.clone();
@@ -87,66 +76,8 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
     let webrtc_start_gen_for_loop = Arc::clone(&ctx.webrtc_start_gen);
 
     match msg {
-        UiMsg::GalleryStreamAdded(stream) => {
-            if stack.visible_child_name().as_deref() != Some("meeting") {
-                return;
-            }
-            let (added, switched_to_speaker) = {
-                let mut m = media.borrow_mut();
-                if m.remote_tiles.iter().any(|t| t.ssrc == stream.ssrc) {
-                    (false, None)
-                } else {
-                    let tile_idx = m.remote_tiles.len() + 1;
-                    let label = sfb_media
-                        .resolve_stream_label(stream.ssrc)
-                        .unwrap_or_else(|| format!("Participant {tile_idx}"));
-                    let paintable = crate::video_paintable::coalesce_video_paintable(
-                        stream.sink.property::<gdk::Paintable>("paintable"),
-                    );
-                    let is_share = crate::state::is_screen_share_tile(stream.ssrc, &label);
-                    m.remote_tiles.push(RemoteTileData {
-                        ssrc: stream.ssrc,
-                        mid: None,
-                        label: label.clone(),
-                        paintable,
-                    });
-                    info!(ssrc = stream.ssrc, %label, tiles = m.remote_tiles.len(), "Added remote video tile to Gallery View");
-                    let switched = if is_share {
-                        m.auto_pin_screenshare_tile(stream.ssrc)
-                    } else {
-                        None
-                    };
-                    (true, switched)
-                }
-            };
-            if let Some(target_layout) = switched_to_speaker {
-                ctx.sync_layout_radio(target_layout);
-            }
-            if added {
-                let has_popout = {
-                    let m = media.borrow();
-                    m.popout_window.is_some() || m.screen_popped_out
-                };
-                if has_popout {
-                    sync_popout_window(
-                        &stage_container,
-                        &video_picture,
-                        &local_preview_for_loop,
-                        &media,
-                        &layout_btn_for_loop,
-                        &popout_check_for_loop,
-                    );
-                } else {
-                    rebuild_stage(
-                        &stage_container,
-                        &video_picture,
-                        &local_preview_for_loop,
-                        &media,
-                        &layout_btn_for_loop,
-                    );
-                }
-                ctx.sync_whiteboard_toolbar_visibility();
-            }
+        UiMsg::NativeMedia(ev) => {
+            native_media::handle_native_media_event(ctx, ev);
         }
         UiMsg::GalleryStreamAnnounced { ssrc, mid, label } => {
             if stack.visible_child_name().as_deref() != Some("meeting") {
@@ -222,17 +153,22 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                 ctx.sync_whiteboard_toolbar_visibility();
             }
         }
-        UiMsg::GalleryStreamLabeledAdded { stream, mid, label } => {
+        UiMsg::GalleryStreamLabeledAdded {
+            ssrc,
+            sink,
+            mid,
+            label,
+        } => {
             if stack.visible_child_name().as_deref() != Some("meeting") {
                 return;
             }
             let (changed, switched_to_speaker) = {
                 let mut m = media.borrow_mut();
                 let paintable = crate::video_paintable::coalesce_video_paintable(
-                    stream.sink.property::<gdk::Paintable>("paintable"),
+                    sink.property::<gdk::Paintable>("paintable"),
                 );
                 if let Some(existing) = m.remote_tiles.iter_mut().find(|t| {
-                    t.ssrc == stream.ssrc || (mid.is_some() && t.mid.as_deref() == mid.as_deref())
+                    t.ssrc == ssrc || (mid.is_some() && t.mid.as_deref() == mid.as_deref())
                 }) {
                     let was_share =
                         crate::state::is_screen_share_tile(existing.ssrc, &existing.label);
@@ -250,16 +186,16 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
                     };
                     (true, switched)
                 } else {
-                    let is_share = crate::state::is_screen_share_tile(stream.ssrc, &label);
+                    let is_share = crate::state::is_screen_share_tile(ssrc, &label);
                     m.remote_tiles.push(RemoteTileData {
-                        ssrc: stream.ssrc,
+                        ssrc,
                         mid,
                         label: label.clone(),
                         paintable,
                     });
-                    info!(ssrc = stream.ssrc, %label, tiles = m.remote_tiles.len(), "Added labeled remote WebRTC video tile");
+                    info!(ssrc, %label, tiles = m.remote_tiles.len(), "Added labeled remote WebRTC video tile");
                     let switched = if is_share {
-                        m.auto_pin_screenshare_tile(stream.ssrc)
+                        m.auto_pin_screenshare_tile(ssrc)
                     } else {
                         None
                     };
@@ -621,210 +557,6 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
             } else if recorded_recent {
                 crate::presenter_window::refresh_presenter_window(&media);
                 crate::stage::sync_remote_video_viewports(&stage_container, &media);
-            }
-        }
-        UiMsg::RdpScreenFrameReady { slot, pending } => {
-            pending.store(false, std::sync::atomic::Ordering::Release);
-            let Some(frame) = slot.lock().ok().and_then(|mut g| g.take()) else {
-                return;
-            };
-            if stack.visible_child_name().as_deref() != Some("meeting") {
-                return;
-            }
-            let Some(stride_u32) = frame.width.checked_mul(4) else {
-                return;
-            };
-            let stride = stride_u32 as usize;
-            let Some(expected_bytes) = stride.checked_mul(frame.height as usize) else {
-                return;
-            };
-            if frame.width == 0 || frame.height == 0 || frame.rgba.len() < expected_bytes {
-                return;
-            }
-            let bytes = glib::Bytes::from_owned(frame.rgba);
-            let tex = gdk::MemoryTexture::new(
-                frame.width as i32,
-                frame.height as i32,
-                gdk::MemoryFormat::R8g8b8a8,
-                &bytes,
-                stride,
-            );
-            video_picture.set_paintable(Some(&tex));
-            let (became_active, switched_layout) = {
-                let mut m = media.borrow_mut();
-                m.stage_content_resolution = Some((frame.width, frame.height));
-                if !m.stage_content_active || m.stage_is_whiteboard {
-                    m.stage_content_active = true;
-                    m.stage_is_whiteboard = false;
-                    let switched = if !m.screen_popped_out && m.layout_mode == LayoutMode::Gallery {
-                        let target = m.settings.pinned_layout_mode();
-                        m.layout_before_auto_screenshare
-                            .get_or_insert(LayoutMode::Gallery);
-                        m.layout_mode = target;
-                        Some(target)
-                    } else {
-                        None
-                    };
-                    (true, switched)
-                } else {
-                    (false, None)
-                }
-            };
-            if became_active {
-                if let Some(target_layout) = switched_layout {
-                    ctx.sync_layout_radio(target_layout);
-                }
-                status_pill.set_tooltip_text(Some("Viewing remote screen share"));
-                sync_popout_window(
-                    &stage_container,
-                    &video_picture,
-                    &local_preview_for_loop,
-                    &media,
-                    &layout_btn_for_loop,
-                    &popout_check_for_loop,
-                );
-                ctx.sync_whiteboard_toolbar_visibility();
-            }
-        }
-        UiMsg::VbssMediaReady {
-            vbss_gen,
-            role,
-            local_rx_port,
-            remote_tx_port,
-            local_key,
-            remote_key,
-            payload_type,
-            local_ssrc,
-            vsr_task,
-            video_quality,
-        } => super::vbss::handle_vbss_media_ready(
-            ctx,
-            vbss_gen,
-            role,
-            local_rx_port,
-            remote_tx_port,
-            local_key,
-            remote_key,
-            payload_type,
-            local_ssrc,
-            vsr_task.map(crate::state::AbortOnDropTask::into_handle),
-            video_quality,
-        ),
-        UiMsg::RdpScreenStopped => super::vbss::handle_rdp_screen_stopped(ctx),
-        UiMsg::SrtpAudioReady {
-            local_rx_port,
-            remote_tx_port,
-            remote_key,
-            local_ssrc,
-        } => {
-            if stack.visible_child_name().as_deref() != Some("meeting") {
-                return;
-            }
-            let mut m = media.borrow_mut();
-            m.audio_endpoint = Some((local_rx_port, remote_tx_port, remote_key));
-            m.local_audio_ssrc = Some(local_ssrc);
-            let join_muted = m.prejoin_join_muted || !ctx.can_audio.get();
-            let cfg = SrtpEndpointConfig {
-                local_bind_port: local_rx_port,
-                remote_host: "127.0.0.1".into(),
-                remote_port: remote_tx_port,
-                local_key: m.local_srtp_key.raw,
-                remote_key,
-            };
-            match SrtpAudioTransport::new_with_devices_dsp_and_ssrc(
-                &cfg,
-                false,
-                m.selected_mic.as_deref(),
-                m.selected_speaker.as_deref(),
-                Arc::clone(&m.audio_dsp),
-                Some(local_ssrc),
-            ) {
-                Ok(mut transport) => {
-                    transport.set_muted(join_muted);
-                    if let Err(e) = transport.start() {
-                        error!(error = %e, "Failed to start SRTP audio");
-                    } else {
-                        m.srtp_audio = Some(transport);
-                        let mic_lbl = tr(if join_muted { "dock.muted" } else { "dock.mic" });
-                        set_dock_btn_state(
-                            &mic_btn_for_media,
-                            if join_muted {
-                                "microphone-disabled-symbolic"
-                            } else {
-                                "audio-input-microphone-symbolic"
-                            },
-                            &mic_lbl,
-                            if join_muted {
-                                DockStyle::Danger
-                            } else {
-                                DockStyle::Normal
-                            },
-                        );
-                        status_pill.set_tooltip_text(Some("Connected (Live ICE/SRTP Audio)"));
-                    }
-                }
-                Err(e) => error!(error = %e, "SRTP audio init failed"),
-            }
-        }
-        UiMsg::SrtpVideoReady {
-            local_rx_port,
-            remote_tx_port,
-            remote_key,
-            payload_type,
-            local_ssrc,
-            video_quality,
-        } => {
-            if stack.visible_child_name().as_deref() != Some("meeting") {
-                return;
-            }
-            let want_cam = {
-                let mut m = media.borrow_mut();
-                m.video_tx_port = Some(remote_tx_port);
-                m.video_payload_type = u32::from(payload_type);
-                m.local_video_ssrc = Some(local_ssrc);
-                m.srtp_video_quality = video_quality;
-                let cfg = SrtpEndpointConfig {
-                    local_bind_port: local_rx_port,
-                    remote_host: "127.0.0.1".into(),
-                    remote_port: remote_tx_port,
-                    local_key: m.local_video_srtp_key.raw,
-                    remote_key,
-                };
-                match MultiStreamVideoReceiver::new(&cfg, i32::from(payload_type), false) {
-                    Ok((rx, mut stream_rx)) => {
-                        if let Err(e) = rx.start() {
-                            error!(error = %e, "Failed to start multi-stream SRTP video receiver");
-                        } else {
-                            m.srtp_video_rx = Some(rx);
-                            let tx = tx_for_media.clone();
-                            let srtp_gen =
-                                ctx.session_gen.load(std::sync::atomic::Ordering::SeqCst);
-                            rt_for_media.spawn(async move {
-                                while let Some(stream) = stream_rx.recv().await {
-                                    if tx
-                                        .send(UiMsg::SessionScoped {
-                                            session_gen: srtp_gen,
-                                            msg: Box::new(UiMsg::GalleryStreamAdded(stream)),
-                                        })
-                                        .await
-                                        .is_err()
-                                    {
-                                        break;
-                                    }
-                                }
-                            });
-                            status_pill
-                                .set_tooltip_text(Some("Connected (Live ICE/SRTP Gallery Video)"));
-                        }
-                    }
-                    Err(e) => {
-                        error!(error = %e, "Multi-stream SRTP video receiver init failed");
-                    }
-                }
-                m.prejoin_cam_wanted && ctx.can_video.get() && m.srtp_video_tx.is_none()
-            };
-            if want_cam {
-                cam_btn_for_media.emit_clicked();
             }
         }
         UiMsg::ScreenCastReady(Ok(sc)) => {

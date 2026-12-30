@@ -8,13 +8,15 @@ publish = false
 [features]
 # Enables GStreamer/IronRDP SfB media session & bridge helpers (kept optional so default
 # `cargo test` on protocol crates works without GStreamer/GTK C headers).
-media = ["dep:conflux-sfb-media"]
+media = ["dep:conflux-sfb-media", "dep:conflux-media", "dep:gstreamer"]
 
 [dependencies]
 conflux-common = { workspace = true, features = ["net-proxy"] }
 conflux-core.workspace = true
 conflux-rtc.workspace = true
 conflux-sfb-media = { workspace = true, optional = true }
+conflux-media = { workspace = true, optional = true }
+gstreamer = { version = "0.23", optional = true }
 async-trait = "0.1"
 tokio.workspace = true
 reqwest.workspace = true

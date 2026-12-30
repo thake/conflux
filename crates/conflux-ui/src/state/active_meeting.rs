@@ -36,8 +36,6 @@ pub(crate) struct ActiveMeetingState {
     pub(crate) stage_page: usize,
     pub(crate) pinned_ssrcs: Vec<u32>,
     pub(crate) screen_popped_out: bool,
-    pub(crate) av_started: bool,
-    pub(crate) app_sharing_started: bool,
     pub(crate) stage_content_active: bool,
     pub(crate) fake_screen_sharing: bool,
     pub(crate) unread_chat_count: usize,
@@ -84,8 +82,6 @@ impl Default for ActiveMeetingState {
             stage_page: 0,
             pinned_ssrcs: Vec::new(),
             screen_popped_out: false,
-            av_started: false,
-            app_sharing_started: false,
             stage_content_active: false,
             fake_screen_sharing: false,
             unread_chat_count: 0,
@@ -152,8 +148,6 @@ mod tests {
         s.stage_page = 3;
         s.pinned_ssrcs.push(42);
         s.screen_popped_out = true;
-        s.av_started = true;
-        s.app_sharing_started = true;
         s.stage_content_active = true;
         s.fake_screen_sharing = true;
         s.unread_chat_count = 7;
@@ -197,8 +191,6 @@ mod tests {
         assert_eq!(s.stage_page, 0);
         assert!(s.pinned_ssrcs.is_empty());
         assert!(!s.screen_popped_out);
-        assert!(!s.av_started);
-        assert!(!s.app_sharing_started);
         assert!(!s.stage_content_active);
         assert!(!s.fake_screen_sharing);
         assert_eq!(s.unread_chat_count, 0);

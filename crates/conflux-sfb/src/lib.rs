@@ -24,6 +24,8 @@ pub mod media_negotiation;
 #[cfg(feature = "media")]
 pub mod media_session;
 pub mod meeting_url;
+#[cfg(feature = "media")]
+pub mod native_media;
 pub mod nice_ice;
 pub mod srtp_xdata;
 pub mod stun;
@@ -43,6 +45,8 @@ pub use media_bridge::{
 };
 #[cfg(feature = "media")]
 pub use media_session::{SfbMediaSession, SharerFrameSlot};
+#[cfg(feature = "media")]
+pub use native_media::SfbNativeMediaSession;
 
 pub use client::{AppSharingOffer, MeetingClient, ProbeReport, SfbModerationHandle};
 pub use conference::{ChatMessage, MeetingEvent, MeetingState, Participant, ParticipantRole};

@@ -18,6 +18,7 @@ pub mod audio_dsp;
 pub mod devices;
 pub mod error;
 pub mod hwaccel;
+pub mod native_media;
 pub mod pipeline;
 pub mod platform;
 pub mod screen_audio;
@@ -28,6 +29,7 @@ pub mod webrtc_media;
 
 pub use conflux_effects as effects;
 pub use conflux_rtc::{e2ee, quality, turn};
+pub use gstreamer as gst;
 
 /// Unified WebRTC signaling & GStreamer synthetic-producer re-exports.
 pub mod webrtc {
@@ -83,6 +85,10 @@ pub use hwaccel::{
     has_h264_support, is_hw_accel_enabled, is_hw_accel_force_disabled, preferred_auto_video_codec,
     preferred_hw_encode_codec, probe_capabilities, set_hw_accel_enabled, should_prefer_h264_encode,
     try_cached_active_summary_label,
+};
+pub use native_media::{
+    NativeMediaController, NativeMediaEvent, NativeMediaFrame, NativeMediaSession,
+    NativeMediaStartConfig, NativeMediaTelemetry,
 };
 pub use screen_audio::{ScreenAudioCapture, ScreenAudioMixer};
 pub use screenshare::{

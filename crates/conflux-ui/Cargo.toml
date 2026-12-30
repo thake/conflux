@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [features]
 default = ["protocol-sfb", "protocol-bbb", "protocol-livekit", "protocol-cms", "protocol-jitsi", "protocol-matrix"]
-protocol-sfb = []
+protocol-sfb = ["dep:conflux-sfb"]
 protocol-bbb = ["dep:conflux-bbb"]
 protocol-livekit = ["dep:conflux-livekit"]
 protocol-cms = ["dep:conflux-cms"]
@@ -25,14 +25,13 @@ test-harness = []
 [dependencies]
 conflux-common.workspace = true
 conflux-rtc.workspace = true
-conflux-sfb = { workspace = true, features = ["media"] }
+conflux-sfb = { workspace = true, features = ["media"], optional = true }
 conflux-bbb = { workspace = true, optional = true }
 conflux-livekit = { workspace = true, optional = true }
 conflux-cms = { workspace = true, optional = true }
 conflux-jitsi = { workspace = true, optional = true }
 conflux-matrix = { workspace = true, optional = true }
 conflux-media.workspace = true
-conflux-sfb-media.workspace = true
 conflux-core.workspace = true
 gtk4 = { version = "0.9", features = ["v4_12"] }
 pangocairo = "0.20"
@@ -47,6 +46,7 @@ directories = "6"
 async-channel = "2"
 
 [dev-dependencies]
+conflux-sfb-media.workspace = true
 conflux-sfb-mock = { path = "../conflux-sfb-mock" }
 conflux-bbb = { path = "../conflux-bbb", features = ["mock-server"] }
 conflux-livekit = { path = "../conflux-livekit", features = ["mock-server"] }

@@ -163,7 +163,6 @@ pub(crate) async fn abort_and_clear_session_slots(
     gen_ref: &AtomicU64,
     expected_gen: u64,
     in_br_slot: &AtomicBool,
-    sfb_media: &conflux_sfb::SfbMediaSession,
     br_task_slot: &tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     main_task_slot: &tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     br_slot: &tokio::sync::Mutex<Option<Arc<dyn BreakoutController>>>,
@@ -191,9 +190,6 @@ pub(crate) async fn abort_and_clear_session_slots(
         if let Some(h) = g.take() {
             h.abort();
         }
-    }
-    if !sfb_media.cleanup_session_if_owner(still_owner).await {
-        return false;
     }
     {
         let mut g = br_slot.lock().await;
@@ -375,7 +371,6 @@ mod r18_tests {
     async fn r21_3_cleanup_session_on_exit_must_not_abort_newer_session_slots() {
         let session_gen = Arc::new(AtomicU64::new(1));
         let in_br = Arc::new(AtomicBool::new(false));
-        let sfb_media = Arc::new(conflux_sfb::SfbMediaSession::new());
         let br_task = Arc::new(tokio::sync::Mutex::new(None));
         let main_task = Arc::new(tokio::sync::Mutex::new(None));
         let br_slot = Arc::new(tokio::sync::Mutex::new(None));
@@ -385,14 +380,13 @@ mod r18_tests {
         let cleanup_fut = tokio::spawn({
             let gen_c = Arc::clone(&session_gen);
             let in_br_c = Arc::clone(&in_br);
-            let sfb_c = Arc::clone(&sfb_media);
             let br_t_c = Arc::clone(&br_task);
             let main_t_c = Arc::clone(&main_task);
             let br_s_c = Arc::clone(&br_slot);
             let polls_c = Arc::clone(&polls_slot);
             async move {
                 abort_and_clear_session_slots(
-                    &gen_c, 1, &in_br_c, &sfb_c, &br_t_c, &main_t_c, &br_s_c, &polls_c,
+                    &gen_c, 1, &in_br_c, &br_t_c, &main_t_c, &br_s_c, &polls_c,
                 )
                 .await
             }

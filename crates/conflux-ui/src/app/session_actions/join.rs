@@ -9,7 +9,7 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
     let app = ctx.app.clone();
     let breakout_event_task = Arc::clone(&ctx.breakout_event_task);
     let cam_btn = ctx.meeting.cam_btn.clone();
-    let sfb_client_slot = Arc::clone(&ctx.sfb_client);
+    let native_media_slot = Arc::clone(&ctx.native_media_ctrl);
     let e2ee_entry = ctx.prejoin.e2ee_entry.clone();
     let in_breakout_mode = Arc::clone(&ctx.in_breakout_mode);
     let join_btn = ctx.prejoin.join_btn.clone();
@@ -99,13 +99,12 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
     }
 
     {
-        let sfb_slot_join = Arc::clone(&sfb_client_slot);
+        let native_slot_join = Arc::clone(&native_media_slot);
         let backend_slot = Arc::clone(&active_backend);
         let main_task_join = Arc::clone(&main_event_task);
         let in_br_join = Arc::clone(&in_breakout_mode);
         let breakouts_slot = Arc::clone(&active_breakouts);
         let polls_slot = Arc::clone(&active_polls);
-        let sfb_media_join = Arc::clone(&ctx.sfb_media);
         let pending_leave_join = Arc::clone(&pending_leave_task);
         let session_gen_join = Arc::clone(&session_gen);
         let rt = Arc::clone(&rt);
@@ -248,7 +247,7 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
                 );
             }
             ctx_rb.rebuild_rooms();
-            let sfb_slot_ref = Arc::clone(&sfb_slot_join);
+            let native_slot_ref = Arc::clone(&native_slot_join);
             let backend_slot = Arc::clone(&backend_slot);
             let parked_slot_ref = Arc::clone(&ctx_rb.parked_main_backend);
             let br_task_slot_ref = Arc::clone(&ctx_rb.breakout_event_task);
@@ -256,13 +255,11 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
             let in_br_flag = Arc::clone(&in_br_join);
             let breakouts_slot = Arc::clone(&breakouts_slot);
             let polls_slot = Arc::clone(&polls_slot);
-            let sfb_media_slot = Arc::clone(&sfb_media_join);
             let pending_leave_slot = Arc::clone(&pending_leave_join);
             let gen_join_ref = Arc::clone(&session_gen_join);
             let tx = tx.clone();
             rt.spawn(async move {
                 // Serialize any in-flight leave() before starting a new join() so Leave never races & kills Meeting #2!
-                sfb_media_slot.abort_sync_tasks();
                 let pending_leave = pending_leave_slot.lock().ok().and_then(|mut g| g.take());
                 if let Some(leave_h) = pending_leave {
                     let _ = leave_h.await;
@@ -288,8 +285,10 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
                 if let Some(mut prev_m) = prev_parked {
                     let _ = prev_m.leave().await;
                 }
-                if let Ok(mut g) = sfb_slot_ref.lock() {
-                    *g = None;
+                if let Ok(mut g) = native_slot_ref.lock()
+                    && let Some(prev_native) = g.take()
+                {
+                    prev_native.shutdown(&tokio::runtime::Handle::current());
                 }
                 if gen_join_ref.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
                     return;
@@ -313,8 +312,14 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
                     Ok(mut backend) => {
                         let caps = backend.capabilities();
                         let badge = provider.initial_badge().to_string();
-                        if let Ok(mut g) = sfb_slot_ref.lock() {
-                            *g = conflux_sfb::sfb_client_from_backend(backend.as_ref());
+                        let native_media = backend
+                            .native_media_controller()
+                            .and_then(|any| {
+                                any.downcast::<conflux_media::NativeMediaController>().ok()
+                            })
+                            .map(|c| c.session());
+                        if let Ok(mut g) = native_slot_ref.lock() {
+                            *g = native_media;
                         }
                         let _ = tx
                             .send(UiMsg::SessionScoped {
@@ -433,8 +438,10 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
                             )
                             .await;
                             if gen_join_ref.load(std::sync::atomic::Ordering::SeqCst) == my_gen {
-                                if let Ok(mut g) = sfb_slot_ref.lock() {
-                                    *g = None;
+                                if let Ok(mut g) = native_slot_ref.lock()
+                                    && let Some(n) = g.take()
+                                {
+                                    n.shutdown(&tokio::runtime::Handle::current());
                                 }
                                 error!(error = %e, "Conference backend join failed");
                                 let _ = tx

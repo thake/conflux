@@ -82,16 +82,17 @@ pub(crate) fn spawn_media_e2e_test(h: TestHarnessHandles) {
         for _ in 0..300 {
             glib::timeout_future(std::time::Duration::from_millis(100)).await;
             let m = media_m.borrow();
-            if let Some(a) = m.srtp_audio.as_ref() {
-                if a.rx_decoded_frames() > 0 {
+            let tel = m.native_media.as_ref().map(|n| n.telemetry());
+            if let Some(ref t) = tel {
+                if t.rx_audio_frames > 0 {
                     audio_rx_ok = true;
                 }
-                if a.is_local_speaking() {
+                if t.local_speaking {
                     local_vad_ok = true;
                 }
-            }
-            if m.srtp_video_tx.is_some() && local_preview_pic_m.paintable().is_some() {
-                local_video_tx_ok = true;
+                if t.camera_active && local_preview_pic_m.paintable().is_some() {
+                    local_video_tx_ok = true;
+                }
             }
             if m.remote_tiles.len() >= expected_streams {
                 multi_remote_tiles_ok = true;
@@ -105,9 +106,7 @@ pub(crate) fn spawn_media_e2e_test(h: TestHarnessHandles) {
             }
             if expect_vbss_screen
                 && m.stage_content_active
-                && m.vbss_video_rx
-                    .as_ref()
-                    .is_some_and(|r| r.rx_decoded_frames() > 0)
+                && tel.as_ref().is_some_and(|t| t.rx_screen_video_frames > 0)
                 && video_picture_m.paintable().is_some()
             {
                 screenshare_ok = true;
@@ -125,9 +124,9 @@ pub(crate) fn spawn_media_e2e_test(h: TestHarnessHandles) {
         let (rx_frames, tile_count, rdp_res) = {
             let m = media_m.borrow();
             let rx = m
-                .srtp_audio
+                .native_media
                 .as_ref()
-                .map(|a| a.rx_decoded_frames())
+                .map(|n| n.telemetry().rx_audio_frames)
                 .unwrap_or(0);
             (rx, m.remote_tiles.len(), m.stage_content_resolution)
         };
@@ -186,11 +185,12 @@ pub(crate) fn spawn_media_e2e_test(h: TestHarnessHandles) {
             for _ in 0..30 {
                 glib::timeout_future(std::time::Duration::from_millis(100)).await;
                 let m = media_m.borrow();
+                let tel = m.native_media.as_ref().map(|n| n.telemetry());
                 if m.fake_screen_sharing
-                    && m.screen_capture.is_some()
-                    && m.screen_audio_active
+                    && tel.as_ref().is_some_and(|t| {
+                        t.screen_sharing_local && t.screen_audio_active && t.camera_active
+                    })
                     && m.screen_audio_tx_packets() >= 3
-                    && m.srtp_video_tx.is_some()
                     && local_preview_pic_m.paintable().is_some()
                     && m.presenter_window
                         .as_ref()
@@ -222,7 +222,7 @@ pub(crate) fn spawn_media_e2e_test(h: TestHarnessHandles) {
                 glib::timeout_future(std::time::Duration::from_millis(320)).await;
                 {
                     let m = media_m.borrow();
-                    let mic_muted = m.srtp_audio.as_ref().is_some_and(|a| a.is_muted());
+                    let mic_muted = m.is_mic_muted();
                     if !mic_muted || m.screen_audio_tx_packets() <= sa_before_mute {
                         fail("SfB Screen Share Audio did not keep flowing while mic was muted");
                     }
@@ -259,7 +259,13 @@ pub(crate) fn spawn_media_e2e_test(h: TestHarnessHandles) {
             glib::timeout_future(std::time::Duration::from_millis(150)).await;
             {
                 let m = media_m.borrow();
-                if m.fake_screen_sharing || m.screen_capture.is_some() || m.screen_audio_active {
+                let tel = m.native_media.as_ref().map(|n| n.telemetry());
+                if m.fake_screen_sharing
+                    || tel
+                        .as_ref()
+                        .is_some_and(|t| t.screen_sharing_local || t.screen_audio_active)
+                    || m.screen_audio_active
+                {
                     fail("Stopping SfB screen share did not clear screen capture & screen audio");
                 }
                 if m.presenter_window
@@ -268,7 +274,7 @@ pub(crate) fn spawn_media_e2e_test(h: TestHarnessHandles) {
                 {
                     fail("Presenter Companion did not hide after stopping SfB screen share");
                 }
-                if m.srtp_video_tx.is_none() || local_preview_pic_m.paintable().is_none() {
+                if !m.is_camera_active() || local_preview_pic_m.paintable().is_none() {
                     fail("SfB webcam did not stay active after stopping screen share");
                 }
             }
@@ -280,12 +286,12 @@ pub(crate) fn spawn_media_e2e_test(h: TestHarnessHandles) {
             for _ in 0..45 {
                 glib::timeout_future(std::time::Duration::from_millis(100)).await;
                 let m = media_m.borrow();
-                if m.srtp_video_quality
-                    .as_ref()
-                    .is_some_and(|q| q.adaptation_count() >= 1 && q.target_bps() < 250_000)
-                    && m.srtp_video_tx
+                let tel = m.native_media.as_ref().map(|n| n.telemetry());
+                if let Some(ref t) = tel
+                    && t.tx_video_quality
                         .as_ref()
-                        .is_some_and(|tx| tx.current_bitrate_bps() < 250_000)
+                        .is_some_and(|q| q.adaptation_count() >= 1 && q.target_bps() < 250_000)
+                    && t.tx_video_bitrate_bps.is_some_and(|bps| bps < 250_000)
                 {
                     sfb_adapted = true;
                     break;
@@ -294,12 +300,15 @@ pub(crate) fn spawn_media_e2e_test(h: TestHarnessHandles) {
             if !sfb_adapted {
                 let diag = {
                     let m = media_m.borrow();
+                    let tel = m.native_media.as_ref().map(|n| n.telemetry());
                     format!(
                         "quality={:?}, tx_bps={:?}",
-                        m.srtp_video_quality
-                            .as_ref()
-                            .map(|q| (q.target_bps(), q.adaptation_count())),
-                        m.srtp_video_tx.as_ref().map(|t| t.current_bitrate_bps())
+                        tel.as_ref().and_then(|t| {
+                            t.tx_video_quality
+                                .as_ref()
+                                .map(|q| (q.target_bps(), q.adaptation_count()))
+                        }),
+                        tel.as_ref().and_then(|t| t.tx_video_bitrate_bps)
                     )
                 };
                 fail(&format!(
@@ -314,12 +323,12 @@ pub(crate) fn spawn_media_e2e_test(h: TestHarnessHandles) {
                 for _ in 0..60 {
                     glib::timeout_future(std::time::Duration::from_millis(100)).await;
                     let m = media_m.borrow();
-                    if m.srtp_video_quality.as_ref().is_some_and(|q| {
-                        q.target_bps() >= 260_000 && q.tier() == VideoQualityTier::High
-                    }) && m
-                        .srtp_video_tx
-                        .as_ref()
-                        .is_some_and(|tx| tx.current_bitrate_bps() >= 260_000)
+                    let tel = m.native_media.as_ref().map(|n| n.telemetry());
+                    if let Some(ref t) = tel
+                        && t.tx_video_quality.as_ref().is_some_and(|q| {
+                            q.target_bps() >= 260_000 && q.tier() == VideoQualityTier::High
+                        })
+                        && t.tx_video_bitrate_bps.is_some_and(|bps| bps >= 260_000)
                     {
                         sfb_recovered = true;
                         break;
@@ -328,14 +337,15 @@ pub(crate) fn spawn_media_e2e_test(h: TestHarnessHandles) {
                 if !sfb_recovered {
                     let diag = {
                         let m = media_m.borrow();
+                        let tel = m.native_media.as_ref().map(|n| n.telemetry());
                         format!(
                             "quality={:?}, tx_bps={:?}",
-                            m.srtp_video_quality.as_ref().map(|q| (
-                                q.target_bps(),
-                                q.tier(),
-                                q.adaptation_count()
-                            )),
-                            m.srtp_video_tx.as_ref().map(|t| t.current_bitrate_bps())
+                            tel.as_ref().and_then(|t| {
+                                t.tx_video_quality
+                                    .as_ref()
+                                    .map(|q| (q.target_bps(), q.tier(), q.adaptation_count()))
+                            }),
+                            tel.as_ref().and_then(|t| t.tx_video_bitrate_bps)
                         )
                     };
                     fail(&format!(
@@ -361,7 +371,9 @@ pub(crate) fn spawn_media_e2e_test(h: TestHarnessHandles) {
                 {
                     fail("Audio DSP did not default to AI Studio (DeepFilterNet3)");
                 }
-                m.srtp_audio.as_ref().map(|a| a.dsp_stats())
+                m.native_media
+                    .as_ref()
+                    .and_then(|n| n.telemetry().audio_dsp_stats)
             };
             if let Some(stats) = dsp_stats {
                 if stats.df3_frame_count() < 5 {
@@ -398,7 +410,7 @@ pub(crate) fn spawn_media_e2e_test(h: TestHarnessHandles) {
                     ));
                 }
             } else {
-                fail("srtp_audio missing during Audio DSP verification");
+                fail("native audio DSP stats missing during Audio DSP verification");
             }
         }
 
@@ -409,10 +421,15 @@ pub(crate) fn spawn_media_e2e_test(h: TestHarnessHandles) {
         glib::timeout_future(std::time::Duration::from_millis(200)).await;
         {
             let m = media_m.borrow();
-            let Some(a) = m.srtp_audio.as_ref() else {
-                fail("srtp_audio disappeared after clicking Mute");
+            let Some(t) = m
+                .native_media
+                .as_ref()
+                .map(|n| n.telemetry())
+                .filter(|t| t.audio_active)
+            else {
+                fail("native audio disappeared after clicking Mute");
             };
-            if !a.is_muted() || a.is_local_speaking() {
+            if !t.mic_muted || t.local_speaking {
                 fail("Clicking Mute did not mute SRTP audio & clear speaking state");
             }
         }
@@ -420,10 +437,15 @@ pub(crate) fn spawn_media_e2e_test(h: TestHarnessHandles) {
         glib::timeout_future(std::time::Duration::from_millis(300)).await;
         {
             let m = media_m.borrow();
-            let Some(a) = m.srtp_audio.as_ref() else {
-                fail("srtp_audio disappeared after unmuting");
+            let Some(t) = m
+                .native_media
+                .as_ref()
+                .map(|n| n.telemetry())
+                .filter(|t| t.audio_active)
+            else {
+                fail("native audio disappeared after unmuting");
             };
-            if a.is_muted() {
+            if t.mic_muted {
                 fail("Clicking Mic again did not unmute SRTP audio");
             }
         }
@@ -431,9 +453,9 @@ pub(crate) fn spawn_media_e2e_test(h: TestHarnessHandles) {
         glib::timeout_future(std::time::Duration::from_millis(100)).await;
         if !media_m
             .borrow()
-            .srtp_audio
+            .native_media
             .as_ref()
-            .is_some_and(|a| a.is_speaker_muted())
+            .is_some_and(|n| n.telemetry().speaker_muted)
         {
             fail("SfB Speaker button did not mute SRTP speaker");
         }
@@ -441,9 +463,9 @@ pub(crate) fn spawn_media_e2e_test(h: TestHarnessHandles) {
         glib::timeout_future(std::time::Duration::from_millis(100)).await;
         if media_m
             .borrow()
-            .srtp_audio
+            .native_media
             .as_ref()
-            .is_some_and(|a| a.is_speaker_muted())
+            .is_some_and(|n| n.telemetry().speaker_muted)
         {
             fail("SfB Speaker button did not unmute SRTP speaker");
         }
@@ -456,25 +478,25 @@ pub(crate) fn spawn_media_e2e_test(h: TestHarnessHandles) {
             let mut m = media_m.borrow_mut();
             hot_switch_audio_devices(&mut m);
             hot_switch_camera_device(&mut m, &local_preview_pic_m, &local_preview_frame_m);
-            if m.srtp_audio.is_none() || m.srtp_video_tx.is_none() {
+            if !m.has_active_call_audio() || !m.is_camera_active() {
                 fail("SfB SRTP mid-call device hot-switch lost audio or video pipeline");
             }
         }
         hw_accel_m.set_active(false);
         glib::timeout_future(std::time::Duration::from_millis(150)).await;
-        if conflux_media::is_hw_accel_enabled() || media_m.borrow().srtp_video_tx.is_none() {
+        if conflux_media::is_hw_accel_enabled() || !media_m.borrow().is_camera_active() {
             fail("SfB HW-Accel disable did not switch to CPU encoder cleanly");
         }
         hw_accel_m.set_active(true);
         glib::timeout_future(std::time::Duration::from_millis(150)).await;
         cam_btn_m.emit_clicked();
         glib::timeout_future(std::time::Duration::from_millis(150)).await;
-        if media_m.borrow().srtp_video_tx.is_some() {
+        if media_m.borrow().is_camera_active() {
             fail("SfB Camera button OFF did not stop SRTP video sender");
         }
         cam_btn_m.emit_clicked();
         glib::timeout_future(std::time::Duration::from_millis(200)).await;
-        if media_m.borrow().srtp_video_tx.is_none() || local_preview_pic_m.paintable().is_none() {
+        if !media_m.borrow().is_camera_active() || local_preview_pic_m.paintable().is_none() {
             fail("SfB Camera button ON did not restart SRTP video sender & local PiP");
         }
 

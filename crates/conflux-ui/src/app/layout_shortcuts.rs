@@ -215,8 +215,7 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                 if m.persist_settings {
                     m.settings.save();
                 }
-                let has_cam =
-                    m.srtp_video_tx.is_some() || m.webrtc_video_tx.is_some() || m.video.is_some();
+                let has_cam = m.is_camera_active();
                 (has_cam, m.should_show_floating_self_pip())
             };
             local_preview_frame.set_visible(has_cam && show_floating);
@@ -889,10 +888,14 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                     }
                     return glib::Propagation::Stop;
                 }
-                if let Some(srtp) = m.srtp_audio.as_mut()
-                    && srtp.is_muted()
+                if m.native_media
+                    .as_ref()
+                    .is_some_and(|n| {
+                        let t = n.telemetry();
+                        t.audio_active && t.mic_muted
+                    })
                 {
-                    srtp.set_muted(false);
+                    let _ = m.set_active_mic_muted_for_ptt(false);
                     m.ptt_active = true;
                     if let Some(ref pw) = m.presenter_window {
                         pw.sync_control_states(&m);

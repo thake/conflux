@@ -28,32 +28,16 @@ pub(super) fn handle_screencast_ready(
     mut sc: conflux_media::ScreenCastSession,
 ) {
     let active_backend_for_loop = Arc::clone(&ctx.active_backend);
-    let as_offer_for_media = Arc::clone(&ctx.sfb_media.app_sharing_offer);
-    let cam_btn_for_media = ctx.meeting.cam_btn.clone();
-    let e2ee_badge_for_loop = ctx.header.e2ee_badge.clone();
-    let layout_btn_for_loop = ctx.header.layout_btn.clone();
-    let local_preview_for_loop = ctx.meeting.local_preview_frame.clone();
-    let local_preview_pic_for_loop = ctx.meeting.local_preview_picture.clone();
     let media = Rc::clone(&ctx.media);
-    let mic_btn_for_media = ctx.meeting.mic_btn.clone();
-    let popout_check_for_loop = ctx.header.popout_screen_check.clone();
     let presenter_dock_for_loop = ctx.meeting.presenter_dock_btn.clone();
-    let prog_layout_for_loop = Rc::clone(&ctx.programmatic_layout);
     let reaction_gen_for_loop = Rc::clone(&ctx.reaction_toast_gen);
     let reaction_toast_for_loop = ctx.meeting.reaction_toast_label.clone();
     let rt_for_media = Arc::clone(&ctx.rt);
     let session_gen_for_loop = Arc::clone(&ctx.session_gen);
     let share_btn_for_loop = ctx.meeting.share_btn.clone();
-    let sharer_rx_for_media = Arc::clone(&ctx.sfb_media.sharer_frame_rx);
-    let side_by_side_for_loop = ctx.header.side_by_side_btn.clone();
     let stack = ctx.stack.clone();
-    let stage_container = ctx.meeting.stage_container.clone();
-    let status_badge = ctx.header.status_badge.clone();
-    let status_dot = ctx.header.status_dot.clone();
     let status_pill = ctx.header.status_pill.clone();
     let tx_for_media = ctx.ui_tx.clone();
-    let video_picture = ctx.meeting.video_picture.clone();
-    let webrtc_start_gen_for_loop = Arc::clone(&ctx.webrtc_start_gen);
 
     ctx.screencast_request_in_flight.set(None);
     if stack.visible_child_name().as_deref() != Some("meeting") || !ctx.can_screenshare.get() {
@@ -222,151 +206,29 @@ pub(super) fn handle_screencast_ready(
         }
         return;
     }
-    if ctx.active_sfb_client().is_none()
-        && active_backend_for_loop
-            .try_lock()
-            .ok()
-            .is_some_and(|g| g.is_some())
-    {
-        rt_for_media.spawn_blocking(move || drop(sc));
-        let toast_gen = reaction_gen_for_loop.get().wrapping_add(1);
-        reaction_gen_for_loop.set(toast_gen);
-        reaction_toast_for_loop.set_text("Screen sharing unavailable — media is not connected");
-        reaction_toast_for_loop.set_visible(true);
-        let toast_w = reaction_toast_for_loop.downgrade();
-        let gen_ref = Rc::clone(&reaction_gen_for_loop);
-        glib::timeout_add_seconds_local_once(4, move || {
-            if gen_ref.get() == toast_gen
-                && let Some(lbl) = toast_w.upgrade()
-            {
-                lbl.set_visible(false);
-            }
+    if let Some(native) = ctx.active_native_media() {
+        let share_audio = media.borrow().settings.share_screen_audio && ctx.can_audio.get();
+        let end_tx = tx_for_media.clone();
+        let end_gen = session_gen_for_loop.load(std::sync::atomic::Ordering::SeqCst);
+        let on_end: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+            let _ = end_tx.try_send(UiMsg::SessionScoped {
+                session_gen: end_gen,
+                msg: Box::new(UiMsg::ScreenCastEndedExternally(sc_gen)),
+            });
         });
+        if let Err(err) = native.start_screenshare(rt_for_media.handle(), sc, share_audio, on_end) {
+            error!(error = %err, "Native screen capture init failed");
+            ctx.show_toast(&format!("Screen capture failed: {err}"), 5);
+        }
         return;
     }
-    let mut sc_opt = Some(sc);
-    if crate::app::vbss::try_start_vbss_screencast(ctx, &mut sc_opt) {
-        return;
-    }
-    let sc = sc_opt.expect("screencast preserved for RDP");
-    let cap_res = if sc.is_x11 {
-        ScreenCaptureSource::new_x11(share_w, share_h, sc.x11_crop_bounds())
-    } else {
-        ScreenCaptureSource::new_pipewire(fd, node_id, share_w, share_h)
-    };
-    match cap_res {
-        Ok((cap, frame_rx)) => {
-            cap.set_portal_fd_owner(sc.owned_fd());
-            let end_tx = tx_for_media.clone();
-            let end_gen = session_gen_for_loop.load(std::sync::atomic::Ordering::SeqCst);
-            cap.set_on_stream_ended(move || {
-                let _ = end_tx.try_send(UiMsg::SessionScoped {
-                    session_gen: end_gen,
-                    msg: Box::new(UiMsg::ScreenCastEndedExternally(sc_gen)),
-                });
-            });
-            let cleared_rdp = {
-                let mut m = media.borrow_mut();
-                if let Some(h) = m.rdp_task.take() {
-                    h.abort();
-                }
-                let was_rdp = m.stage_content_active;
-                m.stage_content_active = false;
-                if was_rdp {
-                    m.screen_popped_out = false;
-                    m.stage_content_resolution = None;
-                    m.screen_zoom = 1.0;
-                }
-                m.stop_screenshare_pipelines_async(&rt_for_media);
-                m.screen_capture = Some(cap);
-                m.screencast = Some(sc);
-                m.start_screen_audio();
-                was_rdp
-            };
-            if cleared_rdp {
-                ctx.meeting
-                    .video_picture
-                    .set_paintable(None::<&gdk::Paintable>);
-                ctx.header.popout_screen_check.set_active(false);
-                sync_popout_window(
-                    &ctx.meeting.stage_container,
-                    &ctx.meeting.video_picture,
-                    &ctx.meeting.local_preview_frame,
-                    &ctx.media,
-                    &ctx.header.layout_btn,
-                    &ctx.header.popout_screen_check,
-                );
-            }
-            presenter_dock_for_loop.set_visible(true);
-            set_dock_btn_state(
-                &share_btn_for_loop,
-                "screen-shared-symbolic",
-                &tr("dock.stop_share"),
-                DockStyle::Danger,
-            );
-            status_pill.set_tooltip_text(Some(&format!("Sharing screen ({share_w}x{share_h})")));
-            ctx.apply_share_started_window_mode(sc_is_monitor, sc_pos, sc_size);
-            let Some(c) = ctx.active_sfb_client() else {
-                return;
-            };
-            let offer_slot = Arc::clone(&as_offer_for_media);
-            let rx_slot = Arc::clone(&sharer_rx_for_media);
-            let tx = tx_for_media.clone();
-            let sgen = ctx.session_gen.load(std::sync::atomic::Ordering::SeqCst);
-            let task = rt_for_media.spawn(async move {
-                let _ = c.read().await.stop_application_sharing().await;
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                *rx_slot.lock().await = Some((frame_rx, share_w, share_h));
-                match c
-                    .read()
-                    .await
-                    .start_application_sharing_with_role(AppSharingRole::Sharer)
-                    .await
-                {
-                    Ok(offer) => {
-                        info!("GTK4 sent addApplicationSharing SHARER offer (Wayland RDP)");
-                        *offer_slot.lock().await = Some(offer);
-                        let _ = tx
-                            .send(UiMsg::SessionScoped {
-                                session_gen: sgen,
-                                msg: Box::new(UiMsg::MediaStatus("Sharing Screen (RDP)".into())),
-                            })
-                            .await;
-                    }
-                    Err(e) => {
-                        error!(error = %e, "Failed to start RDP screen sharing");
-                        *rx_slot.lock().await = None;
-                        let _ = tx
-                            .send(UiMsg::SessionScoped {
-                                session_gen: sgen,
-                                msg: Box::new(UiMsg::Conference(
-                                    ConferenceEvent::ScreenShareFailed {
-                                        reason: e.to_string(),
-                                    },
-                                )),
-                            })
-                            .await;
-                    }
-                }
-            });
-            ctx.sfb_media.replace_as_init_task(task);
-        }
-        Err(e) => {
-            error!(error = %e, "PipeWire RGBA screen capture init failed");
-            let toast_gen = reaction_gen_for_loop.get().wrapping_add(1);
-            reaction_gen_for_loop.set(toast_gen);
-            reaction_toast_for_loop.set_text(&format!("Screen capture failed: {e}"));
-            reaction_toast_for_loop.set_visible(true);
-            let toast_w = reaction_toast_for_loop.downgrade();
-            let gen_ref = Rc::clone(&reaction_gen_for_loop);
-            glib::timeout_add_seconds_local_once(5, move || {
-                if gen_ref.get() == toast_gen
-                    && let Some(lbl) = toast_w.upgrade()
-                {
-                    lbl.set_visible(false);
-                }
-            });
-        }
+    rt_for_media.spawn_blocking(move || drop(sc));
+    if active_backend_for_loop
+        .try_lock()
+        .ok()
+        .is_some_and(|g| g.is_some())
+    {
+        ctx.show_toast("Screen sharing unavailable — media is not connected", 4);
     }
 }
 

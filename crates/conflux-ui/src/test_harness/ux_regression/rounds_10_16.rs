@@ -299,26 +299,28 @@ pub(super) async fn run_rounds_10_16(
         if let Some(ref tile) = _tile_r112 {
             let _ = ui_tx_u
                 .send(UiMsg::GalleryStreamLabeledAdded {
-                    stream: conflux_sfb_media::RemoteVideoStream {
-                        ssrc: 9999,
-                        sink: tile.sink_element().clone(),
-                    },
+                    ssrc: 9999,
+                    sink: tile.sink_element().clone(),
                     mid: Some("mid_ghost".into()),
                     label: "Ghost Tile".into(),
                 })
                 .await;
         }
-        let frame_slot = Arc::new(std::sync::Mutex::new(Some(conflux_sfb_media::RdpFrame {
-            width: 4,
-            height: 4,
-            rgba: vec![255u8; 64],
-        })));
+        let frame_slot = Arc::new(std::sync::Mutex::new(Some(
+            conflux_media::NativeMediaFrame {
+                width: 4,
+                height: 4,
+                rgba: vec![255u8; 64],
+            },
+        )));
         let pending_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let _ = ui_tx_u
-            .send(UiMsg::RdpScreenFrameReady {
-                slot: frame_slot,
-                pending: pending_flag,
-            })
+            .send(UiMsg::NativeMedia(
+                conflux_media::NativeMediaEvent::ScreenShareFrameReady {
+                    slot: frame_slot,
+                    pending: pending_flag,
+                },
+            ))
             .await;
         tick().await;
         tick().await;

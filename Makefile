@@ -35,6 +35,12 @@ check: size-check
 	cargo check -p conflux-cli --no-default-features --features protocol-cms
 	cargo check -p conflux-cli --no-default-features --features protocol-jitsi
 	cargo check -p conflux-cli --no-default-features --features protocol-matrix
+	cargo check -p conflux-ui --no-default-features --features protocol-sfb
+	cargo check -p conflux-ui --no-default-features --features protocol-bbb
+	cargo check -p conflux-ui --no-default-features --features protocol-livekit
+	cargo check -p conflux-ui --no-default-features --features protocol-cms
+	cargo check -p conflux-ui --no-default-features --features protocol-jitsi
+	cargo check -p conflux-ui --no-default-features --features protocol-matrix
 
 fmt:
 	cargo fmt --all

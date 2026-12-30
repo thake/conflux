@@ -328,7 +328,7 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
             if m.persist_settings {
                 m.settings.save();
             }
-            if (m.webrtc_video_tx.is_some() || m.srtp_video_tx.is_some())
+            if m.is_camera_active()
                 && !hot_switch_camera_device(&mut m, &preview_pic_res, &preview_frame_res)
             {
                 set_dock_btn_state(
@@ -402,8 +402,7 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
                     && (prev_mode == NoiseSuppressionMode::Standard
                         || mode == NoiseSuppressionMode::Standard)
                     && !hot_switch_audio_devices_selective(&mut m, true, false)
-                    && m.webrtc_mic.is_none()
-                    && m.srtp_audio.is_none()
+                    && !m.has_active_call_audio()
             };
             if mic_lost && let Some(c) = ctx_ns.upgrade() {
                 notify_mic_switch_failed(&c);
@@ -426,8 +425,7 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
                 }
                 m.can_audio
                     && !hot_switch_audio_devices_selective(&mut m, true, false)
-                    && m.webrtc_mic.is_none()
-                    && m.srtp_audio.is_none()
+                    && !m.has_active_call_audio()
             };
             if mic_lost && let Some(c) = ctx_aec.upgrade() {
                 notify_mic_switch_failed(&c);
@@ -450,8 +448,7 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
                 }
                 m.can_audio
                     && !hot_switch_audio_devices_selective(&mut m, true, false)
-                    && m.webrtc_mic.is_none()
-                    && m.srtp_audio.is_none()
+                    && !m.has_active_call_audio()
             };
             if mic_lost && let Some(c) = ctx_agc.upgrade() {
                 notify_mic_switch_failed(&c);
@@ -801,8 +798,7 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
                 }
                 m.can_audio
                     && !hot_switch_audio_devices_selective(&mut m, true, false)
-                    && m.webrtc_mic.is_none()
-                    && m.srtp_audio.is_none()
+                    && !m.has_active_call_audio()
             };
             if mic_lost {
                 notify_mic_switch_failed(&c);
@@ -826,7 +822,7 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
                     m.settings.save();
                 }
                 let switched = hot_switch_audio_devices_selective(&mut m, false, true);
-                m.can_audio && !switched && m.webrtc_mic.is_none() && m.srtp_audio.is_none()
+                m.can_audio && !switched && !m.has_active_call_audio()
             };
             if mic_lost {
                 notify_mic_switch_failed(&c);

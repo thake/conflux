@@ -52,13 +52,15 @@ impl MediaState {
     }
 
     /// Returns `true` whenever the local user is actively sharing their screen via any
-    /// transport (Wayland PipeWire WebRTC, VbSS SRTP, Legacy RDP, or headless test share).
+    /// transport (WebRTC, native media session, or headless test share).
     pub(crate) fn is_local_screen_sharing(&self) -> bool {
         self.screencast.is_some()
-            || self.screen_capture.is_some()
-            || self.vbss_video_tx.is_some()
             || self.webrtc_screen_tx.is_some()
             || self.fake_screen_sharing
+            || self
+                .native_media
+                .as_ref()
+                .is_some_and(|n| n.telemetry().screen_sharing_local)
     }
 
     pub(crate) fn raised_hand_display_names(&self) -> Vec<String> {
