@@ -858,6 +858,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
             } else {
                 if lower.contains("disconnect")
                     || lower.contains("connection lost")
+                    || lower.contains("meeting ended")
                     || lower.contains("removed")
                     || lower.contains("kicked")
                 {

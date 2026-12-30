@@ -320,12 +320,13 @@ impl JitsiClient {
     /// fresh JVB endpoint and sends a new `session-initiate` when resuming a parked main room
     /// after returning from a breakout room.
     pub async fn renegotiate_muc_media(&self) -> Result<()> {
-        let (rjid, lnick, dname, room_pw, am, vm, hr) = {
+        let (domain, rjid, lnick, dname, room_pw, am, vm, hr) = {
             let mut s = self.shared.write().await;
             s.last_jingle_offer = None;
             s.accepted_jingle_sid = None;
             s.pending_source_adds.clear();
             (
+                s.domain.clone(),
                 s.room_jid.clone(),
                 s.local_nick.clone(),
                 s.display_name.clone(),
@@ -345,6 +346,15 @@ impl JitsiClient {
         );
         self.send_raw(unavail).await?;
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        if !domain.is_empty() {
+            let conf_iq = format!(
+                "<iq id='conf-reneg' to='focus.{}' type='set' xmlns='jabber:client'>\
+                 <conference xmlns='http://jitsi.org/protocol/focus' room='{}'/></iq>",
+                xml_escape_attr(&domain),
+                xml_escape_attr(&rjid)
+            );
+            let _ = self.send_raw(conf_iq).await;
+        }
         let rejoin =
             build_muc_presence_with_password(&rjid, &lnick, &dname, am, vm, hr, room_pw.as_deref());
         self.send_raw(rejoin).await

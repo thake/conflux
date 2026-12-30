@@ -237,6 +237,12 @@ impl MeetingBackend for JitsiBackend {
                     }
                 }
             }
+        } else if self.client.last_accepted_jingle_sid().await.is_some() {
+            // A `session-terminate` cleared `last_jingle_offer` while the main room was parked
+            // during a breakout room; cycle MUC presence so Jicofo sends a fresh `session-initiate`.
+            if let Err(e) = self.client.renegotiate_muc_media().await {
+                warn!(error = %e, "Jitsi MUC media renegotiation failed after parked session-terminate");
+            }
         }
 
         let reoffer_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
