@@ -155,7 +155,16 @@ pub(super) fn handle_screen_share_stopped(ctx: &Rc<AppContext>, presenter_id: St
             let had_pipes = m.stop_screenshare_pipelines_async(&ctx.rt);
             let had_fake = std::mem::replace(&mut m.fake_screen_sharing, false);
             m.stop_screen_audio_async(&ctx.rt);
-            was_rdp_sharing || had_pipes || had_vbss || had_fake
+            let stopped = was_rdp_sharing || had_pipes || had_vbss || had_fake;
+            if stopped && let Some(ref cmd_tx) = m.webrtc_cmd_tx {
+                let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
+                    active: false,
+                    width: 0,
+                    height: 0,
+                    has_audio: false,
+                });
+            }
+            stopped
         } else {
             false
         };

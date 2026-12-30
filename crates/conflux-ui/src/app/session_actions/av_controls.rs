@@ -90,6 +90,41 @@ pub(super) fn wire_av_controls(ctx: &Rc<AppContext>) {
                 }
                 return;
             }
+            if let Some(outbound_tx) = m
+                .webrtc_outbound_tx
+                .as_ref()
+                .filter(|tx| !tx.is_closed())
+                .cloned()
+            {
+                match conflux_media::WebRtcMicSender::start_with_dsp_and_aec(
+                    outbound_tx,
+                    m.selected_mic.as_deref(),
+                    false,
+                    Arc::clone(&m.audio_dsp),
+                    m.webrtc_aec_clock.as_ref(),
+                ) {
+                    Ok(wmic) => {
+                        m.webrtc_mic = Some(wmic);
+                        m.webrtc_mic_wanted_muted = false;
+                        m.sync_webrtc_server_mic_mute();
+                        set_dock_btn_state(
+                            &mic_btn_clone,
+                            "audio-input-microphone-symbolic",
+                            &tr("dock.mic"),
+                            DockStyle::Normal,
+                        );
+                        if let Some(ref pw) = m.presenter_window {
+                            pw.sync_control_states(&m);
+                        }
+                    }
+                    Err(e) => {
+                        error!(error = %e, "Failed to lazily start WebRTC microphone");
+                        let _ = tx_mic_err
+                            .try_send(UiMsg::ActionErrorToast(tr("media.mic_switch_failed")));
+                    }
+                }
+                return;
+            }
             if sfb_mic.lock().ok().is_none_or(|g| g.is_none())
                 && active_backend_mic
                     .try_lock()

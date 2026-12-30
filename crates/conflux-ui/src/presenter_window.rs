@@ -323,6 +323,9 @@ impl PresenterWindow {
             let media_c = Rc::downgrade(&media);
             pw.screen_audio_btn.connect_clicked(move |_| {
                 if let (Some(p), Some(media_rc)) = (pw_c.upgrade(), media_c.upgrade()) {
+                    if !p.screen_audio_btn.is_visible() {
+                        return;
+                    }
                     let mut m = media_rc.borrow_mut();
                     m.toggle_screen_audio();
                     p.sync_control_states(&m);
@@ -482,6 +485,7 @@ impl PresenterWindow {
 
     pub(crate) fn set_audio_visible(&self, visible: bool) {
         self.mic_btn.set_visible(visible);
+        self.screen_audio_btn.set_visible(visible);
     }
 
     pub(crate) fn set_video_visible(&self, visible: bool) {

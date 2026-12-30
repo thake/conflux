@@ -403,8 +403,9 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
                 }
                 // Switching to/from WebRTC Standard NS requires rebuilding webrtcdsp;
                 // switching between AI Studio (DeepFilterNet3), AI Fast (RNNoise), and Off is instant in-place!
-                (prev_mode == NoiseSuppressionMode::Standard
-                    || mode == NoiseSuppressionMode::Standard)
+                m.can_audio
+                    && (prev_mode == NoiseSuppressionMode::Standard
+                        || mode == NoiseSuppressionMode::Standard)
                     && !hot_switch_audio_devices_selective(&mut m, true, false)
                     && m.webrtc_mic.is_none()
                     && m.srtp_audio.is_none()
@@ -428,7 +429,8 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
                 if m.persist_settings {
                     m.settings.save();
                 }
-                !hot_switch_audio_devices_selective(&mut m, true, false)
+                m.can_audio
+                    && !hot_switch_audio_devices_selective(&mut m, true, false)
                     && m.webrtc_mic.is_none()
                     && m.srtp_audio.is_none()
             };
@@ -451,7 +453,8 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
                 if m.persist_settings {
                     m.settings.save();
                 }
-                !hot_switch_audio_devices_selective(&mut m, true, false)
+                m.can_audio
+                    && !hot_switch_audio_devices_selective(&mut m, true, false)
                     && m.webrtc_mic.is_none()
                     && m.srtp_audio.is_none()
             };
@@ -799,7 +802,8 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
                         }
                     }
                 }
-                !hot_switch_audio_devices_selective(&mut m, true, false)
+                m.can_audio
+                    && !hot_switch_audio_devices_selective(&mut m, true, false)
                     && m.webrtc_mic.is_none()
                     && m.srtp_audio.is_none()
             };
@@ -824,7 +828,8 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
                 if m.persist_settings {
                     m.settings.save();
                 }
-                !hot_switch_audio_devices_selective(&mut m, false, true)
+                m.can_audio
+                    && !hot_switch_audio_devices_selective(&mut m, false, true)
                     && m.webrtc_mic.is_none()
                     && m.srtp_audio.is_none()
             };

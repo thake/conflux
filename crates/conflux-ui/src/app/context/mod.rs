@@ -106,6 +106,7 @@ pub(crate) struct AppContext {
     /// Main-room breakout capability snapshot preserved while inside a breakout room so promoted
     /// breakout presenters gain whiteboard/polls/screenshare without losing main-room breakout UI.
     pub(crate) main_room_breakout_caps: Rc<Cell<BreakoutCapsSnapshot>>,
+    pub(crate) main_room_self_participant_id: Rc<RefCell<Option<String>>>,
     pub(crate) can_audio: Rc<Cell<bool>>,
     pub(crate) can_video: Rc<Cell<bool>>,
     pub(crate) can_screenshare: Rc<Cell<bool>>,
@@ -286,11 +287,17 @@ impl AppContext {
                 &tr("dock.rooms"),
                 DockStyle::Normal,
             );
+            let poll_unread = caps.polls && self.media.borrow().has_unread_poll;
+            let (poll_lbl, poll_style) = if poll_unread {
+                (format!("{} •", tr("dock.polls")), DockStyle::Unread)
+            } else {
+                (tr("dock.polls"), DockStyle::Normal)
+            };
             set_dock_btn_state(
                 &self.meeting.polls_dock_btn,
                 "view-list-symbolic",
-                &tr("dock.polls"),
-                DockStyle::Normal,
+                &poll_lbl,
+                poll_style,
             );
         }
         self.meeting
@@ -322,6 +329,7 @@ impl AppContext {
         self.sync_whiteboard_toolbar_visibility();
         self.can_audio.set(caps.audio);
         self.can_video.set(caps.video);
+        self.media.borrow_mut().can_audio = caps.audio;
         self.meeting.mic_btn.set_visible(caps.audio);
         self.meeting.cam_btn.set_visible(caps.video);
         if let Some(ref pw) = self.media.borrow().presenter_window {
@@ -559,6 +567,12 @@ impl AppContext {
         self.meeting.share_btn.set_visible(true);
         self.can_audio.set(true);
         self.can_video.set(true);
+        {
+            let mut m = self.media.borrow_mut();
+            m.can_audio = true;
+            m.voted_poll_option = None;
+        }
+        *self.main_room_self_participant_id.borrow_mut() = None;
         self.meeting.mic_btn.set_visible(true);
         self.meeting.cam_btn.set_visible(true);
         if let Some(ref pw) = self.media.borrow().presenter_window {
@@ -700,15 +714,21 @@ impl AppContext {
         self.meeting.breakout_clear_assign_btn.set_sensitive(false);
         self.meeting.poll_options_expander.set_expanded(false);
         let mut pchild = self.meeting.poll_custom_options_list.first_child();
+        let mut pidx = 0usize;
         while let Some(w) = pchild {
-            if let Some(lbr) = w.downcast_ref::<gtk4::ListBoxRow>()
+            let next = w.next_sibling();
+            if pidx >= 2 {
+                self.meeting.poll_custom_options_list.remove(&w);
+            } else if let Some(lbr) = w.downcast_ref::<gtk4::ListBoxRow>()
                 && let Some(hbox) = lbr.child().and_downcast::<GtkBox>()
                 && let Some(e) = hbox.first_child().and_downcast::<gtk4::Entry>()
             {
                 e.set_text("");
             }
-            pchild = w.next_sibling();
+            pidx += 1;
+            pchild = next;
         }
+        super::polls_composer::sync_poll_composer_ui(self);
         self.meeting
             .poll_start_yn_btn
             .set_label(&tr("polls.start_yn"));

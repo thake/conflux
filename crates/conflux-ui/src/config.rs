@@ -500,13 +500,26 @@ pub fn extract_host_key(raw_url: &str) -> Option<String> {
     if s.is_empty() {
         return None;
     }
-    // Unwrap `lync15:https://...` or `lync15classic:https://...`
+    // Unwrap `lync15:https://...`, `lync15classic:https://...`, or `lync15:confjoin?url=...`
     let lower_prefix = s.to_ascii_lowercase();
     if let Some(rest) = lower_prefix
         .strip_prefix("lync15classic:")
         .or_else(|| lower_prefix.strip_prefix("lync15:"))
     {
         s = &s[s.len() - rest.len()..];
+    }
+    let decoded_confjoin: String;
+    if let Some((prefix, query)) = s.split_once('?')
+        && prefix.trim().eq_ignore_ascii_case("confjoin")
+        && let Some(val) = query.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            decode_percent_key(k)
+                .eq_ignore_ascii_case("url")
+                .then_some(v)
+        })
+    {
+        decoded_confjoin = decode_percent_key(val);
+        s = decoded_confjoin.trim();
     }
     let after_scheme = if let Some((_, rest)) = s.split_once("://") {
         rest

@@ -50,6 +50,9 @@ impl MediaState {
     pub(crate) fn raised_hand_display_names(&self) -> Vec<String> {
         let mut names = Vec::new();
         for id in &self.raised_hands {
+            if self.self_participant_id.as_deref() == Some(id.as_str()) {
+                continue;
+            }
             if let Some((name, _, _)) = self.participant_meta.get(id) {
                 names.push(name.clone());
             } else if let Some((_, name)) =
@@ -69,11 +72,17 @@ impl MediaState {
     pub(crate) fn muted_display_names(&self) -> Vec<String> {
         let mut unmuted_active_lower: HashSet<String> = HashSet::new();
         for (id, (name, _, in_lobby)) in &self.participant_meta {
+            if self.self_participant_id.as_deref() == Some(id.as_str()) {
+                continue;
+            }
             if !*in_lobby && !self.muted_participants.contains(id) {
                 unmuted_active_lower.insert(name.trim().to_ascii_lowercase());
             }
         }
         for (id, name) in &self.roster_participants {
+            if self.self_participant_id.as_deref() == Some(id.as_str()) {
+                continue;
+            }
             if !self.muted_participants.contains(id) {
                 unmuted_active_lower.insert(name.trim().to_ascii_lowercase());
             }
@@ -81,6 +90,9 @@ impl MediaState {
         let mut names = Vec::new();
         let mut seen_lower: HashSet<String> = HashSet::new();
         for id in &self.muted_participants {
+            if self.self_participant_id.as_deref() == Some(id.as_str()) {
+                continue;
+            }
             let resolved = self
                 .participant_meta
                 .get(id)
@@ -203,7 +215,7 @@ impl MediaState {
         let now = std::time::Instant::now();
         let mut map = HashMap::new();
         for (id, (stored_name, emoji, expires_at, _)) in &self.active_reactions {
-            if now >= *expires_at {
+            if now >= *expires_at || self.self_participant_id.as_deref() == Some(id.as_str()) {
                 continue;
             }
             let resolved_name = self

@@ -654,6 +654,7 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
     let ret_op_gen_ref = Arc::clone(&breakout_gen_for_loop);
     let ret_ws_gen_ref = Arc::clone(&webrtc_start_gen_for_loop);
     let my_ret_ws_gen = ret_ws_gen_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let saved_main_self_id = ctx.main_room_self_participant_id.borrow().clone();
     let tx_ret = tx_for_media.clone();
     rt_for_media.spawn(async move {
     if !can_commit_breakout_transition(
@@ -678,7 +679,11 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
             h.abort();
         }
     }
-    let br_to_leave = {
+    // Lock `parked_slot` then `active_slot` together (same lock order as switch) so an immediate
+    // Return before the switch task parked `main_backend` reclaims `main_backend` instead of
+    // calling `leave()` on it!
+    let (br_to_leave, parked_main) = {
+        let mut parked_g = parked_slot.lock().await;
         let mut active_g = active_slot.lock().await;
         if !can_commit_breakout_transition(
             &ret_gen_ref,
@@ -688,23 +693,15 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
         ) {
             return;
         }
-        active_g.take()
+        if let Some(main_b) = parked_g.take() {
+            (active_g.take(), Some(main_b))
+        } else {
+            (None, active_g.take())
+        }
     };
     if let Some(mut br_backend) = br_to_leave {
         let _ = br_backend.leave().await;
     }
-    let parked_main = {
-        let mut parked_g = parked_slot.lock().await;
-        if !can_commit_breakout_transition(
-            &ret_gen_ref,
-            expected_ret_gen,
-            &ret_op_gen_ref,
-            my_ret_op_gen,
-        ) {
-            return;
-        }
-        parked_g.take()
-    };
     if let Some(main_backend) = parked_main {
         if !can_commit_breakout_transition(
             &ret_gen_ref,
@@ -714,6 +711,17 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
         ) {
             repark_or_leave(&parked_slot, &ret_gen_ref, expected_ret_gen, main_backend).await;
             return;
+        }
+        if let Some(self_id) = saved_main_self_id {
+            let _ = tx_ret
+                .send(UiMsg::BreakoutScoped {
+                    session_gen: expected_ret_gen,
+                    breakout_gen: my_ret_op_gen,
+                    msg: Box::new(UiMsg::Conference(ConferenceEvent::SelfParticipantId(
+                        self_id,
+                    ))),
+                })
+                .await;
         }
         for p in main_backend.participants().await {
             if !can_commit_breakout_transition(

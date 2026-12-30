@@ -262,7 +262,7 @@ pub(crate) fn validate_breakout_join_url(
         return Err("Refused unsafe breakout room host".to_string());
     }
     if let Some((main_origin, main_proto)) = main_scope {
-        if !conflux_common::is_same_origin(main_origin, join_url) {
+        if !conflux_common::is_same_origin(main_origin, &parsed_origin) {
             return Err("Refused cross-origin breakout room URL".to_string());
         }
         let detected = conflux_core::default_registry()
@@ -285,6 +285,18 @@ mod r18_tests {
     #[test]
     fn rejects_cross_origin_and_cross_protocol_breakout_urls() {
         let scope = ("https://bbb.example.org".to_string(), "bbb".to_string());
+        let jitsi_scope = (
+            conflux_common::derive_http_origin("jitsi://meet.example.com/standup").unwrap(),
+            "jitsi".to_string(),
+        );
+        assert!(
+            validate_breakout_join_url(
+                Some(&jitsi_scope),
+                "jitsi://meet.example.com/room1?jwt=abc"
+            )
+            .is_ok(),
+            "custom-domain jitsi:// breakout URL on the same host must be accepted"
+        );
         assert!(
             validate_breakout_join_url(
                 Some(&scope),

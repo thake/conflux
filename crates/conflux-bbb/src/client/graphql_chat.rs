@@ -350,6 +350,9 @@ fn reduce_typing_public(data: &Value, s: &mut SharedBbbState, events: &mut Vec<B
 /// `s.lobby_guests` and emits `ParticipantJoined`/`ParticipantUpdated`/`ParticipantLeft` events
 /// with `in_lobby: true` so Conflux moderators can Admit/Deny guests from the People panel.
 pub(super) fn reduce_lobby_guests(data: &Value, s: &mut SharedBbbState) -> Vec<BbbEvent> {
+    if !s.is_moderator {
+        return Vec::new();
+    }
     let Some(guests) = data.get("user_guest").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -522,6 +525,7 @@ mod tests {
     #[test]
     fn reduce_lobby_guests_tracks_pending_waiting_room_users() {
         let mut s = SharedBbbState::default();
+        s.is_moderator = true;
         let evs1 = reduce_lobby_guests(
             &json!({
                 "user_guest": [

@@ -36,6 +36,12 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
     let window_for_loop = ctx.window.clone();
     match ev {
         ConferenceEvent::SelfParticipantId(sid) => {
+            if !ctx
+                .in_breakout_mode
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                *ctx.main_room_self_participant_id.borrow_mut() = Some(sid.clone());
+            }
             let (changed, prev_restore) = {
                 let mut m = media.borrow_mut();
                 let prev_sid = m.self_participant_id.replace(sid.clone());
@@ -851,6 +857,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 }
             } else {
                 if lower.contains("disconnect")
+                    || lower.contains("connection lost")
                     || lower.contains("removed")
                     || lower.contains("kicked")
                 {

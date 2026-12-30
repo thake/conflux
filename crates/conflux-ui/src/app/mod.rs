@@ -297,6 +297,7 @@ pub fn build_ui(
         can_breakout_free_join: Rc::new(Cell::new(false)),
         can_breakout_broadcast: Rc::new(Cell::new(false)),
         main_room_breakout_caps: Rc::new(Cell::new((false, false, false, false, false))),
+        main_room_self_participant_id: Rc::new(RefCell::new(None)),
         can_audio: Rc::new(Cell::new(true)),
         can_video: Rc::new(Cell::new(true)),
         can_screenshare: Rc::new(Cell::new(true)),

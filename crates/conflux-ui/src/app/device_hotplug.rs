@@ -115,7 +115,8 @@ pub(crate) fn handle_devices_changed(ctx: &AppContext, snapshot: DeviceSnapshot)
                     }
                 }
             }
-            if !hot_switch_audio_devices_selective(&mut m, true, false)
+            if m.can_audio
+                && !hot_switch_audio_devices_selective(&mut m, true, false)
                 && m.webrtc_mic.is_none()
                 && m.srtp_audio.is_none()
             {
@@ -139,7 +140,8 @@ pub(crate) fn handle_devices_changed(ctx: &AppContext, snapshot: DeviceSnapshot)
 
         if spk_res.fell_back_to_default {
             m.selected_speaker = None;
-            if !hot_switch_audio_devices_selective(&mut m, false, true)
+            if m.can_audio
+                && !hot_switch_audio_devices_selective(&mut m, false, true)
                 && m.webrtc_mic.is_none()
                 && m.srtp_audio.is_none()
             {

@@ -142,6 +142,7 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
         m.self_hand_badge = Some(ctx.meeting.local_preview_hand_badge.downgrade());
         m.self_reaction_badge = Some(ctx.meeting.local_preview_reaction_badge.downgrade());
         m.self_mute_badge = Some(ctx.meeting.local_preview_mute_badge.downgrade());
+        m.whiteboard_draw_bar = Some(ctx.meeting.whiteboard_draw_bar.downgrade());
     }
     {
         let media = Rc::clone(&media);

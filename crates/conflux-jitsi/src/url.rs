@@ -137,6 +137,27 @@ impl JitsiMeetingUrl {
         format!("{}/{}", self.origin, self.room)
     }
 
+    /// Builds a joinable breakout room URL preserving custom-domain `jitsi://` routing
+    /// (when the bare `https://` URL would not auto-detect as Jitsi) and forwarding any `?jwt=`.
+    pub fn breakout_join_url(&self, slug: &str) -> String {
+        let https_url = format!("{}/{slug}", self.origin);
+        let base = if Self::match_score(&https_url) == 0 {
+            if let Some(rest) = self.origin.strip_prefix("https://") {
+                format!("jitsi://{rest}/{slug}")
+            } else {
+                https_url
+            }
+        } else {
+            https_url
+        };
+        if let Some(ref jwt) = self.jwt {
+            let encoded: String = url::form_urlencoded::byte_serialize(jwt.as_bytes()).collect();
+            format!("{base}?jwt={encoded}")
+        } else {
+            base
+        }
+    }
+
     pub fn default_ws_url(&self) -> String {
         if let Some(ref ws) = self.explicit_ws_url {
             return ws.clone();
@@ -190,5 +211,16 @@ mod tests {
         assert_eq!(p.password.as_deref(), Some("s3cr3t"));
         assert!(!p.redacted_url().contains("s3cr3t"));
         assert!(!format!("{p:?}").contains("s3cr3t"));
+
+        let custom =
+            JitsiMeetingUrl::parse("jitsi://meet.example.com/standup?jwt=tok.123").unwrap();
+        assert_eq!(
+            custom.breakout_join_url("room1"),
+            "jitsi://meet.example.com/room1?jwt=tok.123"
+        );
+        assert_eq!(
+            u.breakout_join_url("room2"),
+            "https://meet.jit.si/room2?jwt=secret.jwt.val"
+        );
     }
 }

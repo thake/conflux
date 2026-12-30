@@ -286,7 +286,21 @@ pub(crate) fn rebuild_breakout_assignment_panel(ctx: &Rc<AppContext>) {
             .set_text(&tr("breakouts.move_heading"));
         ctx.meeting.breakout_auto_assign_btn.set_visible(false);
         ctx.meeting.breakout_clear_assign_btn.set_visible(false);
-        if roster.is_empty() {
+        let self_pid = ctx.media.borrow().self_participant_id.clone();
+        let mut move_roster = roster;
+        let mut seen_ids: std::collections::HashSet<String> =
+            move_roster.iter().map(|(id, _)| id.clone()).collect();
+        for r in &rooms {
+            for p in &r.participants {
+                if self_pid.as_deref() == Some(p.user_id.as_str()) {
+                    continue;
+                }
+                if seen_ids.insert(p.user_id.clone()) {
+                    move_roster.push((p.user_id.clone(), p.display_name.clone()));
+                }
+            }
+        }
+        if move_roster.is_empty() {
             list.append(
                 &Label::builder()
                     .label(tr("breakouts.no_attendees"))
@@ -302,7 +316,7 @@ pub(crate) fn rebuild_breakout_assignment_panel(ctx: &Rc<AppContext>) {
         let opts = build_move_target_options(&rooms, &main_lbl);
         let str_refs: Vec<&str> = opts.iter().map(|(_, lbl)| lbl.as_str()).collect();
         let target_ids: Rc<Vec<String>> = Rc::new(opts.iter().map(|(id, _)| id.clone()).collect());
-        for (uid, dname) in roster {
+        for (uid, dname) in move_roster {
             let row = GtkBox::builder()
                 .orientation(Orientation::Horizontal)
                 .spacing(6)

@@ -232,8 +232,27 @@ impl MeetingBackend for CmsBackend {
                         rejoined,
                     } => {
                         if call_moved || rejoined {
+                            let stale_ids: Vec<String> = {
+                                let mut roster = roster_bg.lock().await;
+                                roster.drain().map(|(id, _)| id).collect()
+                            };
+                            let mut removed_old_self = false;
+                            for stale_id in stale_ids {
+                                if stale_id == self_guid {
+                                    removed_old_self = true;
+                                }
+                                let _ = tx.send(ConferenceEvent::ParticipantLeft { id: stale_id });
+                            }
                             let refreshed = client_ev.self_participant_guid().await;
                             if !refreshed.is_empty() {
+                                if !self_guid.is_empty()
+                                    && self_guid != refreshed
+                                    && !removed_old_self
+                                {
+                                    let _ = tx.send(ConferenceEvent::ParticipantLeft {
+                                        id: self_guid.clone(),
+                                    });
+                                }
                                 self_guid = refreshed;
                                 let _ =
                                     tx.send(ConferenceEvent::SelfParticipantId(self_guid.clone()));

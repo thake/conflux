@@ -327,15 +327,27 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
             *latest_presentation.borrow_mut() = None;
             clear_slide_pixbuf_cache();
             video_picture.set_paintable(None::<&gdk::Paintable>);
-            {
+            let clear_popout = {
                 let mut m = media.borrow_mut();
+                let was_wb = m.stage_is_whiteboard;
+                let has_webrtc_ss = m
+                    .remote_tiles
+                    .iter()
+                    .any(|t| crate::state::is_screen_share_tile(t.ssrc, &t.label));
                 m.rdp_active = false;
                 m.stage_is_whiteboard = false;
-                m.screen_popped_out = false;
                 m.rdp_resolution = None;
                 m.screen_zoom = 1.0;
+                if was_wb && !has_webrtc_ss {
+                    m.screen_popped_out = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if clear_popout {
+                popout_check_for_loop.set_active(false);
             }
-            popout_check_for_loop.set_active(false);
             sync_popout_window(
                 &stage_container,
                 &video_picture,
@@ -424,6 +436,16 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                 let is_new_poll =
                     current_poll_id_for_loop.borrow().as_deref() != Some(poll.id.as_str());
                 *current_poll_id_for_loop.borrow_mut() = Some(poll.id.clone());
+                let voted_opt_id = {
+                    let mut m = media.borrow_mut();
+                    if is_new_poll || poll.ended {
+                        m.voted_poll_option = None;
+                    }
+                    m.voted_poll_option
+                        .as_ref()
+                        .filter(|(pid, _)| pid == &poll.id)
+                        .map(|(_, oid)| *oid)
+                };
                 poll_publish_for_loop.set_sensitive(!poll.published);
                 poll_cancel_for_loop.set_sensitive(!poll.ended);
                 let q = if poll.question.trim().is_empty() {
@@ -449,8 +471,14 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     } else {
                         opt.key.clone()
                     };
+                    let is_voted = voted_opt_id == Some(opt.id);
+                    let display_lbl = if is_voted {
+                        format!("✓ {btn_lbl}")
+                    } else {
+                        btn_lbl.clone()
+                    };
                     let vote_lbl = Label::builder()
-                        .label(&btn_lbl)
+                        .label(&display_lbl)
                         .wrap(true)
                         .wrap_mode(gtk4::pango::WrapMode::WordChar)
                         .xalign(0.0)
@@ -461,6 +489,9 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                         .sensitive(!poll.ended)
                         .hexpand(true)
                         .build();
+                    if is_voted {
+                        vote_btn.add_css_class("suggested-action");
+                    }
                     let pid = poll.id.clone();
                     let oid = opt.id;
                     let polls_slot = Arc::clone(&active_polls_for_loop);
@@ -470,9 +501,10 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     let opt_box_c = poll_options_for_loop.clone();
                     let vote_lbl_c = vote_lbl.clone();
                     let raw_lbl = btn_lbl.clone();
+                    let media_vote = Rc::clone(&media);
                     vote_btn.connect_clicked(move |btn| {
                         // Immediate local selection feedback: strip checkmark from sibling options
-                        // and revert cleanly if the server rejects the vote.
+                        // and persist choice across live `PollUpdated` tallies (reverted on error).
                         let mut c = opt_box_c.first_child();
                         while let Some(w) = c {
                             w.remove_css_class("suggested-action");
@@ -488,6 +520,8 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                         }
                         btn.add_css_class("suggested-action");
                         vote_lbl_c.set_text(&format!("✓ {raw_lbl}"));
+                        media_vote.borrow_mut().voted_poll_option = Some((pid.clone(), oid));
+                        let pid_err = pid.clone();
                         let pid = pid.clone();
                         let polls_slot = Arc::clone(&polls_slot);
                         let tx_p = tx_p.clone();
@@ -495,6 +529,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                         let btn_w = btn.downgrade();
                         let lbl_w = vote_lbl_c.downgrade();
                         let raw_rev = raw_lbl.clone();
+                        let media_err = Rc::clone(&media_vote);
                         let (res_tx, res_rx) = tokio::sync::oneshot::channel::<bool>();
                         rt_p.spawn(async move {
                             let mut ok = true;
@@ -518,6 +553,12 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                         });
                         glib::spawn_future_local(async move {
                             if !res_rx.await.unwrap_or(true) {
+                                {
+                                    let mut m = media_err.borrow_mut();
+                                    if m.voted_poll_option.as_ref() == Some(&(pid_err, oid)) {
+                                        m.voted_poll_option = None;
+                                    }
+                                }
                                 if let Some(b) = btn_w.upgrade() {
                                     b.remove_css_class("suggested-action");
                                 }
@@ -530,6 +571,7 @@ pub(super) fn handle_collaboration(ctx: &Rc<AppContext>, ev: ConferenceEvent) {
                     poll_options_for_loop.append(&vote_btn);
                 }
                 let on_polls = show_sidebar_for_loop.is_active()
+                    && window_for_loop.is_visible()
                     && sidebar_stack_for_loop.visible_child_name().as_deref() == Some("polls");
                 if !poll.ended && !on_polls && is_new_poll {
                     media.borrow_mut().has_unread_poll = true;

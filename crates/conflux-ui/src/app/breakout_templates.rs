@@ -433,6 +433,7 @@ pub(crate) fn wire_breakout_templates_and_options(ctx: &Rc<AppContext>) {
                         return;
                     }
                 }
+                c.meeting.breakout_room_count_spin.update();
                 let count = c
                     .meeting
                     .breakout_room_count_spin
@@ -478,6 +479,7 @@ pub(crate) fn wire_breakout_templates_and_options(ctx: &Rc<AppContext>) {
                 let Some(src_name) = selected_template_name(&c) else {
                     return;
                 };
+                c.meeting.breakout_room_count_spin.update();
                 let count = c
                     .meeting
                     .breakout_room_count_spin

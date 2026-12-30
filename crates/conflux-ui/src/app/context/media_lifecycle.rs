@@ -606,7 +606,7 @@ impl AppContext {
     pub(crate) fn sync_whiteboard_toolbar_visibility(&self) {
         let can_draw = self.can_whiteboard_draw.get();
         let has_slide = self.active_slide_for_draw.borrow().is_some();
-        let (wb_hidden, popped, has_webrtc_ss, non_wb_rdp, mode, h_strip, r_strip) = {
+        let (wb_hidden, popped, has_webrtc_ss, non_wb_rdp, mode, pip_strip) = {
             let m = self.media.borrow();
             let has_ss = m
                 .remote_tiles
@@ -618,8 +618,7 @@ impl AppContext {
                 has_ss,
                 m.rdp_active && !m.stage_is_whiteboard,
                 m.layout_mode,
-                m.horizontal_strip_height,
-                m.right_strip_width,
+                m.last_rendered_pip_strip,
             )
         };
         let in_meeting = self.stack.visible_child_name().as_deref() == Some("meeting");
@@ -637,20 +636,24 @@ impl AppContext {
         if !has_slide {
             self.meeting.wb_draw_toggle_btn.set_active(false);
         }
-        let (mt, ms) = match mode {
-            LayoutMode::TopStrip => (h_strip + 18, 14),
-            LayoutMode::StripLeft => (14, r_strip + 18),
-            _ => (14, 14),
-        };
-        self.meeting.whiteboard_draw_bar.set_margin_top(mt);
-        self.meeting.whiteboard_draw_bar.set_margin_start(ms);
+        crate::stage::position_whiteboard_draw_bar(
+            &self.meeting.whiteboard_draw_bar,
+            mode,
+            pip_strip.0,
+            pip_strip.1,
+            pip_strip.2,
+        );
     }
 
     /// Unified reset of active poll card, unread indicators (including `⋮` More button badge),
     /// and optionally the poll composer rows/question across Lobby, Breakout, and Exit transitions.
     pub(crate) fn reset_poll_ui(self: &Rc<Self>, clear_composer: bool) {
         *self.current_poll_id.borrow_mut() = None;
-        self.media.borrow_mut().has_unread_poll = false;
+        {
+            let mut m = self.media.borrow_mut();
+            m.has_unread_poll = false;
+            m.voted_poll_option = None;
+        }
         self.meeting.more_btn.remove_css_class("dock-btn-unread");
         self.meeting.poll_publish_btn.set_sensitive(false);
         self.meeting.poll_cancel_btn.set_sensitive(false);

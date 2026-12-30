@@ -192,7 +192,9 @@ pub(crate) struct MediaState {
     pub(crate) participant_meta: HashMap<String, (String, String, bool)>,
     pub(crate) self_participant_id: Option<String>,
     pub(crate) local_display_name: String,
+    pub(crate) can_audio: bool,
     pub(crate) has_unread_poll: bool,
+    pub(crate) voted_poll_option: Option<(String, u32)>,
     pub(crate) webrtc_mic_wanted_muted: bool,
     pub(crate) layout_mode: LayoutMode,
     /// Layout active before a remote screen share automatically switched Gallery -> Speaker,
@@ -206,6 +208,7 @@ pub(crate) struct MediaState {
     pub(crate) self_hand_badge: Option<gtk4::glib::WeakRef<gtk4::Label>>,
     pub(crate) self_reaction_badge: Option<gtk4::glib::WeakRef<gtk4::Label>>,
     pub(crate) self_mute_badge: Option<gtk4::glib::WeakRef<gtk4::Image>>,
+    pub(crate) whiteboard_draw_bar: Option<gtk4::glib::WeakRef<gtk4::Box>>,
     pub(crate) docked_self_tile: Option<gtk4::glib::WeakRef<gtk4::Overlay>>,
     pub(crate) self_speaking_active: bool,
     pub(crate) hide_non_video: bool,
@@ -417,7 +420,9 @@ impl MediaState {
             participant_meta: HashMap::new(),
             self_participant_id: None,
             local_display_name: String::new(),
+            can_audio: true,
             has_unread_poll: false,
+            voted_poll_option: None,
             webrtc_mic_wanted_muted: true,
             layout_mode: LayoutMode::Gallery,
             layout_before_auto_screenshare: None,
@@ -429,6 +434,7 @@ impl MediaState {
             self_hand_badge: None,
             self_reaction_badge: None,
             self_mute_badge: None,
+            whiteboard_draw_bar: None,
             docked_self_tile: None,
             self_speaking_active: false,
             hide_non_video: false,
@@ -601,6 +607,9 @@ impl MediaState {
 
     pub(crate) fn start_screen_audio_forced(&mut self) -> bool {
         self.stop_screen_audio();
+        if !self.can_audio {
+            return false;
+        }
         if let Some(outbound_tx) = self.webrtc_outbound_tx.clone() {
             match self.webrtc_screen_audio_mode {
                 conflux_core::ScreenAudioMode::DedicatedTrack => {

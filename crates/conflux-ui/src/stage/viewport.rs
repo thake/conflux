@@ -335,9 +335,19 @@ pub(crate) fn sync_remote_video_viewports(
             .find(|t| t.label.eq_ignore_ascii_case(speaker))
             .map(|t| t.ssrc)
     });
+    let popped_ss = if m.popout_window.is_some() && m.screen_popped_out {
+        m.remote_tiles
+            .iter()
+            .find(|t| crate::state::is_screen_share_tile(t.ssrc, &t.label))
+            .map(|t| (t.ssrc, t.mid.clone()))
+    } else {
+        None
+    };
+    let popped_ss_ssrc = popped_ss.as_ref().map(|(s, _)| *s);
     let tile_refs: Vec<(u32, Option<&str>, bool)> = m
         .remote_tiles
         .iter()
+        .filter(|t| popped_ss_ssrc != Some(t.ssrc))
         .map(|t| {
             (
                 t.ssrc,
@@ -351,7 +361,7 @@ pub(crate) fn sync_remote_video_viewports(
         .as_ref()
         .and_then(|w| w.upgrade())
         .is_some();
-    let reports = compute_remote_tile_viewports_detailed(
+    let mut reports = compute_remote_tile_viewports_detailed(
         m.layout_mode,
         stage_w,
         stage_h,
@@ -368,6 +378,10 @@ pub(crate) fn sync_remote_video_viewports(
         m.right_strip_width,
         &tile_refs,
     );
+    if let Some((_, Some(pop_mid))) = popped_ss {
+        let s = scale.max(1);
+        reports.push((pop_mid, 1920 * s, 1080 * s, true, 1));
+    }
 
     dispatch_viewport_reports(&cmd_tx, &mut m.last_viewport_reports, reports);
 }

@@ -173,19 +173,21 @@ pub(super) fn build_resizable_horizontal_strip_paned(
             tile.set_width_request(tile_w);
             tile.set_height_request(tile_h);
         }
-        if let Some(pip) = settle_ctx.pip_w.upgrade() {
-            let (corner, right_w, is_wb, drag_active) = {
-                let m = media_c.borrow();
-                (
-                    m.settings.self_pip_corner_override(),
-                    m.right_strip_width,
-                    m.stage_is_whiteboard,
-                    m.pip_drag_active,
-                )
-            };
-            if !drag_active {
-                position_self_pip(&pip, mode, true, new_h, right_w, corner, is_wb);
-            }
+        let (corner, right_w, is_wb, drag_active, wb_bar) = {
+            let m = media_c.borrow();
+            (
+                m.settings.self_pip_corner_override(),
+                m.right_strip_width,
+                m.stage_is_whiteboard,
+                m.pip_drag_active,
+                m.whiteboard_draw_bar.as_ref().and_then(|w| w.upgrade()),
+            )
+        };
+        if let Some(bar) = wb_bar {
+            super::position_whiteboard_draw_bar(&bar, mode, true, new_h, right_w);
+        }
+        if !drag_active && let Some(pip) = settle_ctx.pip_w.upgrade() {
+            position_self_pip(&pip, mode, true, new_h, right_w, corner, is_wb);
         }
         schedule_strip_settle(&settle_ctx, DRAG_SETTLE_MS);
     });
@@ -316,19 +318,21 @@ pub(super) fn build_resizable_vertical_strip_paned(
             tile.set_width_request(tile_w);
             tile.set_height_request(tile_h);
         }
-        if let Some(pip) = settle_ctx.pip_w.upgrade() {
-            let (corner, horiz_h, is_wb, drag_active) = {
-                let m = media_c.borrow();
-                (
-                    m.settings.self_pip_corner_override(),
-                    m.horizontal_strip_height,
-                    m.stage_is_whiteboard,
-                    m.pip_drag_active,
-                )
-            };
-            if !drag_active {
-                position_self_pip(&pip, mode, true, horiz_h, new_w, corner, is_wb);
-            }
+        let (corner, horiz_h, is_wb, drag_active, wb_bar) = {
+            let m = media_c.borrow();
+            (
+                m.settings.self_pip_corner_override(),
+                m.horizontal_strip_height,
+                m.stage_is_whiteboard,
+                m.pip_drag_active,
+                m.whiteboard_draw_bar.as_ref().and_then(|w| w.upgrade()),
+            )
+        };
+        if let Some(bar) = wb_bar {
+            super::position_whiteboard_draw_bar(&bar, mode, true, horiz_h, new_w);
+        }
+        if !drag_active && let Some(pip) = settle_ctx.pip_w.upgrade() {
+            position_self_pip(&pip, mode, true, horiz_h, new_w, corner, is_wb);
         }
         schedule_strip_settle(&settle_ctx, DRAG_SETTLE_MS);
     });

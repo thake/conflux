@@ -74,6 +74,23 @@ pub(crate) fn rebuild_stage(
                 .map(|(_, name)| name.clone())
                 .collect()
         };
+        let popped_webrtc_ss_ssrc = if m.popout_window.is_some() && m.screen_popped_out {
+            m.remote_tiles
+                .iter()
+                .find(|t| crate::state::is_screen_share_tile(t.ssrc, &t.label))
+                .map(|t| t.ssrc)
+        } else {
+            None
+        };
+        let stage_tiles: Vec<RemoteTileData> = if let Some(pop_ssrc) = popped_webrtc_ss_ssrc {
+            m.remote_tiles
+                .iter()
+                .filter(|t| t.ssrc != pop_ssrc)
+                .cloned()
+                .collect()
+        } else {
+            m.remote_tiles.clone()
+        };
         let raised_names = m.raised_hand_display_names();
         let muted_names = m.muted_display_names();
         let active_reactions = m.active_reaction_map();
@@ -82,7 +99,7 @@ pub(crate) fn rebuild_stage(
             m.pinned_ssrcs.clone(),
             rdp_inline,
             m.stage_is_whiteboard,
-            m.remote_tiles.clone(),
+            stage_tiles,
             audio_only,
             m.active_speaker_name.clone(),
             raised_names,
@@ -215,8 +232,9 @@ pub(crate) fn rebuild_stage(
         };
 
     let make_stage_screen_card = || {
+        let wb_label = crate::i18n::tr("stage.whiteboard");
         let stage_label = if stage_is_whiteboard {
-            "Whiteboard"
+            wb_label.as_str()
         } else {
             "Shared Screen"
         };
@@ -411,7 +429,14 @@ pub(crate) fn rebuild_stage(
         } else {
             raw_v
         };
-        media.borrow_mut().last_rendered_pip_strip = (has_strip, eff_h, eff_v);
+        let wb_bar = {
+            let mut m = media.borrow_mut();
+            m.last_rendered_pip_strip = (has_strip, eff_h, eff_v);
+            m.whiteboard_draw_bar.as_ref().and_then(|w| w.upgrade())
+        };
+        if let Some(bar) = wb_bar {
+            position_whiteboard_draw_bar(&bar, mode, has_strip, eff_h, eff_v);
+        }
         if !pip_drag_active {
             position_self_pip(
                 local_preview_frame,
@@ -852,4 +877,26 @@ pub(crate) fn rebuild_stage(
     }
     crate::presenter_window::refresh_presenter_window(media);
     sync_remote_video_viewports(stage_container, media);
+}
+
+/// Positions `whiteboard_draw_bar` clear of the active filmstrip in `TopStrip` / `StripLeft`
+/// modes, or at the standard `(14, 14)` corner offset when no strip is rendered.
+pub(crate) fn position_whiteboard_draw_bar(
+    bar: &GtkBox,
+    mode: LayoutMode,
+    has_strip: bool,
+    eff_h: i32,
+    eff_v: i32,
+) {
+    let (mt, ms) = if has_strip {
+        match mode {
+            LayoutMode::TopStrip => (eff_h + 18, 14),
+            LayoutMode::StripLeft => (14, eff_v + 18),
+            _ => (14, 14),
+        }
+    } else {
+        (14, 14)
+    };
+    bar.set_margin_top(mt);
+    bar.set_margin_start(ms);
 }

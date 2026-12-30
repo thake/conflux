@@ -261,6 +261,10 @@ fn redacts_access_code_percent_encoded_keys_and_nested_lync15_urls() {
     );
     let nested =
         "lync15:confjoin?url=https%3A%2F%2Fmeet.example.org%2Froom%3Fpasscode%3Dsecret%26x%3D1";
+    assert_eq!(
+        extract_host_key(nested).as_deref(),
+        Some("meet.example.org")
+    );
     let cleaned = redact_url_secrets(nested);
     assert!(
         !cleaned.contains("secret"),

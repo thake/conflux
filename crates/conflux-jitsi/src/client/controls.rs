@@ -415,13 +415,13 @@ impl JitsiClient {
     /// Returns a joinable Jitsi room URL for a given breakout room JID.
     pub async fn breakout_room_join_url(&self, room_id: &str) -> Option<String> {
         let s = self.shared.read().await;
-        let origin = s.url.as_ref().map(|u| u.origin.as_str())?;
+        let url = s.url.as_ref()?;
         let room = s
             .breakout_rooms
             .iter()
             .find(|r| r.id == room_id || r.jid == room_id)?;
         let slug = room.jid.split('@').next().unwrap_or(&room.id);
-        Some(format!("{origin}/{slug}"))
+        Some(url.breakout_join_url(slug))
     }
 
     pub async fn leave(&self) -> Result<()> {

@@ -854,7 +854,7 @@ impl JitsiClient {
                                                         }
                                                         s.url
                                                             .as_ref()
-                                                            .map(|u| format!("{}/{slug}", u.origin))
+                                                            .map(|u| u.breakout_join_url(slug))
                                                     };
                                                     JitsiEvent::BreakoutMoveRequested {
                                                         room_id,

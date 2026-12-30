@@ -37,7 +37,7 @@ pub fn derive_http_origin(raw_url: &str) -> Option<String> {
     let parsed = url::Url::parse(raw_url).ok()?;
     let host = parsed.host_str()?;
     let http_scheme = match parsed.scheme() {
-        "wss" | "https" => "https",
+        "wss" | "https" | "jitsi" | "org.jitsi.meet" => "https",
         "ws" | "http" => "http",
         other => other,
     };

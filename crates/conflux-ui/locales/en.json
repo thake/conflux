@@ -151,6 +151,7 @@
   "settings.breakout_hint": "Used as the default room count and countdown duration when creating breakout rooms.",
   "stage.waiting_video": "Waiting for video streams...",
   "stage.shared_screen_title": "Shared Screen — Conflux",
+  "stage.whiteboard": "Whiteboard",
   "stage.zoom_fit": "Fit",
   "settings.tab_shortcuts": "Shortcuts",
   "settings.tab_notifications": "Notifications",
