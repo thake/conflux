@@ -228,6 +228,10 @@ impl MeetingBackend for JitsiBackend {
             }
         }
 
+        let reoffer_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+        let reoffer_lock_jingle = Arc::clone(&reoffer_lock);
+        let reoffer_lock_ctrl = Arc::clone(&reoffer_lock);
+
         let jingle_task = tokio::spawn(async move {
             let _pump_keep = pump;
             loop {
@@ -241,9 +245,22 @@ impl MeetingBackend for JitsiBackend {
                 };
                 match ev {
                     JitsiEvent::JingleOffer(offer) => {
+                        let _reoffer_guard = reoffer_lock_jingle.lock().await;
+                        let is_duplicate = base_offer
+                            .lock()
+                            .await
+                            .as_ref()
+                            .is_some_and(|b| b.sid == offer.sid && b.iq_id == offer.iq_id);
+                        if is_duplicate {
+                            continue;
+                        }
                         let (stripped_base, initial_remotes) =
                             partition_jingle_session_initiate(&offer);
                         *base_offer.lock().await = Some(stripped_base.clone());
+                        // Tear down the previous peer & forwarder BEFORE emitting `video_ended` /
+                        // `audio_ended` so buffered frames cannot resurrect closed tiles.
+                        let _ = media_ctx.sink_tx.send(None);
+                        let _ = media_ctx.active_peer.lock().await.take();
                         {
                             let mut tracks = remote_tracks.lock().await;
                             let mut owner_map = media_ctx.mid_to_owner.lock().await;
@@ -275,6 +292,7 @@ impl MeetingBackend for JitsiBackend {
                         }
                     }
                     JitsiEvent::JingleSourceAdd(src_add) => {
+                        let _reoffer_guard = reoffer_lock_jingle.lock().await;
                         let ls = Some(
                             local_screen_slot
                                 .lock()
@@ -294,6 +312,7 @@ impl MeetingBackend for JitsiBackend {
                         .await;
                     }
                     JitsiEvent::JingleSourceRemove(src_rem) => {
+                        let _reoffer_guard = reoffer_lock_jingle.lock().await;
                         let ls = Some(
                             local_screen_slot
                                 .lock()
@@ -314,6 +333,7 @@ impl MeetingBackend for JitsiBackend {
                         .await;
                     }
                     JitsiEvent::ParticipantLeft { nick } => {
+                        let _reoffer_guard = reoffer_lock_jingle.lock().await;
                         let ls = Some(
                             local_screen_slot
                                 .lock()
@@ -398,6 +418,7 @@ impl MeetingBackend for JitsiBackend {
                             .await;
                     }
                     WebRtcMediaCommand::SetScreenShareActive { active, .. } => {
+                        let _reoffer_guard = reoffer_lock_ctrl.lock().await;
                         let base_opt = base_offer_ctrl.lock().await.clone();
                         if active {
                             let Some(base) = base_opt else {
@@ -432,6 +453,15 @@ impl MeetingBackend for JitsiBackend {
                                         warn!(
                                             "Jitsi screen share reoffer answer produced no SSRCs"
                                         );
+                                        let rollback_sdp = jingle_to_unified_plan_sdp_full(
+                                            &base,
+                                            &tracks_snap,
+                                            &simulcast_rids_ctrl,
+                                            Some(false),
+                                        );
+                                        if let Some(peer) = active_peer_ctrl.lock().await.as_ref() {
+                                            let _ = peer.handle.accept_reoffer(rollback_sdp).await;
+                                        }
                                         let _ = events_tx_ctrl.send(
                                             ConferenceEvent::ScreenShareFailed {
                                                 reason: "Jitsi screen share negotiated no SSRCs"
@@ -478,8 +508,22 @@ impl MeetingBackend for JitsiBackend {
                                         Err(e) => {
                                             warn!(
                                                 error = %e,
-                                                "Failed to send Jitsi screen share source-add IQ"
+                                                "Failed to send Jitsi screen share source-add IQ; rolling back local screen m-section"
                                             );
+                                            let rollback_sdp = jingle_to_unified_plan_sdp_full(
+                                                &base,
+                                                &tracks_snap,
+                                                &simulcast_rids_ctrl,
+                                                Some(false),
+                                            );
+                                            if let Some(peer) =
+                                                active_peer_ctrl.lock().await.as_ref()
+                                            {
+                                                let _ =
+                                                    peer.handle.accept_reoffer(rollback_sdp).await;
+                                            }
+                                            *local_screen_ctrl.lock().await =
+                                                Some((false, Vec::new(), Vec::new()));
                                             let _ = events_tx_ctrl.send(
                                                 ConferenceEvent::ScreenShareFailed {
                                                     reason: format!(

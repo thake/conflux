@@ -40,6 +40,7 @@ pub struct ScreenCaptureSource {
     pub height: u16,
     on_stream_ended: crate::pipeline::StreamEndedCallbackSlot,
     /// Retains the Wayland portal PipeWire FD (if any) until *after* `pipeline` is stopped.
+    #[cfg(target_os = "linux")]
     #[allow(dead_code)]
     portal_fd_owner: std::sync::Mutex<Option<std::sync::Arc<std::os::fd::OwnedFd>>>,
 }
@@ -147,6 +148,7 @@ impl ScreenCaptureSource {
                 width,
                 height,
                 on_stream_ended,
+                #[cfg(target_os = "linux")]
                 portal_fd_owner: std::sync::Mutex::new(None),
             },
             rx,
@@ -154,6 +156,7 @@ impl ScreenCaptureSource {
     }
 
     /// Retains ownership of the portal PipeWire FD until after `ScreenCaptureSource` stops and drops.
+    #[cfg(target_os = "linux")]
     pub fn set_portal_fd_owner(&self, fd: std::sync::Arc<std::os::fd::OwnedFd>) {
         if let Ok(mut guard) = self.portal_fd_owner.lock() {
             *guard = Some(fd);

@@ -163,6 +163,9 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
         // became wanted again during teardown, triggering an immediate re-reconcile without
         // spinning on permanent SFU errors.
         let mut viewer_tasks: tokio::task::JoinSet<bool> = tokio::task::JoinSet::new();
+        let mut health_tick = tokio::time::interval(std::time::Duration::from_millis(2500));
+        health_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        health_tick.tick().await;
 
         loop {
             let mut reconcile_cameras = false;
@@ -197,6 +200,31 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                             );
                         }
                         None
+                    }
+                    _ = health_tick.tick() => {
+                        let any_dead_cam = remote_cams_bg.lock().is_ok_and(|m| {
+                            m.values()
+                                .any(|(sfu, peer, _)| sfu.is_closed() || peer.is_ice_disconnected())
+                        });
+                        if any_dead_cam {
+                            reconcile_cameras = true;
+                        }
+                        let dead_screen = remote_screen_bg.lock().is_ok_and(|g| {
+                            g.as_ref().is_some_and(|(sfu, peer, _)| {
+                                sfu.is_closed() || peer.is_ice_disconnected()
+                            })
+                        });
+                        if dead_screen
+                            && !local_sharing_view.load(Ordering::Acquire)
+                            && want_remote_screen.load(Ordering::Acquire)
+                        {
+                            Some(BbbEvent::ScreenShareStarted {
+                                presenter_id: "presenter".into(),
+                                presenter_name: "Presenter".into(),
+                            })
+                        } else {
+                            None
+                        }
                     }
                     Some(res) = viewer_tasks.join_next(), if !viewer_tasks.is_empty() => {
                         if matches!(res, Ok(true)) {
@@ -574,19 +602,45 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                 }
 
                 // Evict any dead remote SFU camera viewers whose shared WS closed or ICE dropped
-                // so the reconciler immediately re-subscribes them on the next pass.
+                // so the reconciler immediately re-subscribes them; when the shared SFU WS is
+                // still open (ICE-only drop), serialize `stop_media` through `stopping_cams`.
+                let mut dead_viewers: Vec<(String, Arc<BbbSfuClient>, WebRtcHandle)> = Vec::new();
                 if let Ok(mut map) = remote_cams_bg.lock() {
                     let dead_ids: Vec<String> = map
                         .iter()
-                        .filter(|(_, (sfu, peer))| sfu.is_closed() || peer.is_ice_disconnected())
+                        .filter(|(_, (sfu, peer, _))| sfu.is_closed() || peer.is_ice_disconnected())
                         .map(|(k, _)| k.clone())
                         .collect();
                     for sid in dead_ids {
-                        if let Some((_sfu, peer)) = map.remove(&sid) {
+                        if let Some((sfu, peer, fwd_task)) = map.remove(&sid) {
                             warn!(%sid, "Evicting dead remote BBB 3.0 SFU webcam viewer for resubscribe");
-                            peer.stop();
+                            fwd_task.abort();
+                            if sfu.is_closed() {
+                                peer.stop();
+                            } else {
+                                dead_viewers.push((sid, sfu, peer));
+                            }
                         }
                     }
+                }
+                for (sid, sfu, peer) in dead_viewers {
+                    let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+                    if let Ok(mut map) = stopping_cams.lock() {
+                        map.insert(sid.clone(), done_rx);
+                    }
+                    let stop_guard = StoppingCamGuard {
+                        map: Arc::clone(&stopping_cams),
+                        stream_id: sid.clone(),
+                        done_tx,
+                    };
+                    viewer_tasks.spawn(async move {
+                        let _guard = stop_guard;
+                        peer.stop_graceful().await;
+                        let _ = sfu
+                            .stop_media(SfuMediaType::Video, SfuRole::Viewer, Some(&sid))
+                            .await;
+                        false
+                    });
                 }
                 let subscribed_now: HashSet<String> = remote_cams_bg
                     .lock()
@@ -618,7 +672,10 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                         .cloned()
                         .collect();
                     for sid in drop_ids {
-                        if let Some((sfu, peer)) = map.remove(&sid) {
+                        if let Some((sfu, peer, fwd_task)) = map.remove(&sid) {
+                            // Abort forwarder BEFORE emitting `video_ended` so buffered frames
+                            // can never resurrect the closed/paused camera tile.
+                            fwd_task.abort();
                             if !plan.all_active_ids.contains(&sid) {
                                 let _ = inbound_tx_cam
                                     .send(WebRtcInboundSample::video_ended(sid.clone()));
@@ -763,8 +820,27 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                                 if closed_c.load(Ordering::Acquire) || !still_wanted {
                                     Some((sfu, handle))
                                 } else {
+                                    let sid_tag = stream_id.clone();
+                                    let label_tag = if user_name.trim().is_empty() {
+                                        "Participant".to_string()
+                                    } else {
+                                        user_name
+                                    };
+                                    let mut cam_rx = cam_rx;
+                                    let fwd_task = tokio::spawn(async move {
+                                        while let Some(mut sample) = cam_rx.recv().await {
+                                            sample.mid = sid_tag.clone();
+                                            sample.label = Some(label_tag.clone());
+                                            let _ = inbound_c.send(sample);
+                                        }
+                                    });
                                     info!(%stream_id, "Subscribed to remote BBB 3.0 SFU webcam");
-                                    m.insert(stream_id.clone(), (sfu, handle));
+                                    if let Some((_, old_peer, old_fwd)) =
+                                        m.insert(stream_id.clone(), (sfu, handle, fwd_task))
+                                    {
+                                        old_fwd.abort();
+                                        old_peer.stop();
+                                    }
                                     None
                                 }
                             } else {
@@ -784,7 +860,6 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                                     done_tx,
                                 };
                                 drop(conn_guard);
-                                drop(cam_rx);
                                 handle.stop_graceful().await;
                                 let _ = sfu
                                     .stop_media(
@@ -796,21 +871,6 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                                 drop(stop_guard);
                                 return !closed_c.load(Ordering::Acquire)
                                     && wanted_c.lock().is_ok_and(|w| w.contains(&stream_id));
-                            } else {
-                                let sid_tag = stream_id.clone();
-                                let label_tag = if user_name.trim().is_empty() {
-                                    "Participant".to_string()
-                                } else {
-                                    user_name
-                                };
-                                let mut cam_rx = cam_rx;
-                                tokio::spawn(async move {
-                                    while let Some(mut sample) = cam_rx.recv().await {
-                                        sample.mid = sid_tag.clone();
-                                        sample.label = Some(label_tag.clone());
-                                        let _ = inbound_c.send(sample);
-                                    }
-                                });
                             }
                         }
                         false

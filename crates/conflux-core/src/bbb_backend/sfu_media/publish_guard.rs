@@ -114,7 +114,8 @@ impl Drop for SfuAbortGuard {
             sfu.close();
         }
         if let Ok(mut map) = self.remote_cam_handles.lock() {
-            for (_, (_sfu, peer)) in map.drain() {
+            for (_, (_sfu, peer, fwd_task)) in map.drain() {
+                fwd_task.abort();
                 peer.stop();
             }
         }
@@ -126,6 +127,123 @@ impl Drop for SfuAbortGuard {
             sfu.close();
         }
     }
+}
+
+/// Concurrently tears down all active BBB 3.0 SFU outbound/inbound streams so `stop_media`,
+/// `camera_broadcast_stop`, and `WebRtcHandle::stop_graceful` finish within the graceful
+/// leave window instead of timing out sequentially.
+pub(super) async fn teardown_sfu_ctrl_gracefully(
+    guard: &mut SfuAbortGuard,
+    bbb_client: &conflux_bbb::BbbClient,
+    local_sharing_screen: &std::sync::atomic::AtomicBool,
+    local_sharing_tx: &tokio::sync::watch::Sender<LocalShareSignal>,
+    outbound_sinks_tx: &tokio::sync::watch::Sender<SfuOutboundSinks>,
+) {
+    guard
+        .sfu_closed
+        .store(true, std::sync::atomic::Ordering::Release);
+    for h in guard.fixed_tasks.drain(..) {
+        h.abort();
+    }
+    if let Some(h) = guard.cam_announce_task.take() {
+        h.abort();
+    }
+    if let Some(h) = guard.screen_watch_task.take() {
+        h.abort();
+    }
+    if let Some(h) = guard.audio_rx_task.take() {
+        h.abort();
+    }
+    if let Some(h) = guard.audio_sfu_watch.take() {
+        h.abort();
+    }
+    outbound_sinks_tx.send_modify(|s| {
+        s.audio = None;
+        s.cam = None;
+        s.screen = None;
+        s.screen_has_audio = false;
+    });
+
+    let active_screen = guard.active_screen_sfu.take();
+    let active_cam = guard.active_cam_sfu.take();
+    let taken_screen = guard
+        .remote_screen_handle
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
+    let drained_cams: Vec<_> = guard
+        .remote_cam_handles
+        .lock()
+        .map(|mut m| m.drain().collect())
+        .unwrap_or_default();
+    let audio_peer = guard.audio_peer_opt.take();
+    let audio_sfu = guard.audio_sfu_opt.take();
+
+    let screen_fut = async {
+        if let Some((ss_sfu, handle)) = active_screen {
+            local_sharing_screen.store(false, std::sync::atomic::Ordering::Release);
+            let _ = local_sharing_tx.send(LocalShareSignal::Idle {
+                check_remote: false,
+            });
+            handle.stop_graceful().await;
+            let _ = ss_sfu
+                .stop_media(SfuMediaType::Screenshare, SfuRole::Send, None)
+                .await;
+            ss_sfu.close();
+        }
+    };
+    let cam_fut = async {
+        if let Some((active_cam_name, cam_sfu, handle)) = active_cam {
+            handle.stop_graceful().await;
+            let (_, _) = tokio::join!(
+                cam_sfu.stop_media(SfuMediaType::Video, SfuRole::Share, Some(&active_cam_name)),
+                bbb_client.camera_broadcast_stop(&active_cam_name),
+            );
+        }
+    };
+    let remote_screen_fut = async {
+        if let Some((sfu, peer, fwd_task)) = taken_screen {
+            fwd_task.abort();
+            peer.stop_graceful().await;
+            let _ = sfu
+                .stop_media(SfuMediaType::Screenshare, SfuRole::Recv, None)
+                .await;
+            sfu.close();
+        }
+    };
+    let remote_cams_fut = async {
+        let mut js = tokio::task::JoinSet::new();
+        for (stream, (sfu, peer, fwd_task)) in drained_cams {
+            fwd_task.abort();
+            js.spawn(async move {
+                peer.stop_graceful().await;
+                let _ = sfu
+                    .stop_media(SfuMediaType::Video, SfuRole::Viewer, Some(&stream))
+                    .await;
+            });
+        }
+        while js.join_next().await.is_some() {}
+    };
+    let audio_fut = async {
+        if let Some(peer) = audio_peer {
+            peer.stop_graceful().await;
+        }
+        if let Some(sfu) = audio_sfu {
+            let _ = sfu
+                .stop_media(SfuMediaType::Audio, SfuRole::SendRecv, None)
+                .await;
+            sfu.close();
+        }
+    };
+
+    tokio::join!(
+        screen_fut,
+        cam_fut,
+        remote_screen_fut,
+        remote_cams_fut,
+        audio_fut
+    );
+    guard.shared_video_sfu.take_and_close();
 }
 
 #[cfg(test)]

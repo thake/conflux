@@ -423,16 +423,18 @@ pub(crate) fn handle_switch_to_breakout_room(
                 ) {
                     error!(error = %e, "Failed to connect to breakout room; returning to main room");
                     let _ = tx_br
-                        .send(UiMsg::SessionScoped {
+                        .send(UiMsg::BreakoutScoped {
                             session_gen: expected_br_gen,
+                            breakout_gen: my_br_op_gen,
                             msg: Box::new(UiMsg::ActionErrorToast(format!(
                                 "Failed to join breakout room: {e}"
                             ))),
                         })
                         .await;
                     let _ = tx_br
-                        .send(UiMsg::SessionScoped {
+                        .send(UiMsg::BreakoutScoped {
                             session_gen: expected_br_gen,
+                            breakout_gen: my_br_op_gen,
                             msg: Box::new(UiMsg::ReturnToMainRoom),
                         })
                         .await;
@@ -461,16 +463,18 @@ pub(crate) fn handle_switch_to_breakout_room(
                 my_br_op_gen,
             ) {
                 let _ = tx_br
-                    .send(UiMsg::SessionScoped {
+                    .send(UiMsg::BreakoutScoped {
                         session_gen: expected_br_gen,
+                        breakout_gen: my_br_op_gen,
                         msg: Box::new(UiMsg::ActionErrorToast(format!(
                             "Failed to join breakout room: {e}"
                         ))),
                     })
                     .await;
                 let _ = tx_br
-                    .send(UiMsg::SessionScoped {
+                    .send(UiMsg::BreakoutScoped {
                         session_gen: expected_br_gen,
+                        breakout_gen: my_br_op_gen,
                         msg: Box::new(UiMsg::ReturnToMainRoom),
                     })
                     .await;
@@ -718,8 +722,9 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
                 return;
             }
             let _ = tx_ret
-                .send(UiMsg::SessionScoped {
+                .send(UiMsg::BreakoutScoped {
                     session_gen: expected_ret_gen,
+                    breakout_gen: my_ret_op_gen,
                     msg: Box::new(UiMsg::Conference(
                         ConferenceEvent::ParticipantJoined(p),
                     )),
@@ -745,8 +750,9 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
                 return;
             }
             let _ = tx_ret
-                .send(UiMsg::SessionScoped {
+                .send(UiMsg::BreakoutScoped {
                     session_gen: expected_ret_gen,
+                    breakout_gen: my_ret_op_gen,
                     msg: Box::new(UiMsg::Conference(
                         ConferenceEvent::PresentationUpdated(slide),
                     )),
@@ -792,6 +798,11 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
             }
             return;
         }
+        // Commit main_backend BEFORE awaiting `tx_ret.send(...).await` so a concurrent Leave or
+        // breakout switch during the send yield can never leave `main_backend` overwriting the
+        // newer transition or orphaned without `leave()`.
+        *ret_polls_slot.lock().await = main_backend.polls();
+        *active_slot.lock().await = Some(main_backend);
         match media_res {
             Ok(Some(bridge)) => {
                 let _ = tx_ret
@@ -813,8 +824,6 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
                     .await;
             }
         }
-        *ret_polls_slot.lock().await = main_backend.polls();
-        *active_slot.lock().await = Some(main_backend);
     }
     if can_commit_breakout_transition(
         &ret_gen_ref,

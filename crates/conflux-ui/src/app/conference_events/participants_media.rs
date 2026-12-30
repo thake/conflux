@@ -517,6 +517,12 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                 info!(%presenter_name, "Another participant took over screen sharing — stopping local share and switching to viewer");
                 let (pw_to_hide, webrtc_cmd_tx, unfs) = {
                     let mut m = media.borrow_mut();
+                    ctx.screencast_gen
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    ctx.portal_session_gen
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    m.share_placement_gen = m.share_placement_gen.wrapping_add(1);
+                    m.auto_unfullscreen_placement_gen = None;
                     if let Some(h) = m.rdp_task.take() {
                         h.abort();
                     }
@@ -525,7 +531,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     {
                         h.abort();
                     }
-                    super::super::vbss::clear_vbss_state(&mut m, &rt_for_media);
+                    super::super::vbss::clear_vbss_state(&mut m, &rt_for_media, &ctx.vbss_gen);
                     m.stop_screen_audio();
                     m.fake_screen_sharing = false;
                     m.stop_screenshare_pipelines_async(&rt_for_media);

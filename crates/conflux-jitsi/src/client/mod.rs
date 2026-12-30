@@ -35,9 +35,12 @@ fn build_jitsi_ws_request(
     ws_url: &str,
     subprotocol: Option<&'static str>,
 ) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request> {
-    let mut req = ws_url
-        .into_client_request()
-        .map_err(|e| JitsiError::WebSocket(e.to_string()))?;
+    let mut req = ws_url.into_client_request().map_err(|_| {
+        JitsiError::WebSocket(format!(
+            "Invalid Jitsi WS request: {}",
+            conflux_common::redact_url_secrets(ws_url)
+        ))
+    })?;
     let headers = req.headers_mut();
     headers.insert("User-Agent", HeaderValue::from_static(BROWSER_USER_AGENT));
     headers.insert(

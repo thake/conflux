@@ -268,7 +268,10 @@ pub(crate) fn apply_for_context(
 
     let changed = {
         let m = ctx.media.borrow();
-        let mut guard = m.background_effect.write().unwrap();
+        let mut guard = m
+            .background_effect
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let prev_changed = *guard != resolved.effect;
         *guard = resolved.effect.clone();
         prev_changed

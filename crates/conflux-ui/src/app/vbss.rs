@@ -40,7 +40,7 @@ pub(crate) fn try_start_vbss_screencast(
         if let Some(h) = m.rdp_task.take() {
             h.abort();
         }
-        clear_vbss_state(&mut m, &ctx.rt);
+        clear_vbss_state(&mut m, &ctx.rt, &ctx.vbss_gen);
         let was_rdp = m.rdp_active;
         m.rdp_active = false;
         if was_rdp {
@@ -112,7 +112,12 @@ pub(crate) fn try_start_fake_vbss_share(ctx: &Rc<AppContext>) -> bool {
 /// Drops all active VbSS pipelines/tasks and moves `NiceIceSession` + GStreamer pipeline drops
 /// onto a Tokio blocking worker thread so neither the GTK4 main loop nor Tokio workers ever block
 /// waiting on GStreamer `set_state(Null)` or libnice's GLib mainloop thread.
-pub(crate) fn clear_vbss_state(m: &mut MediaState, rt: &tokio::runtime::Runtime) {
+pub(crate) fn clear_vbss_state(
+    m: &mut MediaState,
+    rt: &tokio::runtime::Runtime,
+    vbss_gen: &std::sync::atomic::AtomicU64,
+) {
+    vbss_gen.fetch_add(1, Ordering::SeqCst);
     let old_tx = m.vbss_video_tx.take();
     let old_rx = m.vbss_video_rx.take();
     if let Some(h) = m.vbss_vsr_task.take() {
@@ -140,6 +145,10 @@ pub(crate) fn handle_rdp_screen_stopped(ctx: &Rc<AppContext>) {
     }
     let (popout_to_close, pw_to_hide, should_restore_main, should_unfullscreen, restored_layout) = {
         let mut m = ctx.media.borrow_mut();
+        ctx.screencast_gen.fetch_add(1, Ordering::SeqCst);
+        ctx.portal_session_gen.fetch_add(1, Ordering::SeqCst);
+        m.share_placement_gen = m.share_placement_gen.wrapping_add(1);
+        m.auto_unfullscreen_placement_gen = None;
         m.rdp_active = false;
         m.rdp_resolution = None;
         m.screen_zoom = 1.0;
@@ -155,7 +164,7 @@ pub(crate) fn handle_rdp_screen_stopped(ctx: &Rc<AppContext>) {
         {
             h.abort();
         }
-        clear_vbss_state(&mut m, &ctx.rt);
+        clear_vbss_state(&mut m, &ctx.rt, &ctx.vbss_gen);
         let should_restore = m.take_restore_main_window();
         let should_unfs = std::mem::replace(&mut m.auto_fullscreened_for_share, false);
         let restored = m.maybe_restore_layout_after_screenshare();
@@ -222,6 +231,10 @@ pub(crate) fn handle_screen_share_failed(ctx: &Rc<AppContext>, reason: &str) {
     }
     let (pw_to_hide, webrtc_cmd_tx, should_restore_main, should_unfullscreen) = {
         let mut m = ctx.media.borrow_mut();
+        ctx.screencast_gen.fetch_add(1, Ordering::SeqCst);
+        ctx.portal_session_gen.fetch_add(1, Ordering::SeqCst);
+        m.share_placement_gen = m.share_placement_gen.wrapping_add(1);
+        m.auto_unfullscreen_placement_gen = None;
         m.fake_screen_sharing = false;
         m.stop_screen_audio();
         m.stop_screenshare_pipelines_async(&ctx.rt);
@@ -235,7 +248,7 @@ pub(crate) fn handle_screen_share_failed(ctx: &Rc<AppContext>, reason: &str) {
         {
             h.abort();
         }
-        clear_vbss_state(&mut m, &ctx.rt);
+        clear_vbss_state(&mut m, &ctx.rt, &ctx.vbss_gen);
         (
             m.presenter_window.clone(),
             m.webrtc_cmd_tx.clone(),
@@ -326,8 +339,8 @@ pub(crate) fn spawn_sfb_screen_viewer(
             // `ScreenShareStarted` events never send duplicate invites (409 Conflict)
             // and `ApplicationSharingNegotiated` always observes the populated slot.
             let mut guard = vbss_slot.lock().await;
-            if remote_takeover {
-                *guard = None;
+            if remote_takeover && let Some(old_slot) = guard.take() {
+                let _ = tokio::task::spawn_blocking(move || drop(old_slot)).await;
             }
             if guard.is_none() {
                 let target_msi = sfb_c
@@ -477,6 +490,7 @@ pub(crate) fn spawn_vbss_answer_activation(ctx: &Rc<AppContext>, sdp_answer: Str
     let vbss_slot = Arc::clone(&ctx.media.borrow().vbss_slot);
     let tx = ctx.ui_tx.clone();
     let session_gen = ctx.session_gen.load(Ordering::SeqCst);
+    let vbss_gen = ctx.vbss_gen.load(Ordering::SeqCst);
     ctx.rt.spawn(async move {
         let mut guard = vbss_slot.lock().await;
         let Some(slot) = guard.as_mut() else {
@@ -500,6 +514,7 @@ pub(crate) fn spawn_vbss_answer_activation(ctx: &Rc<AppContext>, sdp_answer: Str
                 .send(UiMsg::SessionScoped {
                     session_gen,
                     msg: Box::new(UiMsg::VbssMediaReady {
+                        vbss_gen,
                         role,
                         local_rx_port: res.video.local_rx_port,
                         remote_tx_port: res.video.remote_tx_port,
@@ -519,6 +534,7 @@ pub(crate) fn spawn_vbss_answer_activation(ctx: &Rc<AppContext>, sdp_answer: Str
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_vbss_media_ready(
     ctx: &Rc<AppContext>,
+    vbss_gen: u64,
     role: AppSharingRole,
     local_rx_port: u16,
     remote_tx_port: u16,
@@ -529,7 +545,9 @@ pub(crate) fn handle_vbss_media_ready(
     vsr_task: Option<tokio::task::JoinHandle<()>>,
     video_quality: Option<Arc<AdaptiveVideoQuality>>,
 ) {
-    if ctx.stack.visible_child_name().as_deref() != Some("meeting") {
+    if vbss_gen != ctx.vbss_gen.load(Ordering::SeqCst)
+        || ctx.stack.visible_child_name().as_deref() != Some("meeting")
+    {
         if let Some(h) = vsr_task {
             h.abort();
         }

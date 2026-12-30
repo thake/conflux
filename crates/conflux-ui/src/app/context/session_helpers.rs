@@ -91,11 +91,16 @@ pub(crate) async fn abort_and_clear_session_slots(
         }
     }
     {
-        let mut g = nice_slot.lock().await;
-        if !still_owner() {
-            return false;
+        let taken_nice = {
+            let mut g = nice_slot.lock().await;
+            if !still_owner() {
+                return false;
+            }
+            g.take()
+        };
+        if let Some(nice) = taken_nice {
+            let _ = tokio::task::spawn_blocking(move || drop(nice)).await;
         }
-        *g = None;
     }
     {
         let mut g = offer_slot.lock().await;

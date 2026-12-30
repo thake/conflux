@@ -24,6 +24,12 @@ pub(super) fn handle_screen_share_stopped(ctx: &Rc<AppContext>, presenter_id: St
         let is_local_presenter = presenter_id.is_empty()
             || m.self_participant_id.as_deref() == Some(presenter_id.as_str());
         let stopped_local = if is_local_presenter {
+            ctx.screencast_gen
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ctx.portal_session_gen
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            m.share_placement_gen = m.share_placement_gen.wrapping_add(1);
+            m.auto_unfullscreen_placement_gen = None;
             let was_rdp_sharing = m.screen_capture.is_some();
             if was_rdp_sharing && let Some(h) = m.rdp_task.take() {
                 h.abort();

@@ -219,13 +219,12 @@ pub(super) fn spawn_cms_media_control_loop(
                                         .await
                                     {
                                         warn!(error = %e, "CMS screen share re-offer send failed; rebuilding peer");
-                                        sharing_active = active;
                                         remote_extended_active = false;
                                         if active {
                                             let _ = inbound_tx_for_ctrl
                                                 .send(WebRtcInboundSample::video_ended(sm.clone()));
                                         }
-                                        let _ = rebuild_cms_media(
+                                        let ok = rebuild_cms_media(
                                             "CMS screen share re-offer send failed",
                                             &client_for_ctrl,
                                             &peer_for_ctrl,
@@ -236,20 +235,52 @@ pub(super) fn spawn_cms_media_control_loop(
                                             &skf_for_ctrl,
                                             &quality_for_ctrl,
                                             &events_tx_for_ctrl,
-                                            sharing_active,
+                                            active,
                                             audio_muted,
                                             video_muted,
                                         )
                                         .await;
+                                        if ok {
+                                            sharing_active = active;
+                                        } else if active {
+                                            sharing_active = false;
+                                            let _ = events_tx_for_ctrl.send(
+                                                ConferenceEvent::ScreenShareFailed {
+                                                    reason: format!("CMS screen share failed: {e}"),
+                                                },
+                                            );
+                                            let _ = rebuild_cms_media(
+                                                "CMS fallback main-only after screen share failure",
+                                                &client_for_ctrl,
+                                                &peer_for_ctrl,
+                                                &sink_for_ctrl,
+                                                &codec_tx_for_ctrl,
+                                                &inbound_tx_for_ctrl,
+                                                &kf_for_ctrl,
+                                                &skf_for_ctrl,
+                                                &quality_for_ctrl,
+                                                &events_tx_for_ctrl,
+                                                false,
+                                                audio_muted,
+                                                video_muted,
+                                            )
+                                            .await;
+                                        }
                                         continue;
                                     }
                                     let ans = tokio::time::timeout(Duration::from_secs(8), async {
-                                        while let Ok(ev) = ans_rx.recv().await {
-                                            if let CmsEvent::RemoteSdpAnswer { sdp } = ev {
-                                                return Some(sdp);
+                                        loop {
+                                            match ans_rx.recv().await {
+                                                Ok(CmsEvent::RemoteSdpAnswer { sdp }) => {
+                                                    return Some(sdp);
+                                                }
+                                                Ok(_) => {}
+                                                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                                                Err(broadcast::error::RecvError::Closed) => {
+                                                    return None;
+                                                }
                                             }
                                         }
-                                        None
                                     })
                                     .await
                                     .ok()
@@ -287,13 +318,12 @@ pub(super) fn spawn_cms_media_control_loop(
                                         renegotiation_failed = true;
                                     }
                                     if renegotiation_failed {
-                                        sharing_active = active;
                                         remote_extended_active = false;
                                         if active {
                                             let _ = inbound_tx_for_ctrl
                                                 .send(WebRtcInboundSample::video_ended(sm.clone()));
                                         }
-                                        let _ = rebuild_cms_media(
+                                        let ok = rebuild_cms_media(
                                             "CMS screen share renegotiation failed",
                                             &client_for_ctrl,
                                             &peer_for_ctrl,
@@ -304,11 +334,38 @@ pub(super) fn spawn_cms_media_control_loop(
                                             &skf_for_ctrl,
                                             &quality_for_ctrl,
                                             &events_tx_for_ctrl,
-                                            sharing_active,
+                                            active,
                                             audio_muted,
                                             video_muted,
                                         )
                                         .await;
+                                        if ok {
+                                            sharing_active = active;
+                                        } else if active {
+                                            sharing_active = false;
+                                            let _ = events_tx_for_ctrl.send(
+                                                ConferenceEvent::ScreenShareFailed {
+                                                    reason: "CMS screen share renegotiation failed"
+                                                        .into(),
+                                                },
+                                            );
+                                            let _ = rebuild_cms_media(
+                                                "CMS fallback main-only after screen share failure",
+                                                &client_for_ctrl,
+                                                &peer_for_ctrl,
+                                                &sink_for_ctrl,
+                                                &codec_tx_for_ctrl,
+                                                &inbound_tx_for_ctrl,
+                                                &kf_for_ctrl,
+                                                &skf_for_ctrl,
+                                                &quality_for_ctrl,
+                                                &events_tx_for_ctrl,
+                                                false,
+                                                audio_muted,
+                                                video_muted,
+                                            )
+                                            .await;
+                                        }
                                     }
                                 }
                                 Err(e) => {
@@ -519,12 +576,20 @@ pub(super) fn spawn_cms_media_control_loop(
                                         && let Some(raw_ans) = tokio::time::timeout(
                                             Duration::from_secs(5),
                                             async {
-                                                while let Ok(ev) = ans_rx.recv().await {
-                                                    if let CmsEvent::RemoteSdpAnswer { sdp } = ev {
-                                                        return Some(sdp);
+                                                loop {
+                                                    match ans_rx.recv().await {
+                                                        Ok(CmsEvent::RemoteSdpAnswer { sdp }) => {
+                                                            return Some(sdp);
+                                                        }
+                                                        Ok(_) => {}
+                                                        Err(broadcast::error::RecvError::Lagged(
+                                                            _,
+                                                        )) => {}
+                                                        Err(broadcast::error::RecvError::Closed) => {
+                                                            return None;
+                                                        }
                                                     }
                                                 }
-                                                None
                                             },
                                         )
                                         .await
@@ -564,7 +629,35 @@ pub(super) fn spawn_cms_media_control_loop(
                             break;
                         }
                         Ok(_) => {}
-                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            warn!(skipped, "CMS media event receiver lagged; checking peer health");
+                            let healthy = peer_for_ctrl.lock().await.as_ref().is_some_and(|p| {
+                                p.handle.is_connected() && !p.handle.is_ice_disconnected()
+                            });
+                            if healthy {
+                                let _ = events_tx_for_ctrl.send(ConferenceEvent::StateChanged(
+                                    ConferenceState::Connected,
+                                ));
+                            } else if rebuild_cms_media(
+                                "CMS media receiver lagged while peer unhealthy",
+                                &client_for_ctrl,
+                                &peer_for_ctrl,
+                                &sink_for_ctrl,
+                                &codec_tx_for_ctrl,
+                                &inbound_tx_for_ctrl,
+                                &kf_for_ctrl,
+                                &skf_for_ctrl,
+                                &quality_for_ctrl,
+                                &events_tx_for_ctrl,
+                                sharing_active,
+                                audio_muted,
+                                video_muted,
+                            )
+                            .await
+                            {
+                                reconnect_backoff.record_success();
+                            }
+                        }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }

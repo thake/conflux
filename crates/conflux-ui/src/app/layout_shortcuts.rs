@@ -663,7 +663,11 @@ pub(crate) fn wire_layout_and_shortcuts(ctx: &Rc<AppContext>) {
                 {
                     let mut m = media_fs.borrow_mut();
                     m.auto_fullscreened_for_share = false;
-                    m.share_placement_gen = m.share_placement_gen.wrapping_add(1);
+                    let is_auto_unfs =
+                        m.auto_unfullscreen_placement_gen.take() == Some(m.share_placement_gen);
+                    if !is_auto_unfs {
+                        m.share_placement_gen = m.share_placement_gen.wrapping_add(1);
+                    }
                 }
                 if let Some(w) = window_fs.upgrade()
                     && w.is_fullscreen()

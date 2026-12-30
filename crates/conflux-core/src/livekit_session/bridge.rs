@@ -73,6 +73,15 @@ pub(crate) trait LiveKitBridgeHooks: Send + Sync + 'static {
     ) {
     }
 
+    /// Invoked when a remote LiveKit participant disconnects (used by MatrixRTC to clear
+    /// cached LiveKit media flags while the user may remain in the Matrix room).
+    async fn on_remote_participant_left(
+        &self,
+        _sid: &str,
+        _events_tx: &broadcast::Sender<ConferenceEvent>,
+    ) {
+    }
+
     /// Invoked when the bridge exits via `Close` or channel drop.
     async fn on_bridge_closed(&self) {}
 }
@@ -193,6 +202,11 @@ pub(crate) async fn spawn_livekit_media_bridge<H: LiveKitBridgeHooks>(
                 LiveKitEvent::ParticipantUpdated(p) => {
                     ev_hooks
                         .on_remote_participant_updated(&p, &ev_events_tx)
+                        .await;
+                }
+                LiveKitEvent::ParticipantLeft { sid } => {
+                    ev_hooks
+                        .on_remote_participant_left(&sid, &ev_events_tx)
                         .await;
                 }
                 LiveKitEvent::Reconnecting { attempt } if ev_hooks.forward_lifecycle_events() => {

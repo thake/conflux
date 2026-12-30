@@ -468,14 +468,27 @@ impl MeetingClient {
                                             None
                                         }
                                     };
-                                    let av_active = {
+                                    let (av_active, is_self_video) = {
                                         let guard = session.read().await;
-                                        guard
+                                        let av = guard
                                             .as_ref()
-                                            .is_some_and(|s| s.renegotiations_url.is_some())
+                                            .is_some_and(|s| s.renegotiations_url.is_some());
+                                        let is_self = match guard.as_ref() {
+                                            Some(s) if s.local_participant_href.is_some() => {
+                                                s.local_participant_href.as_deref()
+                                                    == Some(pid.as_str())
+                                                    || s.self_identity.as_deref()
+                                                        == Some(pid.as_str())
+                                            }
+                                            Some(s) => {
+                                                s.self_identity.as_deref() == Some(pid.as_str())
+                                                    || existing_name.as_deref()
+                                                        == Some(display_name.as_str())
+                                            }
+                                            None => false,
+                                        };
+                                        (av, is_self)
                                     };
-                                    let is_self_video =
-                                        existing_name.as_deref().is_some_and(|n| n == display_name);
                                     if !*active {
                                         pending_video_fetches.retain(|(p, _)| p != &pid);
                                     } else if video_msi.is_none()

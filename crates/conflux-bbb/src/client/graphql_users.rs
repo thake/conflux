@@ -281,7 +281,9 @@ pub(super) async fn handle_graphql_frame(
                 self_force_muted_event,
             ) = {
                 let mut s = shared.write().await;
-                s.self_user_id = uid;
+                if let Some(uid) = uid {
+                    s.self_user_id = Some(uid);
+                }
                 if let Some(name) = u.get("name").and_then(Value::as_str)
                     && !name.trim().is_empty()
                 {
@@ -335,30 +337,34 @@ pub(super) async fn handle_graphql_frame(
                             floor,
                         });
                     }
-                    let talking = u
-                        .pointer("/voice/talking")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let audio_muted = if talking || !voice_joined {
-                        false
-                    } else {
-                        u.pointer("/voice/muted")
+                    if voice_joined {
+                        let talking = u
+                            .pointer("/voice/talking")
                             .and_then(Value::as_bool)
-                            .unwrap_or(false)
-                            || u.pointer("/voice/deafened")
+                            .unwrap_or(false);
+                        let audio_muted = if talking {
+                            false
+                        } else {
+                            u.pointer("/voice/muted")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false)
-                            || u.pointer("/voice/listenOnly")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false)
-                    };
-                    if let Some(prev_muted) = s.last_self_muted
-                        && !prev_muted
-                        && audio_muted
-                    {
-                        self_force_muted_event = Some(BbbEvent::SelfForceMuted(true));
+                                || u.pointer("/voice/deafened")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false)
+                                || u.pointer("/voice/listenOnly")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false)
+                        };
+                        if let Some(prev_muted) = s.last_self_muted
+                            && !prev_muted
+                            && audio_muted
+                        {
+                            self_force_muted_event = Some(BbbEvent::SelfForceMuted(true));
+                        }
+                        s.last_self_muted = Some(audio_muted);
+                    } else {
+                        s.last_self_muted = None;
                     }
-                    s.last_self_muted = Some(audio_muted);
                 }
                 let sub_now = new_state == BbbState::Connected && !s.in_meeting_subscribed;
                 if sub_now {
@@ -707,13 +713,17 @@ pub(super) async fn handle_graphql_frame(
             }
             for (uid, p) in &new_map {
                 if self_uid.as_deref() == Some(uid.as_str()) {
-                    if let Some(prev_muted) = s.last_self_muted
-                        && !prev_muted
-                        && p.audio_muted
-                    {
-                        events_to_send.push(BbbEvent::SelfForceMuted(true));
+                    if self_voice_joined_opt.unwrap_or(s.self_voice_joined) {
+                        if let Some(prev_muted) = s.last_self_muted
+                            && !prev_muted
+                            && p.audio_muted
+                        {
+                            events_to_send.push(BbbEvent::SelfForceMuted(true));
+                        }
+                        s.last_self_muted = Some(p.audio_muted);
+                    } else {
+                        s.last_self_muted = None;
                     }
-                    s.last_self_muted = Some(p.audio_muted);
                 }
                 match s.participants.get(uid) {
                     None => {
@@ -772,4 +782,123 @@ pub(super) async fn handle_graphql_frame(
     }
 
     super::graphql_room::handle_room_media_data(id, data, events_tx, shared, http, origin).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::types::SharedBbbState;
+
+    fn next_frame(data: Value) -> Value {
+        json!({
+            "id": "sub1",
+            "type": "next",
+            "payload": { "data": data }
+        })
+    }
+
+    #[tokio::test]
+    async fn self_force_muted_requires_joined_voice_and_preserves_self_user_id() {
+        let (events_tx, mut events_rx) = broadcast::channel(32);
+        let shared = Arc::new(RwLock::new(SharedBbbState::default()));
+        let pending: PendingMutations = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let http = Client::new();
+        let mut out_frames = Vec::new();
+
+        // 1. Initial user_current with userId and voice not yet joined (muted=false then muted=true)
+        // must set self_user_id and NEVER emit SelfForceMuted before voice is joined.
+        let f1 = next_frame(json!({
+            "user_current": [{
+                "userId": "w_self_1",
+                "joined": true,
+                "voice": { "joined": false, "muted": false, "talking": false }
+            }]
+        }));
+        handle_graphql_frame(
+            &f1,
+            &events_tx,
+            &shared,
+            &pending,
+            &http,
+            "https://bbb.example.test",
+            &mut out_frames,
+        )
+        .await;
+        assert_eq!(
+            shared.read().await.self_user_id.as_deref(),
+            Some("w_self_1")
+        );
+
+        let f2 = next_frame(json!({
+            "user_current": [{
+                "joined": true,
+                "voice": { "joined": false, "muted": true, "talking": false }
+            }]
+        }));
+        handle_graphql_frame(
+            &f2,
+            &events_tx,
+            &shared,
+            &pending,
+            &http,
+            "https://bbb.example.test",
+            &mut out_frames,
+        )
+        .await;
+        // Missing userId in partial payload must not wipe self_user_id
+        assert_eq!(
+            shared.read().await.self_user_id.as_deref(),
+            Some("w_self_1")
+        );
+        while let Ok(ev) = events_rx.try_recv() {
+            assert!(
+                !matches!(ev, BbbEvent::SelfForceMuted(_)),
+                "unexpected SelfForceMuted before voice_joined: {ev:?}"
+            );
+        }
+
+        // 2. Join voice unmuted -> then muted while joined MUST emit SelfForceMuted(true).
+        let f3 = next_frame(json!({
+            "user_current": [{
+                "joined": true,
+                "voice": { "joined": true, "muted": false, "talking": false }
+            }]
+        }));
+        handle_graphql_frame(
+            &f3,
+            &events_tx,
+            &shared,
+            &pending,
+            &http,
+            "https://bbb.example.test",
+            &mut out_frames,
+        )
+        .await;
+        let f4 = next_frame(json!({
+            "user_current": [{
+                "joined": true,
+                "voice": { "joined": true, "muted": true, "talking": false }
+            }]
+        }));
+        handle_graphql_frame(
+            &f4,
+            &events_tx,
+            &shared,
+            &pending,
+            &http,
+            "https://bbb.example.test",
+            &mut out_frames,
+        )
+        .await;
+        let mut saw_force_muted = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            if matches!(ev, BbbEvent::SelfForceMuted(true)) {
+                saw_force_muted = true;
+            }
+        }
+        assert!(
+            saw_force_muted,
+            "expected SelfForceMuted(true) on joined unmuted->muted transition"
+        );
+    }
 }

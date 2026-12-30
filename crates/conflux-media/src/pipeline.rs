@@ -41,7 +41,32 @@ pub(crate) struct PipelineStartGuard<'a> {
 
 impl<'a> PipelineStartGuard<'a> {
     pub fn new(pipeline: &'a gst::Pipeline, label: &'static str) -> Self {
-        install_bus_drain_handler(pipeline, label);
+        install_bus_drain_handler_inner(pipeline, label, None, None);
+        Self {
+            pipeline: Some(pipeline),
+            startup_complete: None,
+        }
+    }
+
+    /// Lightweight RAII teardown guard (`set_state(Null)` on drop) WITHOUT installing an
+    /// `Eos`-dropping bus sync handler — intended for short self-draining one-shot pipelines
+    /// (notification chimes, thumbnail preroll) that call `bus.timed_pop_filtered(..., Eos)`.
+    pub fn new_null_on_drop(pipeline: &'a gst::Pipeline) -> Self {
+        Self {
+            pipeline: Some(pipeline),
+            startup_complete: None,
+        }
+    }
+
+    /// Installs a single bus sync handler *before* `set_state(Playing)` that sets `runtime_error`
+    /// on any `MessageView::Error` (used by `WebRtcVideoDecoderTile` for HW→SW fallback without
+    /// calling `bus.set_sync_handler` twice).
+    pub fn new_with_error_flag(
+        pipeline: &'a gst::Pipeline,
+        label: &'static str,
+        runtime_error: Arc<AtomicBool>,
+    ) -> Self {
+        install_bus_drain_handler_inner(pipeline, label, None, Some(runtime_error));
         Self {
             pipeline: Some(pipeline),
             startup_complete: None,
@@ -65,11 +90,18 @@ impl<'a> PipelineStartGuard<'a> {
                 Arc::clone(&startup_complete),
                 treat_pipewire_error_as_end,
             )),
+            None,
         );
         Self {
             pipeline: Some(pipeline),
             startup_complete: Some(startup_complete),
         }
+    }
+
+    /// Clones the `startup_complete` flag so streaming-thread callbacks (e.g. `appsink` frame 1)
+    /// can arm external-stop detection directly before `set_state(Playing)` with zero race.
+    pub fn startup_complete_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.startup_complete.as_ref().map(Arc::clone)
     }
 
     pub fn disarm(mut self) {
@@ -99,13 +131,14 @@ impl Drop for PipelineStartGuard<'_> {
 /// Attaches a zero-allocation `GstBus` sync handler that logs errors/warnings immediately and
 /// drops all bus messages so long-running pipelines never leak queued `GstMessage` objects.
 pub(crate) fn install_bus_drain_handler(pipeline: &gst::Pipeline, label: &'static str) {
-    install_bus_drain_handler_inner(pipeline, label, None);
+    install_bus_drain_handler_inner(pipeline, label, None, None);
 }
 
 fn install_bus_drain_handler_inner(
     pipeline: &gst::Pipeline,
     label: &'static str,
     stream_end: Option<(StreamEndedCallbackSlot, Arc<AtomicBool>, bool)>,
+    runtime_error: Option<Arc<AtomicBool>>,
 ) {
     let Some(bus) = pipeline.bus() else {
         return;
@@ -128,6 +161,9 @@ fn install_bus_drain_handler_inner(
                 }
             }
             gst::MessageView::Error(e) => {
+                if let Some(ref err_flag) = runtime_error {
+                    err_flag.store(true, Ordering::Release);
+                }
                 let src = e
                     .src()
                     .map(|s| s.path_string().to_string())

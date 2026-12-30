@@ -89,7 +89,31 @@ pub enum SfuEvent {
     },
 }
 
-type PendingStart = Arc<Mutex<Option<oneshot::Sender<Result<String>>>>>;
+struct PendingStartEntry {
+    media_type: &'static str,
+    camera_id: Option<String>,
+    tx: oneshot::Sender<Result<String>>,
+}
+
+impl PendingStartEntry {
+    fn matches(&self, msg_type: Option<&str>, msg_camera_id: Option<&str>) -> bool {
+        if let Some(t) = msg_type
+            && !t.is_empty()
+            && t != self.media_type
+        {
+            return false;
+        }
+        if let (Some(expected_cid), Some(actual_cid)) = (self.camera_id.as_deref(), msg_camera_id)
+            && !actual_cid.is_empty()
+            && expected_cid != actual_cid
+        {
+            return false;
+        }
+        true
+    }
+}
+
+type PendingStart = Arc<Mutex<Option<PendingStartEntry>>>;
 
 #[derive(Debug, Clone)]
 pub struct SfuScreenshareParams<'a> {
@@ -138,10 +162,12 @@ impl BbbSfuClient {
                 full_url.push_str(&format!("?sessionToken={session_token}"));
             }
         }
-        let mut req = full_url
-            .as_str()
-            .into_client_request()
-            .map_err(|e| BbbError::WebSocket(format!("Invalid SFU WS URL: {e}")))?;
+        let mut req = full_url.as_str().into_client_request().map_err(|_| {
+            BbbError::WebSocket(format!(
+                "Invalid SFU WS URL: {}",
+                conflux_common::redact_url_secrets(&full_url)
+            ))
+        })?;
         req.headers_mut().insert(
             "User-Agent",
             HeaderValue::from_static(crate::client::BBB_BROWSER_USER_AGENT),
@@ -231,11 +257,21 @@ impl BbbSfuClient {
                                             let ans = v.get("sdpAnswer")
                                                 .and_then(Value::as_str)
                                                 .map(str::to_string);
-                                            if let Some(tx) = pending_bg.lock().await.take() {
+                                            let msg_type = v.get("type").and_then(Value::as_str);
+                                            let msg_cid = v.get("cameraId").and_then(Value::as_str);
+                                            let matched = {
+                                                let mut guard = pending_bg.lock().await;
+                                                if guard.as_ref().is_some_and(|p| p.matches(msg_type, msg_cid)) {
+                                                    guard.take()
+                                                } else {
+                                                    None
+                                                }
+                                            };
+                                            if let Some(entry) = matched {
                                                 match ans {
-                                                    Some(sdp) => { let _ = tx.send(Ok(sdp)); }
+                                                    Some(sdp) => { let _ = entry.tx.send(Ok(sdp)); }
                                                     None => {
-                                                        let _ = tx.send(Err(BbbError::WebSocket(
+                                                        let _ = entry.tx.send(Err(BbbError::WebSocket(
                                                             "bbb-webrtc-sfu startResponse missing sdpAnswer".into()
                                                         )));
                                                     }
@@ -285,9 +321,19 @@ impl BbbSfuClient {
                                         "error" => {
                                             let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
                                             let reason = v.get("reason").and_then(Value::as_str).unwrap_or("unknown").to_string();
+                                            let msg_type = v.get("type").and_then(Value::as_str);
+                                            let msg_cid = v.get("cameraId").and_then(Value::as_str);
                                             warn!(code, %reason, raw = %txt, "bbb-webrtc-sfu error message");
-                                            if let Some(tx) = pending_bg.lock().await.take() {
-                                                let _ = tx.send(Err(BbbError::WebSocket(format!("SFU error {code}: {reason}"))));
+                                            let matched = {
+                                                let mut guard = pending_bg.lock().await;
+                                                if guard.as_ref().is_some_and(|p| p.matches(msg_type, msg_cid)) {
+                                                    guard.take()
+                                                } else {
+                                                    None
+                                                }
+                                            };
+                                            if let Some(entry) = matched {
+                                                let _ = entry.tx.send(Err(BbbError::WebSocket(format!("SFU error {code}: {reason}"))));
                                             }
                                             let _ = events_bg.send(SfuEvent::Error { code, reason });
                                         }
@@ -310,8 +356,10 @@ impl BbbSfuClient {
             };
             disconnected_bg.store(true, Ordering::Relaxed);
             if !closed_bg.load(Ordering::Relaxed) {
-                if let Some(tx) = pending_bg.lock().await.take() {
-                    let _ = tx.send(Err(BbbError::WebSocket(disconnect_reason.clone())));
+                if let Some(entry) = pending_bg.lock().await.take() {
+                    let _ = entry
+                        .tx
+                        .send(Err(BbbError::WebSocket(disconnect_reason.clone())));
                 }
                 let _ = events_bg.send(SfuEvent::Disconnected {
                     reason: disconnect_reason,
@@ -367,7 +415,11 @@ impl BbbSfuClient {
     ) -> Result<String> {
         let _guard = self.start_lock.lock().await;
         let (tx, rx) = oneshot::channel();
-        *self.pending_start.lock().await = Some(tx);
+        *self.pending_start.lock().await = Some(PendingStartEntry {
+            media_type: media_type.as_str(),
+            camera_id: camera_id.map(str::to_string),
+            tx,
+        });
 
         let mut payload = json!({
             "id": "start",
@@ -400,7 +452,11 @@ impl BbbSfuClient {
     ) -> Result<String> {
         let _guard = self.start_lock.lock().await;
         let (tx, rx) = oneshot::channel();
-        *self.pending_start.lock().await = Some(tx);
+        *self.pending_start.lock().await = Some(PendingStartEntry {
+            media_type: "audio",
+            camera_id: None,
+            tx,
+        });
 
         let session_num = AUDIO_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
         let payload = json!({
@@ -447,7 +503,11 @@ impl BbbSfuClient {
     pub async fn start_video_viewer(&self, camera_id: &str) -> Result<String> {
         let _guard = self.start_lock.lock().await;
         let (tx, rx) = oneshot::channel();
-        *self.pending_start.lock().await = Some(tx);
+        *self.pending_start.lock().await = Some(PendingStartEntry {
+            media_type: "video",
+            camera_id: Some(camera_id.to_string()),
+            tx,
+        });
 
         let payload = json!({
             "id": "start",
@@ -496,7 +556,11 @@ impl BbbSfuClient {
     ) -> Result<String> {
         let _guard = self.start_lock.lock().await;
         let (tx, rx) = oneshot::channel();
-        *self.pending_start.lock().await = Some(tx);
+        *self.pending_start.lock().await = Some(PendingStartEntry {
+            media_type: "screenshare",
+            camera_id: None,
+            tx,
+        });
 
         let payload = json!({
             "id": "start",
@@ -534,7 +598,11 @@ impl BbbSfuClient {
     ) -> Result<String> {
         let _guard = self.start_lock.lock().await;
         let (tx, rx) = oneshot::channel();
-        *self.pending_start.lock().await = Some(tx);
+        *self.pending_start.lock().await = Some(PendingStartEntry {
+            media_type: "screenshare",
+            camera_id: None,
+            tx,
+        });
 
         let payload = json!({
             "id": "start",
@@ -636,5 +704,34 @@ impl Drop for BbbSfuClient {
     fn drop(&mut self) {
         self.closed_intentionally.store(true, Ordering::Relaxed);
         self.task.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_start_entry_correlates_media_type_and_camera_id() {
+        let (tx, _rx) = oneshot::channel();
+        let video_entry = PendingStartEntry {
+            media_type: "video",
+            camera_id: Some("cam-alpha".into()),
+            tx,
+        };
+        assert!(video_entry.matches(Some("video"), Some("cam-alpha")));
+        assert!(video_entry.matches(Some("video"), None));
+        assert!(!video_entry.matches(Some("video"), Some("cam-beta")));
+        assert!(!video_entry.matches(Some("audio"), Some("cam-alpha")));
+        assert!(!video_entry.matches(Some("screenshare"), None));
+
+        let (tx2, _rx2) = oneshot::channel();
+        let audio_entry = PendingStartEntry {
+            media_type: "audio",
+            camera_id: None,
+            tx: tx2,
+        };
+        assert!(audio_entry.matches(Some("audio"), None));
+        assert!(!audio_entry.matches(Some("video"), Some("cam-alpha")));
     }
 }

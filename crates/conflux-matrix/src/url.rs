@@ -171,7 +171,16 @@ impl MatrixCallUrl {
         // suffix of a room ID/alias (`!room:example.org` / `#room:example.org`) when hosted via
         // a static Element Call SPA (like `call.element.io`).
         let homeserver_url = if let Some(hs) = homeserver_override {
-            hs.trim_end_matches('/').to_string()
+            let mut hs_url =
+                conflux_common::validate_derived_endpoint_url(&outer_origin, hs.trim(), false)
+                    .map_err(|e| {
+                        MatrixError::InvalidUrl(format!("unsafe homeserver override: {e}"))
+                    })?;
+            let _ = hs_url.set_username("");
+            let _ = hs_url.set_password(None);
+            hs_url.set_query(None);
+            hs_url.set_fragment(None);
+            hs_url.as_str().trim_end_matches('/').to_string()
         } else if host.eq_ignore_ascii_case("call.element.io") {
             let derived_domain = via_server.or_else(|| {
                 room_ref
@@ -185,11 +194,16 @@ impl MatrixCallUrl {
                 } else {
                     format!("https://{domain}")
                 };
-                conflux_common::validate_derived_endpoint_url(&outer_origin, &candidate, false)
-                    .map_err(|e| {
-                        MatrixError::InvalidUrl(format!("unsafe derived homeserver: {e}"))
-                    })?;
-                candidate
+                let mut derived_url =
+                    conflux_common::validate_derived_endpoint_url(&outer_origin, &candidate, false)
+                        .map_err(|e| {
+                            MatrixError::InvalidUrl(format!("unsafe derived homeserver: {e}"))
+                        })?;
+                let _ = derived_url.set_username("");
+                let _ = derived_url.set_password(None);
+                derived_url.set_query(None);
+                derived_url.set_fragment(None);
+                derived_url.as_str().trim_end_matches('/').to_string()
             } else {
                 "https://matrix-client.matrix.org".to_string()
             }
@@ -251,5 +265,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(u4.homeserver_url, "https://matrix.company.de");
+
+        // Explicit homeserver= strips userinfo, query, and fragment while preserving reverse-proxy path
+        let u5 = MatrixCallUrl::parse(
+            "https://call.element.io/#?roomId=!abc:other.org&homeserver=https%3A%2F%2Fuser%3Asecret%40matrix.example.org%3A8448%2Fsubpath%3Ftoken%3Dleak%23frag",
+        )
+        .unwrap();
+        assert_eq!(u5.homeserver_url, "https://matrix.example.org:8448/subpath");
+        assert!(!u5.homeserver_url.contains("secret"));
+        assert!(!u5.homeserver_url.contains("leak"));
     }
 }

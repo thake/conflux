@@ -39,7 +39,11 @@ pub(super) enum LocalShareSignal {
     Active,
 }
 
-type RemoteCamMap = Arc<std::sync::Mutex<HashMap<String, (Arc<BbbSfuClient>, WebRtcHandle)>>>;
+type RemoteCamMap = Arc<
+    std::sync::Mutex<
+        HashMap<String, (Arc<BbbSfuClient>, WebRtcHandle, tokio::task::JoinHandle<()>)>,
+    >,
+>;
 pub(super) type RemoteScreenSlot =
     Arc<std::sync::Mutex<Option<(BbbSfuClient, WebRtcHandle, tokio::task::JoinHandle<()>)>>>;
 

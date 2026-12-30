@@ -80,6 +80,7 @@ struct GpuActorState {
     ready_sessions: VecDeque<u64>,
     sessions: HashMap<u64, GpuSessionState>,
     in_flight: Option<(u64, usize)>,
+    worker_dead: bool,
 }
 
 struct GpuSegActor {
@@ -97,13 +98,21 @@ impl GpuSegActor {
                     ready_sessions: VecDeque::new(),
                     sessions: HashMap::new(),
                     in_flight: None,
+                    worker_dead: false,
                 }),
                 Condvar::new(),
             ));
             let bg = Arc::clone(&shared);
-            let _ = thread::Builder::new()
+            if let Err(e) = thread::Builder::new()
                 .name("conflux-wgpu-seg".into())
-                .spawn(move || gpu_actor_loop(bg));
+                .spawn(move || gpu_actor_loop(bg))
+            {
+                tracing::warn!(error = %e, "Failed to spawn GPU segmentation actor thread");
+                if let Ok(mut st) = shared.0.lock() {
+                    st.worker_dead = true;
+                    shared.1.notify_all();
+                }
+            }
             Self { shared }
         })
     }
@@ -113,11 +122,14 @@ impl GpuSegActor {
         {
             let (lock, cvar) = &*self.shared;
             let mut st = lock.lock().ok()?;
+            if st.worker_dead {
+                return None;
+            }
             st.control
                 .push_back(GpuControlReq::QuerySpec(requested, tx));
             cvar.notify_all();
         }
-        rx.recv().ok().flatten()
+        rx.recv_timeout(Duration::from_secs(5)).ok().flatten()
     }
 
     fn alloc_ingest_tensor(&self, dt: DatumType, shape: [usize; 4]) -> Option<DeviceTensor> {
@@ -125,11 +137,14 @@ impl GpuSegActor {
         {
             let (lock, cvar) = &*self.shared;
             let mut st = lock.lock().ok()?;
+            if st.worker_dead {
+                return None;
+            }
             st.control
                 .push_back(GpuControlReq::AllocTensor(dt, shape, tx));
             cvar.notify_all();
         }
-        rx.recv().ok().flatten()
+        rx.recv_timeout(Duration::from_secs(5)).ok().flatten()
     }
 
     fn free_gpu_slot(&self, session_id: u64) -> usize {
@@ -173,6 +188,9 @@ impl GpuSegActor {
     ) -> Option<(Arc<GpuInferenceOutput>, bool)> {
         let (lock, cvar) = &*self.shared;
         let mut st = lock.lock().ok()?;
+        if st.worker_dead {
+            return None;
+        }
         let worker_busy_on_session = st.in_flight.is_some_and(|(sid, _)| sid == session_id);
         let (was_queued, had_cached) = {
             let sess = st.sessions.entry(session_id).or_default();
@@ -201,23 +219,25 @@ impl GpuSegActor {
                     .sessions
                     .get(&session_id)
                     .is_none_or(|s| s.last_completed_frame_id >= fid);
-                if done {
+                if done || st.worker_dead {
                     break;
                 }
-                if had_cached {
-                    let elapsed = start.elapsed();
-                    if elapsed >= deadline {
-                        break;
-                    }
-                    let wait = deadline.saturating_sub(elapsed);
-                    let (guard, timeout) = cvar.wait_timeout(st, wait).ok()?;
-                    st = guard;
-                    if timeout.timed_out() {
-                        break;
-                    }
+                let wait_budget = if had_cached {
+                    deadline
                 } else {
-                    // Cold first frame: wait for initial mask so frame 0 never flashes unsegmented.
-                    st = cvar.wait(st).ok()?;
+                    // Cold first frame: bounded wait so a wedged GPU driver falls back to CPU
+                    // instead of deadlocking GStreamer / GTK4 teardown.
+                    Duration::from_secs(5)
+                };
+                let elapsed = start.elapsed();
+                if elapsed >= wait_budget {
+                    break;
+                }
+                let wait = wait_budget.saturating_sub(elapsed);
+                let (guard, timeout) = cvar.wait_timeout(st, wait).ok()?;
+                st = guard;
+                if timeout.timed_out() {
+                    break;
                 }
             }
         }
@@ -228,6 +248,19 @@ impl GpuSegActor {
 }
 
 fn gpu_actor_loop(shared: Arc<(Mutex<GpuActorState>, Condvar)>) {
+    struct GpuDeadGuard(Arc<(Mutex<GpuActorState>, Condvar)>);
+    impl Drop for GpuDeadGuard {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0;
+            if let Ok(mut st) = lock.lock() {
+                st.worker_dead = true;
+                st.in_flight = None;
+                st.control.clear();
+                cvar.notify_all();
+            }
+        }
+    }
+    let _dead_guard = GpuDeadGuard(Arc::clone(&shared));
     let mut fast_model: Option<Arc<LoadedBinarySegModel>> = None;
     let mut balanced_model: Option<Arc<LoadedBinarySegModel>> = None;
     let mut rvm_sessions: HashMap<u64, (RvmSession, Option<SegmentationQuality>)> = HashMap::new();
@@ -374,6 +407,7 @@ struct CpuSharedState {
     latest: Option<(u64, Arc<CpuSegResult>)>,
     last_completed_frame_id: u64,
     stop: bool,
+    worker_dead: bool,
 }
 
 struct CpuAsyncSegmenter {
@@ -392,14 +426,25 @@ impl CpuAsyncSegmenter {
                 latest: None,
                 last_completed_frame_id: 0,
                 stop: false,
+                worker_dead: false,
             }),
             Condvar::new(),
         ));
         let bg = Arc::clone(&shared);
-        let handle = thread::Builder::new()
+        let handle = match thread::Builder::new()
             .name("conflux-cpu-seg".into())
             .spawn(move || cpu_worker_loop(bg))
-            .ok();
+        {
+            Ok(h) => Some(h),
+            Err(e) => {
+                tracing::warn!(error = %e, "Failed to spawn CPU segmentation worker thread");
+                if let Ok(mut st) = shared.0.lock() {
+                    st.worker_dead = true;
+                    shared.1.notify_all();
+                }
+                None
+            }
+        };
         Self { shared, handle }
     }
 
@@ -423,6 +468,9 @@ impl CpuAsyncSegmenter {
     ) -> Option<(Arc<CpuSegResult>, bool)> {
         let (lock, cvar) = &*self.shared;
         let mut st = lock.lock().ok()?;
+        if st.stop || st.worker_dead {
+            return None;
+        }
         let had_cached = st.latest.is_some();
         let worker_busy = st.in_flight;
         let known_slow = st.ewma_infer_ms > deadline.as_secs_f32() * 1000.0;
@@ -451,22 +499,23 @@ impl CpuAsyncSegmenter {
         if !(had_cached && (worker_busy || known_slow)) {
             let start = Instant::now();
             while st.last_completed_frame_id < fid {
-                if st.stop {
+                if st.stop || st.worker_dead {
                     break;
                 }
-                if had_cached {
-                    let elapsed = start.elapsed();
-                    if elapsed >= deadline {
-                        break;
-                    }
-                    let wait = deadline.saturating_sub(elapsed);
-                    let (guard, timeout) = cvar.wait_timeout(st, wait).ok()?;
-                    st = guard;
-                    if timeout.timed_out() {
-                        break;
-                    }
+                let wait_budget = if had_cached {
+                    deadline
                 } else {
-                    st = cvar.wait(st).ok()?;
+                    Duration::from_secs(5)
+                };
+                let elapsed = start.elapsed();
+                if elapsed >= wait_budget {
+                    break;
+                }
+                let wait = wait_budget.saturating_sub(elapsed);
+                let (guard, timeout) = cvar.wait_timeout(st, wait).ok()?;
+                st = guard;
+                if timeout.timed_out() {
+                    break;
                 }
             }
         }
@@ -490,6 +539,18 @@ impl Drop for CpuAsyncSegmenter {
 }
 
 fn cpu_worker_loop(shared: Arc<(Mutex<CpuSharedState>, Condvar)>) {
+    struct CpuDeadGuard(Arc<(Mutex<CpuSharedState>, Condvar)>);
+    impl Drop for CpuDeadGuard {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0;
+            if let Ok(mut st) = lock.lock() {
+                st.worker_dead = true;
+                st.in_flight = false;
+                cvar.notify_all();
+            }
+        }
+    }
+    let _dead_guard = CpuDeadGuard(Arc::clone(&shared));
     let mut fast_model: Option<Arc<LoadedBinarySegModel>> = None;
     let mut balanced_model: Option<Arc<LoadedBinarySegModel>> = None;
     let mut rvm_session = RvmSession::new();

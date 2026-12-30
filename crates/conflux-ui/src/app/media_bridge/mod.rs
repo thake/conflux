@@ -478,7 +478,15 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
             result,
         } => {
             let cur_sc_gen = ctx.screencast_gen.load(std::sync::atomic::Ordering::SeqCst);
+            let (still_sharing, latest_codec) = {
+                let m = media.borrow();
+                (
+                    m.screencast.is_some() || m.fake_screen_sharing,
+                    m.webrtc_video_codec,
+                )
+            };
             if screencast_gen != cur_sc_gen
+                || !still_sharing
                 || stack.visible_child_name().as_deref() != Some("meeting")
             {
                 if let Ok(stale_tx) = result {
@@ -488,7 +496,21 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
             }
             match result {
                 Ok(stx) => {
-                    media.borrow_mut().webrtc_screen_tx = Some(stx);
+                    if stx.codec() != latest_codec {
+                        // A second codec switch arrived while this restart was in flight:
+                        // install temporarily and immediately re-dispatch `WebRtcVideoCodecChanged`
+                        // so the sender converges to `latest_codec`.
+                        media.borrow_mut().webrtc_screen_tx = Some(stx);
+                        let _ = tx_for_media.try_send(UiMsg::MediaScoped {
+                            session_gen: ctx.session_gen.load(std::sync::atomic::Ordering::SeqCst),
+                            webrtc_gen: ctx
+                                .webrtc_start_gen
+                                .load(std::sync::atomic::Ordering::SeqCst),
+                            msg: Box::new(UiMsg::WebRtcVideoCodecChanged(latest_codec)),
+                        });
+                    } else {
+                        media.borrow_mut().webrtc_screen_tx = Some(stx);
+                    }
                 }
                 Err(err_msg) => {
                     error!(
@@ -605,6 +627,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
             }
         }
         UiMsg::VbssMediaReady {
+            vbss_gen,
             role,
             local_rx_port,
             remote_tx_port,
@@ -616,6 +639,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
             video_quality,
         } => super::vbss::handle_vbss_media_ready(
             ctx,
+            vbss_gen,
             role,
             local_rx_port,
             remote_tx_port,
@@ -746,6 +770,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
             screencast::handle_screencast_ready(ctx, sc);
         }
         UiMsg::ScreenCastReady(Err(err)) => {
+            ctx.screencast_request_in_flight.set(false);
             error!(error = %err, "Wayland ScreenCast failed");
             if stack.visible_child_name().as_deref() != Some("meeting") {
                 return;

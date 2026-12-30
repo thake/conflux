@@ -462,23 +462,61 @@ impl RtpTimestampClock {
 /// Non-blocking UDP burst pacer for `!bwe_enabled` peers (e.g. BBB 3.0 SFU):
 /// sends small packets (<400 B: STUN, RTCP, DTLS, Opus audio) and the first 10 large video
 /// packets immediately, then drains excess keyframe packets 10 per 2 ms via `tokio::select!`.
+/// Extracts the 4-byte RTP SSRC when `bytes` is an RTP packet per RFC 7983 / RFC 5761
+/// (first byte `128..=191`, second byte outside RTCP `192..=223`, length >= 12).
+/// Returns `None` for STUN (`0..=3`), DTLS (`20..=63`), and RTCP (`192..=223`).
+fn rtp_ssrc_if_rtp(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let b0 = bytes[0];
+    let b1 = bytes[1];
+    if (128..=191).contains(&b0) && !(192..=223).contains(&b1) {
+        Some(u32::from_be_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11],
+        ]))
+    } else {
+        None
+    }
+}
+
+/// Non-blocking outbound UDP burst pacer for non-BWE peers (e.g. BBB 3.0 SFU).
+///
+/// Spreads large RTP video keyframe bursts into 10-packet / 2 ms batches drained via the
+/// `tokio::select!` loop without blocking `poll_output()` or delaying STUN/DTLS/RTCP/audio.
+/// Tracks queued SSRCs so small trailing RTP packets (`M=1` or delta frames < 400 B) on a
+/// video SSRC that already has queued packets stay strictly in sequence order instead of
+/// reordering ahead and triggering spurious SFU NACKs.
 pub(super) struct NonBweBurstPacer {
-    queue: std::collections::VecDeque<str0m::net::Transmit>,
+    queue: std::collections::VecDeque<(Option<u32>, str0m::net::Transmit)>,
+    queued_ssrcs: std::collections::HashMap<u32, usize>,
     next_flush: Option<Instant>,
-    immediate_large: u32,
+    burst_window_start: Option<Instant>,
+    burst_large_sent: u32,
+    overflow_drops: u64,
 }
 
 impl NonBweBurstPacer {
     pub(super) fn new() -> Self {
         Self {
             queue: std::collections::VecDeque::new(),
+            queued_ssrcs: std::collections::HashMap::new(),
             next_flush: None,
-            immediate_large: 0,
+            burst_window_start: None,
+            burst_large_sent: 0,
+            overflow_drops: 0,
         }
     }
 
     pub(super) fn begin_poll_pass(&mut self) {
-        self.immediate_large = 0;
+        let now = Instant::now();
+        if self
+            .burst_window_start
+            .is_some_and(|start| now.saturating_duration_since(start) >= Duration::from_millis(2))
+        {
+            self.burst_window_start = None;
+            self.burst_large_sent = 0;
+        }
     }
 
     /// Returns `None` if `t` was queued for paced delivery, or `Some(t)` to transmit immediately.
@@ -487,18 +525,48 @@ impl NonBweBurstPacer {
         bwe_enabled: bool,
         t: str0m::net::Transmit,
     ) -> Option<str0m::net::Transmit> {
+        if bwe_enabled {
+            return Some(t);
+        }
+        let Some(ssrc) = rtp_ssrc_if_rtp(&t.contents) else {
+            // STUN, DTLS, and RTCP always bypass pacing immediately.
+            return Some(t);
+        };
+        let ssrc_already_queued = self.queued_ssrcs.get(&ssrc).copied().unwrap_or(0) > 0;
         let is_large = t.contents.len() >= 400;
-        if !bwe_enabled && is_large && (!self.queue.is_empty() || self.immediate_large >= 10) {
+        let now = Instant::now();
+        if self
+            .burst_window_start
+            .is_some_and(|start| now.saturating_duration_since(start) >= Duration::from_millis(2))
+        {
+            self.burst_window_start = None;
+            self.burst_large_sent = 0;
+        }
+        let must_queue = ssrc_already_queued
+            || (is_large && (!self.queue.is_empty() || self.burst_large_sent >= 10));
+        if must_queue {
             if self.queue.len() < 512 {
-                self.queue.push_back(t);
+                *self.queued_ssrcs.entry(ssrc).or_insert(0) += 1;
+                self.queue.push_back((Some(ssrc), t));
                 if self.next_flush.is_none() {
-                    self.next_flush = Some(Instant::now() + Duration::from_millis(2));
+                    self.next_flush = Some(now + Duration::from_millis(2));
+                }
+            } else {
+                self.overflow_drops += 1;
+                if self.overflow_drops == 1 || self.overflow_drops.is_multiple_of(100) {
+                    warn!(
+                        drops = self.overflow_drops,
+                        "NonBweBurstPacer queue full (512 pkts); dropping excess RTP packet"
+                    );
                 }
             }
             return None;
         }
         if is_large {
-            self.immediate_large += 1;
+            if self.burst_window_start.is_none() {
+                self.burst_window_start = Some(now);
+            }
+            self.burst_large_sent += 1;
         }
         Some(t)
     }
@@ -510,15 +578,26 @@ impl NonBweBurstPacer {
     pub(super) fn take_batch(&mut self) -> Vec<str0m::net::Transmit> {
         let mut out = Vec::with_capacity(10);
         for _ in 0..10 {
-            let Some(t) = self.queue.pop_front() else {
+            let Some((ssrc_opt, t)) = self.queue.pop_front() else {
                 break;
             };
+            if let Some(ssrc) = ssrc_opt
+                && let Some(cnt) = self.queued_ssrcs.get_mut(&ssrc)
+            {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    self.queued_ssrcs.remove(&ssrc);
+                }
+            }
             out.push(t);
         }
+        let now = Instant::now();
+        self.burst_window_start = Some(now);
+        self.burst_large_sent = out.len() as u32;
         self.next_flush = if self.queue.is_empty() {
             None
         } else {
-            Some(Instant::now() + Duration::from_millis(2))
+            Some(now + Duration::from_millis(2))
         };
         out
     }
@@ -548,39 +627,80 @@ mod tests {
     use super::*;
     use str0m::net::{Protocol, Transmit};
 
-    fn make_pkt(size: usize) -> Transmit {
+    fn make_rtp(size: usize, ssrc: u32) -> Transmit {
         let addr: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let mut buf = vec![0xAB; size.max(12)];
+        buf[0] = 0x80; // V=2 RTP
+        buf[1] = 0x60; // PT=96 (video)
+        buf[8..12].copy_from_slice(&ssrc.to_be_bytes());
         Transmit {
             proto: Protocol::Udp,
             source: addr,
             destination: addr,
-            contents: vec![0xAB; size].into(),
+            contents: buf.into(),
+        }
+    }
+
+    fn make_rtcp(size: usize) -> Transmit {
+        let addr: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let mut buf = vec![0x00; size.max(8)];
+        buf[0] = 0x80;
+        buf[1] = 200; // RTCP SR
+        Transmit {
+            proto: Protocol::Udp,
+            source: addr,
+            destination: addr,
+            contents: buf.into(),
         }
     }
 
     #[test]
-    fn non_bwe_burst_pacer_bypasses_control_packets_and_paces_large_bursts() {
+    fn non_bwe_burst_pacer_preserves_video_ssrc_order_and_bypasses_control_and_audio() {
         let mut pacer = NonBweBurstPacer::new();
         pacer.begin_poll_pass();
-        // First 10 large packets transmit immediately without queueing.
+        let video_ssrc = 0x1122_3344;
+        let audio_ssrc = 0x5566_7788;
+
+        // First 10 large video packets transmit immediately without queueing.
         for _ in 0..10 {
-            assert!(pacer.enqueue_or_pass(false, make_pkt(1200)).is_some());
+            assert!(
+                pacer
+                    .enqueue_or_pass(false, make_rtp(1200, video_ssrc))
+                    .is_some()
+            );
         }
         assert!(pacer.sleep_duration(Instant::now()).is_none());
 
         // Packets 11..=25 queue for 2 ms paced flush without blocking.
         for _ in 0..15 {
-            assert!(pacer.enqueue_or_pass(false, make_pkt(1200)).is_none());
+            assert!(
+                pacer
+                    .enqueue_or_pass(false, make_rtp(1200, video_ssrc))
+                    .is_none()
+            );
         }
         assert!(pacer.sleep_duration(Instant::now()).is_some());
 
-        // Small control/audio packets (<400 B) bypass even while large video burst is queued!
-        assert!(pacer.enqueue_or_pass(false, make_pkt(80)).is_some());
+        // Small trailing video packet (<400 B, e.g. M=1) on the SAME video SSRC MUST queue
+        // behind earlier packets of that SSRC so it never reorders and triggers SFU NACKs!
+        assert!(
+            pacer
+                .enqueue_or_pass(false, make_rtp(180, video_ssrc))
+                .is_none()
+        );
 
-        // Draining takes 10 then 5 packets and clears the flush timer.
+        // RTCP control packets and small Opus audio on a DIFFERENT SSRC still bypass immediately!
+        assert!(pacer.enqueue_or_pass(false, make_rtcp(80)).is_some());
+        assert!(
+            pacer
+                .enqueue_or_pass(false, make_rtp(80, audio_ssrc))
+                .is_some()
+        );
+
+        // Draining takes 10 then 6 packets (15 large + 1 trailing small) and clears the timer.
         assert_eq!(pacer.take_batch().len(), 10);
         assert!(pacer.sleep_duration(Instant::now()).is_some());
-        assert_eq!(pacer.take_batch().len(), 5);
+        assert_eq!(pacer.take_batch().len(), 6);
         assert!(pacer.sleep_duration(Instant::now()).is_none());
     }
 }

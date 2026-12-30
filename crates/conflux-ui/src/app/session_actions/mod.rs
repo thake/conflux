@@ -157,9 +157,11 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                             {
                                 vtx.set_keyframe_flag(Arc::clone(kf));
                             }
-                            let sq = Arc::new(conflux_media::AdaptiveVideoQuality::new(
-                                conflux_media::AdaptiveBitrateConfig::webrtc_screenshare(),
-                            ));
+                            let sq = m.webrtc_screen_quality.clone().unwrap_or_else(|| {
+                                Arc::new(conflux_media::AdaptiveVideoQuality::new(
+                                    conflux_media::AdaptiveBitrateConfig::webrtc_screenshare(),
+                                ))
+                            });
                             vtx.set_quality_controller(Arc::clone(&sq));
                             m.webrtc_screen_quality = Some(sq);
                             m.webrtc_screen_tx = Some(vtx);
@@ -271,6 +273,10 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                 ));
                 return;
             }
+            if ctx_share.screencast_request_in_flight.get() {
+                return;
+            }
+            ctx_share.screencast_request_in_flight.set(true);
             let tx = tx.clone();
             let sc_session_gen = sc_gen_share.load(std::sync::atomic::Ordering::SeqCst);
             rt.spawn(async move {
@@ -363,7 +369,7 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                 if let Some(h) = m.rdp_task.take() {
                     h.abort();
                 }
-                crate::app::vbss::clear_vbss_state(&mut m, &rt);
+                crate::app::vbss::clear_vbss_state(&mut m, &rt, &ctx_close.vbss_gen);
                 (m.popout_window.take(), m.presenter_window.take())
             };
             if let Some(pw) = pw_to_destroy {
@@ -407,7 +413,10 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                     if let Some(h) = vt.lock().await.take() {
                         h.abort();
                     }
-                    *ni.lock().await = None;
+                    let taken_nice = ni.lock().await.take();
+                    if let Some(nice) = taken_nice {
+                        let _ = tokio::task::spawn_blocking(move || drop(nice)).await;
+                    }
                     if let Some(mut backend) = b.lock().await.take() {
                         let _ = backend.leave().await;
                     }

@@ -339,10 +339,11 @@ pub fn synthesize_chime_pcm(notes: &[ChimeNote], master_gain: f64) -> Vec<i16> {
         .collect()
 }
 
+static LAST_CHIME_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Plays a non-blocking polyphonic harmonic chime melody on the chosen speaker.
 /// Rate-limited to at most one chime every 150 ms so rapid meeting events never flood audio sinks.
 pub fn play_melody(speaker_target: Option<&str>, notes: &'static [ChimeNote], master_gain: f64) {
-    static LAST_CHIME_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -360,7 +361,7 @@ pub fn play_melody(speaker_target: Option<&str>, notes: &'static [ChimeNote], ma
     let target = speaker_target.map(ToOwned::to_owned);
     std::thread::spawn(move || {
         let pipeline = gst::Pipeline::new();
-        let guard = crate::pipeline::PipelineStartGuard::new(&pipeline, "conflux-chime");
+        let guard = crate::pipeline::PipelineStartGuard::new_null_on_drop(&pipeline);
         let Ok(src_elem) = gst::ElementFactory::make("appsrc").build() else {
             return;
         };
@@ -441,7 +442,7 @@ pub fn play_chime(speaker_target: Option<&str>, freq_hz: f64, duration_ms: u64, 
     let target = speaker_target.map(ToOwned::to_owned);
     std::thread::spawn(move || {
         let pipeline = gst::Pipeline::new();
-        let guard = crate::pipeline::PipelineStartGuard::new(&pipeline, "conflux-chime");
+        let guard = crate::pipeline::PipelineStartGuard::new_null_on_drop(&pipeline);
         let Ok(src_elem) = gst::ElementFactory::make("appsrc").build() else {
             return;
         };
@@ -732,10 +733,19 @@ pub fn notification_sound_theme_names(cue: NotificationSound) -> &'static [&'sta
 /// Plays an audio file (e.g. `.oga` / `.ogg` / `.wav` from `Yaru` or `sound-theme-freedesktop`)
 /// on the user's selected Conflux speaker device via GStreamer. Returns `true` if spawned cleanly.
 fn try_play_sound_file(speaker_target: Option<&str>, path: std::path::PathBuf) -> bool {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let prev = LAST_CHIME_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < 150 {
+        return true;
+    }
+    LAST_CHIME_MS.store(now_ms, std::sync::atomic::Ordering::Relaxed);
     let target = speaker_target.map(ToOwned::to_owned);
     std::thread::spawn(move || {
         let pipeline = gst::Pipeline::new();
-        let guard = crate::pipeline::PipelineStartGuard::new(&pipeline, "conflux-sound-theme");
+        let guard = crate::pipeline::PipelineStartGuard::new_null_on_drop(&pipeline);
         let Ok(src) = gst::ElementFactory::make("filesrc")
             .property("location", path.to_string_lossy().as_ref())
             .build()

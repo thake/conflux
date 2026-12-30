@@ -40,8 +40,12 @@ impl WebRtcVideoDecoderTile {
 
     fn start_with_hw(codec: &str, allow_hw: bool, is_screenshare: bool) -> Result<Self> {
         let pipeline = gst::Pipeline::with_name("conflux-webrtc-video-rx");
-        let start_guard =
-            crate::pipeline::PipelineStartGuard::new(&pipeline, "conflux-webrtc-video-rx");
+        let runtime_error = Arc::new(AtomicBool::new(false));
+        let start_guard = crate::pipeline::PipelineStartGuard::new_with_error_flag(
+            &pipeline,
+            "conflux-webrtc-video-rx",
+            Arc::clone(&runtime_error),
+        );
         let parsed_codec = VideoCodec::from_sdp_name(codec);
         let caps_str = match parsed_codec {
             VideoCodec::H264 => "video/x-h264,stream-format=byte-stream,alignment=au",
@@ -99,7 +103,6 @@ impl WebRtcVideoDecoderTile {
         pipeline
             .set_state(gst::State::Playing)
             .map_err(|e| MediaError::Pipeline(format!("WebRTC video rx start failed: {e}")))?;
-        let runtime_error = Arc::new(AtomicBool::new(false));
         if let Some(bus) = pipeline.bus() {
             while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
                 if let gst::MessageView::Error(e) = msg.view() {
@@ -111,19 +114,6 @@ impl WebRtcVideoDecoderTile {
                     )));
                 }
             }
-            let err_flag = Arc::clone(&runtime_error);
-            bus.set_sync_handler(move |_, msg| {
-                if let gst::MessageView::Error(e) = msg.view() {
-                    err_flag.store(true, Ordering::Release);
-                    tracing::error!(
-                        pipeline = "conflux-webrtc-video-rx",
-                        error = %e.error(),
-                        debug = ?e.debug(),
-                        "WebRtcVideoDecoderTile runtime bus error"
-                    );
-                }
-                gst::BusSyncReply::Drop
-            });
         }
         start_guard.disarm();
 

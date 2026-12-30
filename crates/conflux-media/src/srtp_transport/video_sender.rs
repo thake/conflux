@@ -13,6 +13,7 @@ pub struct SrtpVideoSender {
     encoder_name: String,
     is_hardware_encoder: bool,
     /// Retains the Wayland portal PipeWire FD (if any) until *after* `pipeline` is stopped.
+    #[cfg(target_os = "linux")]
     #[allow(dead_code)]
     portal_fd_owner: std::sync::Mutex<Option<Arc<std::os::fd::OwnedFd>>>,
 }
@@ -357,12 +358,12 @@ impl SrtpVideoSender {
                         if let Some(ref ef) = eff_cf_weak
                             && let Some(ef_el) = ef.upgrade()
                         {
-                            let new_rgba = gst::Caps::builder("video/x-raw")
-                                .field("format", "RGBA")
+                            let new_i420 = gst::Caps::builder("video/x-raw")
+                                .field("format", "I420")
                                 .field("width", target_w)
                                 .field("height", target_h)
                                 .build();
-                            ef_el.set_property("caps", new_rgba);
+                            ef_el.set_property("caps", new_i420);
                         }
                         if let Some(rcf) = raw_cf_weak.upgrade() {
                             let new_raw = gst::Caps::builder("video/x-raw")
@@ -796,11 +797,13 @@ impl SrtpVideoSender {
             applied_height,
             encoder_name,
             is_hardware_encoder,
+            #[cfg(target_os = "linux")]
             portal_fd_owner: std::sync::Mutex::new(None),
         })
     }
 
     /// Retains ownership of the portal PipeWire FD until after `SrtpVideoSender` stops and drops.
+    #[cfg(target_os = "linux")]
     pub fn set_portal_fd_owner(&self, fd: Arc<std::os::fd::OwnedFd>) {
         if let Ok(mut guard) = self.portal_fd_owner.lock() {
             *guard = Some(fd);

@@ -113,11 +113,15 @@ pub(crate) struct AppContext {
     pub(crate) slot_labels: Arc<Mutex<HashMap<u32, String>>>,
     pub(crate) vsr_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub(crate) av_neg_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    pub(crate) av_act_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub(crate) as_init_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub(crate) pending_leave_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub(crate) webrtc_start_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub(crate) webrtc_start_gen: Arc<AtomicU64>,
     pub(crate) screencast_gen: Arc<AtomicU64>,
+    pub(crate) portal_session_gen: Arc<AtomicU64>,
+    pub(crate) vbss_gen: Arc<AtomicU64>,
+    pub(crate) screencast_request_in_flight: Rc<Cell<bool>>,
     pub(crate) session_gen: Arc<AtomicU64>,
     pub(crate) breakout_gen: Arc<AtomicU64>,
     pub(crate) session_sm: RefCell<SessionMachine>,
@@ -763,7 +767,10 @@ impl AppContext {
             if let Some(h) = vsr_slot.lock().await.take() {
                 h.abort();
             }
-            *nice_slot.lock().await = None;
+            let taken_nice = nice_slot.lock().await.take();
+            if let Some(nice) = taken_nice {
+                let _ = tokio::task::spawn_blocking(move || drop(nice)).await;
+            }
             *offer_slot.lock().await = None;
             labels_slot.lock().await.clear();
             msis.lock().await.clear();

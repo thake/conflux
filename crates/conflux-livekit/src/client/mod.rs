@@ -37,9 +37,12 @@ pub use types::*;
 fn build_livekit_ws_request(
     rtc_url: &str,
 ) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request> {
-    let mut req = rtc_url
-        .into_client_request()
-        .map_err(|e| LiveKitError::InvalidUrl(format!("Invalid LiveKit WS request: {e}")))?;
+    let mut req = rtc_url.into_client_request().map_err(|_| {
+        LiveKitError::InvalidUrl(format!(
+            "Invalid LiveKit WS request: {}",
+            conflux_common::redact_url_secrets(rtc_url)
+        ))
+    })?;
     let headers = req.headers_mut();
     headers.insert("User-Agent", HeaderValue::from_static(BROWSER_USER_AGENT));
     headers.insert(

@@ -267,6 +267,13 @@ impl LiveKitSession {
                                             error = %e,
                                             "LiveKit Subscriber accept_reoffer failed; recreating fresh Subscriber PeerConnection"
                                         );
+                                        if let Some(old_fwd) = sub_fwd_bg
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .take()
+                                        {
+                                            old_fwd.abort();
+                                        }
                                         if let Some(old) = guard.take() {
                                             old.stop();
                                         }
@@ -279,6 +286,13 @@ impl LiveKitSession {
                             }
                         };
                         if recreated_sub {
+                            // Abort the old forwarder BEFORE emitting video_ended/audio_ended so
+                            // buffered frames from the previous Subscriber PC cannot resurrect tiles.
+                            if let Some(old_fwd) =
+                                sub_fwd_bg.lock().unwrap_or_else(|e| e.into_inner()).take()
+                            {
+                                old_fwd.abort();
+                            }
                             let (stale_v, stale_a) = registry_bg
                                 .write()
                                 .await
@@ -511,6 +525,11 @@ impl LiveKitSession {
                     }
                     LiveKitEvent::Reconnected { full_rejoin } => {
                         if full_rejoin {
+                            if let Some(old_fwd) =
+                                sub_fwd_bg.lock().unwrap_or_else(|e| e.into_inner()).take()
+                            {
+                                old_fwd.abort();
+                            }
                             if let Some(old_sub) = sub_bg.lock().await.take() {
                                 old_sub.stop();
                             }

@@ -143,3 +143,55 @@ impl BbbBackend {
         Ok(bridge)
     }
 }
+
+pub(super) struct BbbWhiteboardAdapter {
+    pub(super) client: BbbClient,
+}
+
+#[async_trait]
+impl WhiteboardController for BbbWhiteboardAdapter {
+    async fn submit_annotation(&self, page_id: &str, shape: WhiteboardShape) -> CoreResult<()> {
+        let bbb_shape = BbbWhiteboardShape {
+            id: shape.id,
+            color: BbbColor {
+                r: shape.color.r,
+                g: shape.color.g,
+                b: shape.color.b,
+                a: shape.color.a,
+            },
+            stroke_width: shape.stroke_width,
+            kind: match shape.kind {
+                WhiteboardShapeKind::Line { x1, y1, x2, y2 } => {
+                    BbbWhiteboardShapeKind::Line { x1, y1, x2, y2 }
+                }
+                WhiteboardShapeKind::Rectangle { x, y, w, h } => {
+                    BbbWhiteboardShapeKind::Rectangle { x, y, w, h }
+                }
+                WhiteboardShapeKind::Ellipse { cx, cy, rx, ry } => {
+                    BbbWhiteboardShapeKind::Ellipse { cx, cy, rx, ry }
+                }
+                WhiteboardShapeKind::Polyline { points } => {
+                    BbbWhiteboardShapeKind::Polyline { points }
+                }
+                WhiteboardShapeKind::Text { x, y, text } => {
+                    BbbWhiteboardShapeKind::Text { x, y, text }
+                }
+            },
+        };
+        self.client
+            .submit_whiteboard_annotation(page_id, &bbb_shape)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+
+    async fn delete_annotations(
+        &self,
+        page_id: &str,
+        annotation_ids: Vec<String>,
+    ) -> CoreResult<()> {
+        self.client
+            .delete_whiteboard_annotations(page_id, annotation_ids)
+            .await
+            .map_err(|e| CoreError::Protocol(e.to_string()))
+    }
+}

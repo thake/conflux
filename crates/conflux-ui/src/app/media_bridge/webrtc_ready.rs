@@ -178,6 +178,29 @@ pub(super) fn handle_webrtc_media_ready(
             tokio::task::spawn_blocking(move || drop(item));
         };
 
+        enum RxStartOutcome {
+            SpeakerPrimary {
+                spk_gen: u64,
+                player: Option<WebRtcAudioPlayer>,
+            },
+            Audio {
+                mid: String,
+                spk_gen: u64,
+                use_aec: bool,
+                first_opus: Arc<[u8]>,
+                player: Option<WebRtcAudioPlayer>,
+            },
+            Video {
+                mid: String,
+                label: Option<String>,
+                is_ss: bool,
+                sw_fallback: bool,
+                existing_ssrc: Option<u32>,
+                first_frame: Arc<[u8]>,
+                result: Result<WebRtcVideoDecoderTile, String>,
+            },
+        }
+
         let mut owned = RxMediaOwned {
             primary_audio_player: initial_audio_player,
             audio_players: HashMap::new(),
@@ -185,11 +208,111 @@ pub(super) fn handle_webrtc_media_ready(
         };
         let mut aec_probe_mid: Option<String> = None;
         let mut slot_book = RemoteVideoSlotBook::default();
+        let mut start_tasks: tokio::task::JoinSet<RxStartOutcome> = tokio::task::JoinSet::new();
+        let mut starting_video_mids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut starting_audio_mids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut spk_gen: u64 = 0;
         let mut audio_reap_tick = tokio::time::interval(std::time::Duration::from_secs(15));
         audio_reap_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         audio_reap_tick.tick().await;
         loop {
             tokio::select! {
+                Some(join_res) = start_tasks.join_next(), if !start_tasks.is_empty() => {
+                    let Ok(outcome) = join_res else {
+                        continue;
+                    };
+                    match outcome {
+                        RxStartOutcome::SpeakerPrimary { spk_gen: g, player } => {
+                            if g == spk_gen {
+                                if let Some(prev) =
+                                    std::mem::replace(&mut owned.primary_audio_player, player)
+                                {
+                                    drop_blocking(prev);
+                                }
+                            } else if let Some(stale) = player {
+                                drop_blocking(stale);
+                            }
+                        }
+                        RxStartOutcome::Audio {
+                            mid,
+                            spk_gen: g,
+                            use_aec,
+                            first_opus,
+                            player,
+                        } => {
+                            let still_wanted = starting_audio_mids.remove(&mid) && g == spk_gen;
+                            if let Some(p) = player {
+                                if still_wanted && !owned.audio_players.contains_key(&mid) {
+                                    p.push_opus(first_opus);
+                                    if use_aec && aec_probe_mid.is_none() {
+                                        aec_probe_mid = Some(mid.clone());
+                                    }
+                                    owned.audio_players.insert(mid, (p, std::time::Instant::now()));
+                                } else {
+                                    drop_blocking(p);
+                                }
+                            }
+                        }
+                        RxStartOutcome::Video {
+                            mid,
+                            label,
+                            is_ss,
+                            sw_fallback,
+                            existing_ssrc,
+                            first_frame,
+                            result,
+                        } => {
+                            let now_v = std::time::Instant::now();
+                            let still_wanted = starting_video_mids.remove(&mid);
+                            match result {
+                                Ok(tile) => {
+                                    if !still_wanted || owned.video_tiles.contains_key(&mid) {
+                                        drop_tile_blocking(tile);
+                                        continue;
+                                    }
+                                    slot_book.clear_failure(&mid);
+                                    let ssrc = existing_ssrc
+                                        .unwrap_or_else(|| slot_book.get_or_allocate(&mid, is_ss));
+                                    let fmt_label = RemoteVideoSlotBook::format_label(
+                                        label.as_deref(),
+                                        ssrc,
+                                        is_ss,
+                                    );
+                                    let _ = tx_gal
+                                        .send(UiMsg::MediaScoped {
+                                            session_gen: rx_session_gen,
+                                            webrtc_gen: rx_webrtc_gen,
+                                            msg: Box::new(UiMsg::GalleryStreamLabeledAdded {
+                                                stream: RemoteVideoStream {
+                                                    ssrc,
+                                                    sink: tile.sink_element().clone(),
+                                                },
+                                                mid: Some(mid.clone()),
+                                                label: fmt_label,
+                                            }),
+                                        })
+                                        .await;
+                                    tile.push_frame(first_frame);
+                                    owned.video_tiles.insert(
+                                        mid,
+                                        (ssrc, is_ss, tile, now_v, sw_fallback),
+                                    );
+                                }
+                                Err(err_msg) => {
+                                    slot_book.record_failure(&mid, now_v);
+                                    error!(
+                                        %mid,
+                                        sw_fallback,
+                                        error = %err_msg,
+                                        "Failed to start WebRTC video decoder tile (cooling down 5 s)"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 _ = audio_reap_tick.tick() => {
                     let now = std::time::Instant::now();
                     let expired_audio: Vec<String> = owned
@@ -255,25 +378,29 @@ pub(super) fn handle_webrtc_media_ready(
                 }
                 Ok(()) = spk_dev_rx.changed() => {
                     cur_spk_dev = spk_dev_rx.borrow().clone();
+                    spk_gen = spk_gen.wrapping_add(1);
+                    starting_audio_mids.clear();
                     let old_players = std::mem::take(&mut owned.audio_players);
                     let old_primary = owned.primary_audio_player.take();
                     aec_probe_mid = None;
                     let dev_clone = cur_spk_dev.clone();
                     let muted_c = Arc::clone(&speaker_muted_flag);
                     let aec_c = aec_clock_rx.clone();
-                    owned.primary_audio_player = tokio::task::spawn_blocking(move || {
+                    let next_spk_gen = spk_gen;
+                    start_tasks.spawn_blocking(move || {
                         drop(old_players);
                         drop(old_primary);
-                        WebRtcAudioPlayer::start_with_mute_and_aec(
+                        let player = WebRtcAudioPlayer::start_with_mute_and_aec(
                             dev_clone.as_deref(),
                             muted_c,
                             Some(&aec_c),
                         )
-                        .ok()
-                    })
-                    .await
-                    .ok()
-                    .flatten();
+                        .ok();
+                        RxStartOutcome::SpeakerPrimary {
+                            spk_gen: next_spk_gen,
+                            player,
+                        }
+                    });
                 }
                 res = bridge.inbound_rx.recv() => {
                     let sample = match res {
@@ -289,6 +416,7 @@ pub(super) fn handle_webrtc_media_ready(
                             WebRtcMediaKind::Audio | WebRtcMediaKind::ScreenAudio,
                             WebRtcInboundPayload::Ended,
                         ) => {
+                            starting_audio_mids.remove(&sample.mid);
                             if let Some((p, _)) = owned.audio_players.remove(&sample.mid) {
                                 drop_blocking(p);
                             }
@@ -309,7 +437,7 @@ pub(super) fn handle_webrtc_media_ready(
                             if let Some((p, last_rx)) = owned.audio_players.get_mut(&sample.mid) {
                                 *last_rx = now;
                                 p.push_opus(data);
-                            } else {
+                            } else if !starting_audio_mids.contains(&sample.mid) {
                                 if owned.audio_players.len() >= MAX_AUDIO_PLAYERS
                                     && let Some(oldest_mid) = owned
                                         .audio_players
@@ -333,8 +461,11 @@ pub(super) fn handle_webrtc_media_ready(
                                     let dev_c = cur_spk_dev.clone();
                                     let muted_c = Arc::clone(&speaker_muted_flag);
                                     let aec_c = aec_clock_rx.clone();
-                                    let built = tokio::task::spawn_blocking(move || {
-                                        if use_aec {
+                                    let mid_c = sample.mid.clone();
+                                    let cur_spk_gen = spk_gen;
+                                    starting_audio_mids.insert(sample.mid);
+                                    start_tasks.spawn_blocking(move || {
+                                        let player = if use_aec {
                                             WebRtcAudioPlayer::start_with_mute_and_aec(
                                                 dev_c.as_deref(),
                                                 muted_c,
@@ -347,18 +478,15 @@ pub(super) fn handle_webrtc_media_ready(
                                                 muted_c,
                                             )
                                             .ok()
+                                        };
+                                        RxStartOutcome::Audio {
+                                            mid: mid_c,
+                                            spk_gen: cur_spk_gen,
+                                            use_aec,
+                                            first_opus: data,
+                                            player,
                                         }
-                                    })
-                                    .await
-                                    .ok()
-                                    .flatten();
-                                    if let Some(p) = built {
-                                        p.push_opus(data);
-                                        if use_aec {
-                                            aec_probe_mid = Some(sample.mid.clone());
-                                        }
-                                        owned.audio_players.insert(sample.mid, (p, now));
-                                    }
+                                    });
                                 }
                             }
                         }
@@ -366,6 +494,7 @@ pub(super) fn handle_webrtc_media_ready(
                             WebRtcMediaKind::Video | WebRtcMediaKind::ScreenVideo,
                             WebRtcInboundPayload::Ended,
                         ) => {
+                            starting_video_mids.remove(&sample.mid);
                             let active_ssrc = owned
                                 .video_tiles
                                 .remove(&sample.mid)
@@ -436,9 +565,16 @@ pub(super) fn handle_webrtc_media_ready(
                             WebRtcInboundPayload::Media { codec, data, .. },
                         ) => {
                             let now_v = std::time::Instant::now();
+                            if starting_video_mids.contains(&sample.mid) {
+                                // Decoder pipeline for this `mid` is already initializing on a
+                                // blocking thread; drop only this track's frames without stalling
+                                // call audio or other active video tracks.
+                                continue;
+                            }
                             // Runtime HW->SW decoder fallback: if a hardware decoder posted a bus
                             // error mid-stream (e.g., unsupported VA-API profile/resolution),
-                            // transparently swap the tile once to a software decoder.
+                            // transparently swap the tile once to a software decoder without
+                            // head-of-line blocking `rx_task`.
                             let need_sw_fallback = owned
                                 .video_tiles
                                 .get(&sample.mid)
@@ -456,130 +592,80 @@ pub(super) fn handle_webrtc_media_ready(
                                     codec = %codec,
                                     "Hardware video decoder reported runtime error — falling back to software decoder"
                                 );
+                                let mid_c = sample.mid.clone();
+                                let lbl_c = sample.label.clone();
                                 let codec_c = codec.clone();
-                                let sw_res = tokio::task::spawn_blocking(move || {
+                                starting_video_mids.insert(sample.mid);
+                                start_tasks.spawn_blocking(move || {
                                     drop(bad_tile);
-                                    WebRtcVideoDecoderTile::start_software_only(&codec_c, is_ss)
-                                })
-                                .await;
-                                if let Ok(Ok(sw_tile)) = sw_res {
-                                    let label = RemoteVideoSlotBook::format_label(
-                                        sample.label.as_deref(),
-                                        ssrc,
+                                    let res = WebRtcVideoDecoderTile::start_software_only(
+                                        &codec_c, is_ss,
+                                    )
+                                    .map_err(|e| e.to_string());
+                                    RxStartOutcome::Video {
+                                        mid: mid_c,
+                                        label: lbl_c,
                                         is_ss,
-                                    );
-                                    let _ = tx_gal
-                                        .send(UiMsg::MediaScoped {
-                                            session_gen: rx_session_gen,
-                                            webrtc_gen: rx_webrtc_gen,
-                                            msg: Box::new(UiMsg::GalleryStreamLabeledAdded {
-                                                stream: RemoteVideoStream {
-                                                    ssrc,
-                                                    sink: sw_tile.sink_element().clone(),
-                                                },
-                                                mid: Some(sample.mid.clone()),
-                                                label,
-                                            }),
-                                        })
-                                        .await;
-                                    owned.video_tiles.insert(
-                                        sample.mid.clone(),
-                                        (ssrc, is_ss, sw_tile, now_v, true),
-                                    );
-                                } else {
-                                    slot_book.record_failure(&sample.mid, now_v);
-                                }
-                            }
-                            if !owned.video_tiles.contains_key(&sample.mid) {
-                                if slot_book.in_failure_cooldown(&sample.mid, now_v) {
-                                    continue;
-                                }
-                                if owned.video_tiles.len() >= MAX_VIDEO_DECODER_TILES {
-                                    if let Some(mid_ev) =
-                                        RemoteVideoSlotBook::choose_eviction_candidate(
-                                            owned
-                                                .video_tiles
-                                                .iter()
-                                                .map(|(m, (_, is_ss, _, t, _))| (m, *is_ss, *t)),
-                                            now_v,
-                                        )
-                                    {
-                                        if let Some((_, _, ev_tile, _, _)) =
-                                            owned.video_tiles.remove(&mid_ev)
-                                        {
-                                            drop_tile_blocking(ev_tile);
-                                        }
-                                    } else {
-                                        // All 16 decoder slots are actively receiving frames;
-                                        // drop overflow frames instead of thrashing GStreamer
-                                        // pipelines & GTK stage rebuilds.
-                                        continue;
+                                        sw_fallback: true,
+                                        existing_ssrc: Some(ssrc),
+                                        first_frame: data,
+                                        result: res,
                                     }
-                                }
-                                let is_ss = kind == WebRtcMediaKind::ScreenVideo
-                                    || sample.mid == "screenshare"
-                                    || sample
-                                        .label
-                                        .as_deref()
-                                        .is_some_and(|l| crate::state::is_screen_share_tile(0, l));
-                                let codec_c = codec.clone();
-                                let start_res = tokio::task::spawn_blocking(move || {
-                                    WebRtcVideoDecoderTile::start_with_mode(&codec_c, is_ss)
-                                })
-                                .await;
-                                match start_res {
-                                    Ok(Ok(tile)) => {
-                                        slot_book.clear_failure(&sample.mid);
-                                        let ssrc = slot_book.get_or_allocate(&sample.mid, is_ss);
-                                        let label = RemoteVideoSlotBook::format_label(
-                                            sample.label.as_deref(),
-                                            ssrc,
-                                            is_ss,
-                                        );
-                                        let _ = tx_gal
-                                            .send(UiMsg::MediaScoped {
-                                                session_gen: rx_session_gen,
-                                                webrtc_gen: rx_webrtc_gen,
-                                                msg: Box::new(UiMsg::GalleryStreamLabeledAdded {
-                                                    stream: RemoteVideoStream {
-                                                        ssrc,
-                                                        sink: tile.sink_element().clone(),
-                                                    },
-                                                    mid: Some(sample.mid.clone()),
-                                                    label,
-                                                }),
-                                            })
-                                            .await;
-                                        owned.video_tiles.insert(
-                                            sample.mid.clone(),
-                                            (ssrc, is_ss, tile, now_v, false),
-                                        );
-                                    }
-                                    Ok(Err(e)) => {
-                                        slot_book.record_failure(&sample.mid, now_v);
-                                        error!(
-                                            mid = %sample.mid,
-                                            codec = %codec,
-                                            error = %e,
-                                            "Failed to start WebRTC video decoder tile (cooling down 5 s)"
-                                        );
-                                    }
-                                    Err(e) => {
-                                        slot_book.record_failure(&sample.mid, now_v);
-                                        error!(
-                                            mid = %sample.mid,
-                                            error = %e,
-                                            "WebRTC video decoder startup task panicked"
-                                        );
-                                    }
-                                }
+                                });
+                                continue;
                             }
                             if let Some((_, _, tile, last_rx, _)) =
                                 owned.video_tiles.get_mut(&sample.mid)
                             {
                                 *last_rx = now_v;
                                 tile.push_frame(data);
+                                continue;
                             }
+                            if slot_book.in_failure_cooldown(&sample.mid, now_v) {
+                                continue;
+                            }
+                            if owned.video_tiles.len() + starting_video_mids.len()
+                                >= MAX_VIDEO_DECODER_TILES
+                            {
+                                if let Some(mid_ev) = RemoteVideoSlotBook::choose_eviction_candidate(
+                                    owned
+                                        .video_tiles
+                                        .iter()
+                                        .map(|(m, (_, is_ss, _, t, _))| (m, *is_ss, *t)),
+                                    now_v,
+                                ) {
+                                    if let Some((_, _, ev_tile, _, _)) =
+                                        owned.video_tiles.remove(&mid_ev)
+                                    {
+                                        drop_tile_blocking(ev_tile);
+                                    }
+                                } else {
+                                    continue;
+                                }
+                            }
+                            let is_ss = kind == WebRtcMediaKind::ScreenVideo
+                                || sample.mid == "screenshare"
+                                || sample
+                                    .label
+                                    .as_deref()
+                                    .is_some_and(|l| crate::state::is_screen_share_tile(0, l));
+                            let mid_c = sample.mid.clone();
+                            let lbl_c = sample.label.clone();
+                            let codec_c = codec.clone();
+                            starting_video_mids.insert(sample.mid);
+                            start_tasks.spawn_blocking(move || {
+                                let res = WebRtcVideoDecoderTile::start_with_mode(&codec_c, is_ss)
+                                    .map_err(|e| e.to_string());
+                                RxStartOutcome::Video {
+                                    mid: mid_c,
+                                    label: lbl_c,
+                                    is_ss,
+                                    sw_fallback: false,
+                                    existing_ssrc: None,
+                                    first_frame: data,
+                                    result: res,
+                                }
+                            });
                         }
                     }
                 }

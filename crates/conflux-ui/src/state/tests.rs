@@ -38,6 +38,7 @@ fn dropping_unhandled_vbss_media_ready_aborts_vsr_task() {
         let msg = UiMsg::SessionScoped {
             session_gen: 1,
             msg: Box::new(UiMsg::VbssMediaReady {
+                vbss_gen: 0,
                 role: AppSharingRole::Sharer,
                 local_rx_port: 50000,
                 remote_tx_port: 50002,

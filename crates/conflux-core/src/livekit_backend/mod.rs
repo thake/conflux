@@ -224,6 +224,10 @@ impl MeetingBackend for LiveKitBackend {
             LiveKitSession::connect_with_mode(&parsed.ws_base_url, &token, bind_addr, sub_mode)
                 .await?,
         );
+        // Subscribe IMMEDIATELY before awaiting `update_name` so early ParticipantUpdated /
+        // ParticipantLeft / Disconnected events are never lost (`AGENTS.md` subscription ordering).
+        let mut lk_rx = session.client.subscribe();
+        let mut lk_data_rx = session.subscribe_data();
 
         if session.join_info.can_update_own_metadata
             && !display_name.trim().is_empty()
@@ -255,8 +259,6 @@ impl MeetingBackend for LiveKitBackend {
             parsed.room_name.unwrap_or_else(|| parsed.host.clone())
         };
 
-        let mut lk_rx = session.client.subscribe();
-        let mut lk_data_rx = session.subscribe_data();
         let tx = self.events_tx.clone();
         let roster_bg = Arc::clone(&self.participants);
         let sid_to_ident_bg = Arc::clone(&self.sid_to_identity);
@@ -676,6 +678,7 @@ impl MeetingBackend for LiveKitBackend {
         self.media_active.store(true, Ordering::Relaxed);
         struct StandaloneLiveKitHooks {
             media_active: Arc<AtomicBool>,
+            session_slot: Arc<Mutex<Option<Arc<LiveKitSession>>>>,
         }
         #[async_trait]
         impl crate::livekit_session::bridge::LiveKitBridgeHooks for StandaloneLiveKitHooks {
@@ -688,6 +691,7 @@ impl MeetingBackend for LiveKitBackend {
             }
             async fn on_bridge_closed(&self) {
                 self.media_active.store(false, Ordering::Relaxed);
+                *self.session_slot.lock().await = None;
             }
         }
 
@@ -698,6 +702,7 @@ impl MeetingBackend for LiveKitBackend {
                 events_tx: self.events_tx.clone(),
                 hooks: StandaloneLiveKitHooks {
                     media_active: Arc::clone(&self.media_active),
+                    session_slot: Arc::clone(&self.session),
                 },
             },
         )

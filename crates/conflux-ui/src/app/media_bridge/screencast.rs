@@ -57,16 +57,22 @@ pub(super) fn handle_screencast_ready(
     let video_picture = ctx.meeting.video_picture.clone();
     let webrtc_start_gen_for_loop = Arc::clone(&ctx.webrtc_start_gen);
 
+    ctx.screencast_request_in_flight.set(false);
     if stack.visible_child_name().as_deref() != Some("meeting") || !ctx.can_screenshare.get() {
-        drop(sc);
+        rt_for_media.spawn_blocking(move || drop(sc));
         return;
     }
     let sc_gen = ctx
         .screencast_gen
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         + 1;
+    let portal_gen = ctx
+        .portal_session_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
     // Watch xdg-desktop-portal `Session.Closed` (e.g., GNOME top-bar orange "Stop" button),
-    // which can halt PipeWire frames without emitting a GStreamer EOS.
+    // scoped by `portal_session_gen` so mid-share codec switches (which only bump
+    // `screencast_gen`) never orphan portal stop detection.
     if let Some(portal_closed_rx) = sc.take_closed_receiver() {
         let end_tx = tx_for_media.clone();
         let end_gen = session_gen_for_loop.load(std::sync::atomic::Ordering::SeqCst);
@@ -75,7 +81,7 @@ pub(super) fn handle_screencast_ready(
                 let _ = end_tx
                     .send(UiMsg::SessionScoped {
                         session_gen: end_gen,
-                        msg: Box::new(UiMsg::ScreenCastEndedExternally(sc_gen)),
+                        msg: Box::new(UiMsg::PortalScreenCastClosed(portal_gen)),
                     })
                     .await;
             }
@@ -125,6 +131,7 @@ pub(super) fn handle_screencast_ready(
                     });
                 });
                 let mut m = media.borrow_mut();
+                m.stop_screenshare_pipelines_async(&rt_for_media);
                 let screen_quality = m.webrtc_screen_quality.clone().unwrap_or_else(|| {
                     Arc::new(conflux_media::AdaptiveVideoQuality::new(
                         conflux_media::AdaptiveBitrateConfig::webrtc_screenshare(),
@@ -233,6 +240,7 @@ pub(super) fn handle_screencast_ready(
                     m.rdp_resolution = None;
                     m.screen_zoom = 1.0;
                 }
+                m.stop_screenshare_pipelines_async(&rt_for_media);
                 m.screen_capture = Some(cap);
                 m.screencast = Some(sc);
                 m.start_screen_audio();

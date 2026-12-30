@@ -504,6 +504,8 @@ impl MultiStreamVideoReceiver {
             } else {
                 gst::ElementFactory::make("gtk4paintablesink")
                     .name(format!("gtk4-gallery-sink-{ssrc}"))
+                    .property("sync", false)
+                    .property("enable-last-sample", false)
                     .build()
             };
             let Ok(sink) = sink_res else {

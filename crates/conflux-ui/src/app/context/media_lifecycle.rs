@@ -10,12 +10,20 @@ impl AppContext {
         let (popout_to_close, pw_to_hide, should_restore_main, was_auto_fs) = {
             self.webrtc_start_gen.fetch_add(1, Ordering::SeqCst);
             self.screencast_gen.fetch_add(1, Ordering::SeqCst);
+            self.portal_session_gen.fetch_add(1, Ordering::SeqCst);
+            self.vbss_gen.fetch_add(1, Ordering::SeqCst);
+            self.screencast_request_in_flight.set(false);
             if let Ok(mut g) = self.webrtc_start_task.lock()
                 && let Some(h) = g.take()
             {
                 h.abort();
             }
             if let Ok(mut g) = self.av_neg_task.lock()
+                && let Some(h) = g.take()
+            {
+                h.abort();
+            }
+            if let Ok(mut g) = self.av_act_task.lock()
                 && let Some(h) = g.take()
             {
                 h.abort();
@@ -42,6 +50,7 @@ impl AppContext {
             }
             let mut m = self.media.borrow_mut();
             m.share_placement_gen = m.share_placement_gen.wrapping_add(1);
+            m.auto_unfullscreen_placement_gen = None;
             m.release_call_inhibit(&self.app);
             m.audio = None;
             m.mic_monitor = None;
@@ -97,6 +106,7 @@ impl AppContext {
             m.webrtc_keyframe_flag = None;
             m.webrtc_screen_keyframe_flag = None;
             m.webrtc_quality = None;
+            m.webrtc_screen_quality = None;
             m.webrtc_sfu_subscribed_mask = None;
             m.webrtc_e2ee = None;
             m.srtp_video_quality = None;
@@ -123,7 +133,7 @@ impl AppContext {
             if let Some(h) = m.rdp_task.take() {
                 h.abort();
             }
-            super::super::vbss::clear_vbss_state(&mut m, &self.rt);
+            super::super::vbss::clear_vbss_state(&mut m, &self.rt, &self.vbss_gen);
             (
                 m.popout_window.take(),
                 m.presenter_window.clone(),
@@ -236,7 +246,9 @@ impl AppContext {
         ) = {
             let mut m = self.media.borrow_mut();
             self.screencast_gen.fetch_add(1, Ordering::SeqCst);
+            self.portal_session_gen.fetch_add(1, Ordering::SeqCst);
             m.share_placement_gen = m.share_placement_gen.wrapping_add(1);
+            m.auto_unfullscreen_placement_gen = None;
             let active = m.screencast.is_some()
                 || m.screen_capture.is_some()
                 || m.vbss_video_tx.is_some()
@@ -255,7 +267,7 @@ impl AppContext {
                 {
                     h.abort();
                 }
-                crate::app::vbss::clear_vbss_state(&mut m, &self.rt);
+                crate::app::vbss::clear_vbss_state(&mut m, &self.rt, &self.vbss_gen);
                 let was_webrtc = m.webrtc_cmd_tx.is_some();
                 if was_webrtc && let Some(ref cmd_tx) = m.webrtc_cmd_tx {
                     let _ =
@@ -445,6 +457,10 @@ impl AppContext {
                                         return;
                                     }
                                     if let Some(w) = win_unfs.upgrade() {
+                                        if let Some(m) = media_unfs.upgrade() {
+                                            m.borrow_mut().auto_unfullscreen_placement_gen =
+                                                Some(placement_gen);
+                                        }
                                         w.unfullscreen();
                                         let win_max = w.downgrade();
                                         let media_max = media_unfs.clone();

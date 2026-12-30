@@ -139,7 +139,8 @@ fn extract_embedded_url(handler_url: &str) -> Result<String> {
         }
     }
     Err(SfbError::InvalidMeetingUrl(format!(
-        "protocol handler URL does not contain a 'url=' query parameter: {handler_url}"
+        "protocol handler URL does not contain a 'url=' query parameter: {}",
+        conflux_common::redact_url_secrets(handler_url)
     )))
 }
 

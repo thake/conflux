@@ -50,6 +50,7 @@ pub(crate) enum UiMsg {
     },
     ScreenCastReady(Result<ScreenCastSession, String>),
     ScreenCastEndedExternally(u64),
+    PortalScreenCastClosed(u64),
     ScreenShareCodecRestarted {
         screencast_gen: u64,
         result: Result<WebRtcVideoSender, String>,
@@ -86,6 +87,7 @@ pub(crate) enum UiMsg {
         pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     },
     VbssMediaReady {
+        vbss_gen: u64,
         role: AppSharingRole,
         local_rx_port: u16,
         remote_tx_port: u16,
@@ -245,6 +247,9 @@ pub(crate) struct MediaState {
     /// Monotonic generation cancelling stale 2nd-monitor maximize/unfullscreen callbacks whenever
     /// sharing restarts, stops, enters minimal mode, or the user toggles fullscreen manually.
     pub(crate) share_placement_gen: u64,
+    /// Placement generation expecting a programmatic `unfullscreen()` transition on the 2nd
+    /// monitor so `fullscreen_check` toggling off does not self-cancel the follow-up `maximize()`.
+    pub(crate) auto_unfullscreen_placement_gen: Option<u64>,
     pub(crate) active_speaker_name: Option<String>,
     /// Most-recently-active speakers (MRU front, bounded) so Minimal Presenter Mode keeps recent
     /// speakers visible even between speech bursts.
@@ -458,6 +463,7 @@ impl MediaState {
             first_unread_chat_row: None,
             auto_fullscreened_for_share: false,
             share_placement_gen: 0,
+            auto_unfullscreen_placement_gen: None,
             active_speaker_name: None,
             recent_speakers: std::collections::VecDeque::new(),
             main_window_hidden_for_share: false,
@@ -667,7 +673,6 @@ impl MediaState {
         let screen_cap = self.screen_capture.take();
         let vbss_tx = self.vbss_video_tx.take();
         let screencast = self.screencast.take();
-        self.webrtc_screen_quality = None;
         let had_any = webrtc_tx.is_some()
             || screen_cap.is_some()
             || vbss_tx.is_some()

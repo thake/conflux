@@ -309,11 +309,15 @@ pub fn build_ui(
         slot_labels: Arc::new(Mutex::new(HashMap::new())),
         vsr_task: Arc::new(Mutex::new(None)),
         av_neg_task: Arc::new(std::sync::Mutex::new(None)),
+        av_act_task: Arc::new(std::sync::Mutex::new(None)),
         as_init_task: Arc::new(std::sync::Mutex::new(None)),
         pending_leave_task: Arc::new(std::sync::Mutex::new(None)),
         webrtc_start_task: Arc::new(std::sync::Mutex::new(None)),
         webrtc_start_gen: Arc::new(AtomicU64::new(0)),
         screencast_gen: Arc::new(AtomicU64::new(0)),
+        portal_session_gen: Arc::new(AtomicU64::new(0)),
+        vbss_gen: Arc::new(AtomicU64::new(0)),
+        screencast_request_in_flight: Rc::new(Cell::new(false)),
         session_gen: Arc::new(AtomicU64::new(0)),
         breakout_gen: Arc::new(AtomicU64::new(0)),
         session_sm: RefCell::new(SessionMachine::new()),
@@ -413,6 +417,28 @@ pub fn build_ui(
                     }
                 };
                 if drop_stale {
+                    // Close any stale WebRTC bridge and offload stale media/GStreamer resource
+                    // drops to a blocking thread so `set_state(Null)` never runs on the GTK4 main loop.
+                    ctx.rt.spawn_blocking(move || {
+                        let mut cur = msg;
+                        loop {
+                            match cur {
+                                UiMsg::SessionScoped { msg: inner, .. }
+                                | UiMsg::MediaScoped { msg: inner, .. }
+                                | UiMsg::BreakoutScoped { msg: inner, .. } => cur = *inner,
+                                UiMsg::WebRtcMediaReady { bridge, .. } => {
+                                    let _ = bridge
+                                        .cmd_tx
+                                        .try_send(conflux_core::WebRtcMediaCommand::Close);
+                                    break;
+                                }
+                                other => {
+                                    drop(other);
+                                    break;
+                                }
+                            }
+                        }
+                    });
                     continue;
                 }
                 match msg {
@@ -545,6 +571,13 @@ pub fn build_ui(
                     UiMsg::ScreenCastEndedExternally(sc_gen) => {
                         if ctx.stack.visible_child_name().as_deref() == Some("meeting")
                             && sc_gen == ctx.screencast_gen.load(Ordering::SeqCst)
+                        {
+                            let _ = ctx.stop_local_screen_share();
+                        }
+                    }
+                    UiMsg::PortalScreenCastClosed(portal_gen) => {
+                        if ctx.stack.visible_child_name().as_deref() == Some("meeting")
+                            && portal_gen == ctx.portal_session_gen.load(Ordering::SeqCst)
                         {
                             let _ = ctx.stop_local_screen_share();
                         }

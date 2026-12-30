@@ -205,31 +205,50 @@ pub fn load_background_video_thumbnail_rgba(
         }
     });
 
+    let _guard = crate::pipeline::PipelineStartGuard::new_null_on_drop(&pipeline);
     pipeline
         .set_state(gst::State::Paused)
         .map_err(|e| format!("Cannot decode video: {e}"))?;
     let sample = sink
         .try_pull_preroll(gst::ClockTime::from_seconds(5))
-        .ok_or_else(|| {
-            let _ = pipeline.set_state(gst::State::Null);
-            "No decodable video stream found in file".to_string()
-        })?;
-    let caps_s = sample
+        .ok_or_else(|| "No decodable video stream found in file".to_string())?;
+    let caps = sample
         .caps()
-        .and_then(|c| c.structure(0))
         .ok_or_else(|| "Missing decoded video caps".to_string())?;
-    let orig_w = caps_s.get::<i32>("width").unwrap_or(0).max(1) as u32;
-    let orig_h = caps_s.get::<i32>("height").unwrap_or(0).max(1) as u32;
+    let vinfo = gstreamer_video::VideoInfo::from_caps(caps)
+        .map_err(|_| "Invalid decoded video caps".to_string())?;
+    let orig_w = vinfo.width().max(1);
+    let orig_h = vinfo.height().max(1);
     let buf = sample
         .buffer()
         .ok_or_else(|| "Missing decoded video buffer".to_string())?;
-    let map = buf
-        .map_readable()
+    use gstreamer_video::VideoFrameExt;
+    let vframe = gstreamer_video::VideoFrameRef::from_buffer_ref_readable(buf, &vinfo)
         .map_err(|_| "Cannot map decoded video frame".to_string())?;
-    let img = image::RgbaImage::from_raw(orig_w, orig_h, map.as_slice().to_vec())
+    let stride = vframe.plane_stride()[0];
+    if stride <= 0 {
+        return Err("Invalid decoded video row stride".to_string());
+    }
+    let stride = stride as usize;
+    let row_bytes = (orig_w as usize) * 4;
+    let plane = vframe
+        .plane_data(0)
+        .map_err(|_| "Missing decoded video RGBA plane".to_string())?;
+    let mut tight = Vec::with_capacity(row_bytes * (orig_h as usize));
+    for y in 0..(orig_h as usize) {
+        let start = y * stride;
+        let end = start + row_bytes;
+        if end > plane.len() {
+            return Err("Truncated decoded video frame".to_string());
+        }
+        tight.extend_from_slice(&plane[start..end]);
+    }
+    drop(vframe);
+    drop(sample);
+    drop(_guard);
+
+    let img = image::RgbaImage::from_raw(orig_w, orig_h, tight)
         .ok_or_else(|| "Invalid decoded video frame dimensions".to_string())?;
-    drop(map);
-    let _ = pipeline.set_state(gst::State::Null);
 
     let dyn_img = image::DynamicImage::ImageRgba8(img);
     let resized = dyn_img.resize_to_fill(

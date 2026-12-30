@@ -636,7 +636,7 @@ impl TurnAllocation {
                 }
             }));
 
-            loop {
+            'relay: loop {
                 tokio::select! {
                     biased;
                     _ = shutdown_rx.changed() => {
@@ -649,10 +649,14 @@ impl TurnAllocation {
                                 let _ = writer.shutdown().await;
                             })
                             .await;
-                            break;
+                            break 'relay;
                         }
                     }
-                    Some((new_realm, new_nonce)) = stale_nonce_rx.recv() => {
+                    maybe_nonce = stale_nonce_rx.recv() => {
+                        let Some((new_realm, new_nonce)) = maybe_nonce else {
+                            // Stream reader hit TCP/TLS EOF — exit promptly instead of waiting 300 s.
+                            break 'relay;
+                        };
                         if let Some(a) = auth.as_mut()
                             && new_nonce != a.nonce
                         {
@@ -662,14 +666,14 @@ impl TurnAllocation {
                             let r_txn = gen_txn_id(txn_seq);
                             let r_msg = build_refresh_request(&r_txn, lifetime, Some(a));
                             if writer.write_all(&r_msg).await.is_err() {
-                                break;
+                                break 'relay;
                             }
                             for &(p_addr, _) in permitted_ips.values() {
                                 txn_seq += 1;
                                 let p_txn = gen_txn_id(txn_seq);
                                 let p_msg = build_create_permission_request(&p_txn, p_addr, Some(a));
                                 if writer.write_all(&p_msg).await.is_err() {
-                                    break;
+                                    break 'relay;
                                 }
                             }
                         }
@@ -680,7 +684,7 @@ impl TurnAllocation {
                         let txn = gen_txn_id(txn_seq);
                         let msg = build_refresh_request(&txn, lifetime, auth.as_ref());
                         if writer.write_all(&msg).await.is_err() {
-                            break;
+                            break 'relay;
                         }
                     }
                     maybe_out = out_rx.recv() => {

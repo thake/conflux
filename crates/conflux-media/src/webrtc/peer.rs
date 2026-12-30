@@ -168,9 +168,11 @@ impl WebRtcPeer {
         let local_ip = discover_local_ip(cfg.bind_addr);
         let local_addr = SocketAddr::new(local_ip, raw_local.port());
 
-        let bwe_enabled = cfg.enable_bwe
-            && (cfg.video || cfg.screen_video)
-            && cfg.direction != WebRtcDirection::RecvOnly;
+        let sends_video = (cfg.video && cfg.direction != WebRtcDirection::RecvOnly)
+            || (cfg.screen_video
+                && cfg.screen_video_direction.unwrap_or(cfg.direction)
+                    != WebRtcDirection::RecvOnly);
+        let bwe_enabled = cfg.enable_bwe && sends_video;
         let quality = cfg.quality.unwrap_or_else(|| {
             Arc::new(AdaptiveVideoQuality::new(
                 AdaptiveBitrateConfig::webrtc_camera(),

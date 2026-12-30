@@ -19,7 +19,10 @@ pub(super) fn handle_audio_video_negotiated(ctx: &Rc<AppContext>, sdp_answer: St
     let slot_labels_for_av = Arc::clone(&ctx.slot_labels);
     let vsr_slot = Arc::clone(&ctx.vsr_task);
     let srtp_gen = ctx.session_gen.load(std::sync::atomic::Ordering::SeqCst);
-    ctx.rt.spawn(async move {
+    let media_gen = ctx
+        .webrtc_start_gen
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let act_handle = ctx.rt.spawn(async move {
         let mut guard = nice_slot.lock().await;
         if let Some(nice) = guard.as_mut()
             && let Some(res) = activate_av_bridges(
@@ -37,8 +40,9 @@ pub(super) fn handle_audio_video_negotiated(ctx: &Rc<AppContext>, sdp_answer: St
             }
             if let Some(a) = res.audio {
                 let _ = tx
-                    .send(UiMsg::SessionScoped {
+                    .send(UiMsg::MediaScoped {
                         session_gen: srtp_gen,
+                        webrtc_gen: media_gen,
                         msg: Box::new(UiMsg::SrtpAudioReady {
                             local_rx_port: a.local_rx_port,
                             remote_tx_port: a.remote_tx_port,
@@ -50,8 +54,9 @@ pub(super) fn handle_audio_video_negotiated(ctx: &Rc<AppContext>, sdp_answer: St
             }
             if let Some(v) = res.video {
                 let _ = tx
-                    .send(UiMsg::SessionScoped {
+                    .send(UiMsg::MediaScoped {
                         session_gen: srtp_gen,
+                        webrtc_gen: media_gen,
                         msg: Box::new(UiMsg::SrtpVideoReady {
                             local_rx_port: v.local_rx_port,
                             remote_tx_port: v.remote_tx_port,
@@ -65,6 +70,11 @@ pub(super) fn handle_audio_video_negotiated(ctx: &Rc<AppContext>, sdp_answer: St
             }
         }
     });
+    if let Ok(mut g) = ctx.av_act_task.lock()
+        && let Some(prev) = g.replace(act_handle)
+    {
+        prev.abort();
+    }
 }
 
 pub(super) fn handle_application_sharing_negotiated(ctx: &Rc<AppContext>, sdp_answer: String) {

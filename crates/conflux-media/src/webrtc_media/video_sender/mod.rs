@@ -339,8 +339,7 @@ impl WebRtcVideoSender {
         }
 
         let sent_frames = Arc::new(AtomicU64::new(0));
-        let start_guard_flag_slot: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>> =
-            Arc::new(std::sync::Mutex::new(None));
+        let start_complete_flag = start_guard.startup_complete_flag();
         let keyframe_flag: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>> =
             Arc::new(std::sync::Mutex::new(None));
         let quality: Arc<std::sync::Mutex<Option<Arc<AdaptiveVideoQuality>>>> =
@@ -639,7 +638,7 @@ impl WebRtcVideoSender {
                 Arc::clone(&keyframe_cb),
                 Arc::clone(&last_pli_kf),
             );
-            let start_flag_cb = Arc::clone(&start_guard_flag_slot);
+            let start_flag_cb = start_complete_flag.clone();
             appsink.set_callbacks(
                 gst_app::AppSinkCallbacks::builder()
                     .new_sample(move |sink| {
@@ -657,12 +656,12 @@ impl WebRtcVideoSender {
                             );
                         }
                         let n = sent_cb.fetch_add(1, Ordering::Relaxed) + 1;
+                        if let Some(ref f) = start_flag_cb
+                            && !f.load(Ordering::Relaxed)
+                        {
+                            f.store(true, Ordering::Release);
+                        }
                         if n == 1 {
-                            if let Ok(guard) = start_flag_cb.try_lock()
-                                && let Some(ref f) = *guard
-                            {
-                                f.store(true, Ordering::Release);
-                            }
                             tracing::info!(
                                 encoder = %enc_cb.display_label(),
                                 bytes = bytes.len(),
@@ -783,14 +782,7 @@ impl WebRtcVideoSender {
         }
 
         if is_pipewire_screen {
-            if let Some(flag) = start_guard.disarm_deferred() {
-                if sent_frames.load(Ordering::Acquire) > 0 {
-                    flag.store(true, Ordering::Release);
-                }
-                if let Ok(mut g) = start_guard_flag_slot.lock() {
-                    *g = Some(flag);
-                }
-            }
+            let _ = start_guard.disarm_deferred();
         } else {
             start_guard.disarm();
         }
