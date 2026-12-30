@@ -1,6 +1,7 @@
 #![allow(unused_imports)]
 use super::context::{
-    AppContext, can_commit_breakout_transition, cleanup_failed_join_forwarder, format_shortcut_hint,
+    AppContext, can_commit_breakout_transition, cleanup_failed_join_forwarder,
+    format_shortcut_hint, repark_or_leave, validate_breakout_join_url,
 };
 use crate::chat::{
     MAX_CHAT_ROWS, append_chat_row_capped, make_chat_bubble, make_participant_row,
@@ -278,19 +279,43 @@ pub(crate) fn handle_switch_to_breakout_room(
     ) {
         return;
     }
-    // Abort any previous breakout event forwarder
-    if let Some(prev_task) = br_task_slot.lock().await.take() {
-        prev_task.abort();
-    }
-    // Park the main room backend (or leave a previous breakout if hopping rooms)
+    // Abort any previous breakout event forwarder only if this transition is still current
     {
+        let mut br_g = br_task_slot.lock().await;
+        if !can_commit_breakout_transition(
+            &br_gen_ref,
+            expected_br_gen,
+            &br_op_gen_ref,
+            my_br_op_gen,
+        ) {
+            return;
+        }
+        if let Some(prev_task) = br_g.take() {
+            prev_task.abort();
+        }
+    }
+    // Park the main room backend (or take a previous breakout to leave outside locks)
+    let prev_br_to_leave = {
         let mut parked = parked_slot.lock().await;
-        let current = active_slot.lock().await.take();
+        let mut active_g = active_slot.lock().await;
+        if !can_commit_breakout_transition(
+            &br_gen_ref,
+            expected_br_gen,
+            &br_op_gen_ref,
+            my_br_op_gen,
+        ) {
+            return;
+        }
+        let current = active_g.take();
         if parked.is_none() {
             *parked = current;
-        } else if let Some(mut prev_br) = current {
-            let _ = prev_br.leave().await;
+            None
+        } else {
+            current
         }
+    };
+    if let Some(mut prev_br) = prev_br_to_leave {
+        let _ = prev_br.leave().await;
     }
     if !can_commit_breakout_transition(
         &br_gen_ref,
@@ -669,18 +694,6 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
         0,
         0,
     );
-    // Re-enable any breakout room "Join" buttons that were disabled on click
-    fn enable_all_buttons(w: &gtk4::Widget) {
-        if let Ok(b) = w.clone().downcast::<gtk4::Button>() {
-            b.set_sensitive(true);
-        }
-        let mut c = w.first_child();
-        while let Some(child) = c {
-            enable_all_buttons(&child);
-            c = child.next_sibling();
-        }
-    }
-    enable_all_buttons(breakouts_list_for_loop.upcast_ref());
     let active_slot = Arc::clone(&active_backend_for_loop);
     let parked_slot = Arc::clone(&parked_main_for_loop);
     let br_task_slot = Arc::clone(&breakout_task_for_loop);
@@ -702,26 +715,55 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
     ) {
         return;
     }
-    if let Some(h) = br_task_slot.lock().await.take() {
-        h.abort();
-    }
-    if let Some(mut br_backend) = active_slot.lock().await.take() {
-        let _ = br_backend.leave().await;
-    }
-    if let Some(mut main_backend) = parked_slot.lock().await.take() {
+    {
+        let mut br_g = br_task_slot.lock().await;
         if !can_commit_breakout_transition(
             &ret_gen_ref,
             expected_ret_gen,
             &ret_op_gen_ref,
             my_ret_op_gen,
         ) {
-            if ret_gen_ref.load(std::sync::atomic::Ordering::SeqCst)
-                == expected_ret_gen
-            {
-                *parked_slot.lock().await = Some(main_backend);
-            } else {
-                let _ = main_backend.leave().await;
-            }
+            return;
+        }
+        if let Some(h) = br_g.take() {
+            h.abort();
+        }
+    }
+    let br_to_leave = {
+        let mut active_g = active_slot.lock().await;
+        if !can_commit_breakout_transition(
+            &ret_gen_ref,
+            expected_ret_gen,
+            &ret_op_gen_ref,
+            my_ret_op_gen,
+        ) {
+            return;
+        }
+        active_g.take()
+    };
+    if let Some(mut br_backend) = br_to_leave {
+        let _ = br_backend.leave().await;
+    }
+    let parked_main = {
+        let mut parked_g = parked_slot.lock().await;
+        if !can_commit_breakout_transition(
+            &ret_gen_ref,
+            expected_ret_gen,
+            &ret_op_gen_ref,
+            my_ret_op_gen,
+        ) {
+            return;
+        }
+        parked_g.take()
+    };
+    if let Some(main_backend) = parked_main {
+        if !can_commit_breakout_transition(
+            &ret_gen_ref,
+            expected_ret_gen,
+            &ret_op_gen_ref,
+            my_ret_op_gen,
+        ) {
+            repark_or_leave(&parked_slot, &ret_gen_ref, expected_ret_gen, main_backend).await;
             return;
         }
         for p in main_backend.participants().await {
@@ -731,13 +773,7 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
                 &ret_op_gen_ref,
                 my_ret_op_gen,
             ) {
-                if ret_gen_ref.load(std::sync::atomic::Ordering::SeqCst)
-                    == expected_ret_gen
-                {
-                    *parked_slot.lock().await = Some(main_backend);
-                } else {
-                    let _ = main_backend.leave().await;
-                }
+                repark_or_leave(&parked_slot, &ret_gen_ref, expected_ret_gen, main_backend).await;
                 return;
             }
             let _ = tx_ret
@@ -759,13 +795,7 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
                 &ret_op_gen_ref,
                 my_ret_op_gen,
             ) {
-                if ret_gen_ref.load(std::sync::atomic::Ordering::SeqCst)
-                    == expected_ret_gen
-                {
-                    *parked_slot.lock().await = Some(main_backend);
-                } else {
-                    let _ = main_backend.leave().await;
-                }
+                repark_or_leave(&parked_slot, &ret_gen_ref, expected_ret_gen, main_backend).await;
                 return;
             }
             let _ = tx_ret
@@ -815,17 +845,13 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
                 Some(main_backend)
             }
         };
-        if let Some(mut stale_b) = stale_main {
+        if let Some(stale_b) = stale_main {
             if let Ok(Some(bridge)) = media_res {
                 let _ = bridge
                     .cmd_tx
                     .try_send(conflux_core::WebRtcMediaCommand::Close);
             }
-            if ret_gen_ref.load(std::sync::atomic::Ordering::SeqCst) == expected_ret_gen {
-                *parked_slot.lock().await = Some(stale_b);
-            } else {
-                let _ = stale_b.leave().await;
-            }
+            repark_or_leave(&parked_slot, &ret_gen_ref, expected_ret_gen, stale_b).await;
             return;
         }
         match media_res {
@@ -860,77 +886,4 @@ pub(crate) fn handle_return_to_main_room(ctx: &Rc<AppContext>) {
         let _ = ctrl.leave_room().await;
     }
 });
-}
-
-/// Validates a server-supplied breakout `join_url` before switching backends.
-///
-/// Prevents SSRF and cross-protocol pivots by rejecting link-local/unspecified hosts globally
-/// and enforcing exact origin + `protocol_id` parity whenever `main_scope` is recorded.
-pub(crate) fn validate_breakout_join_url(
-    main_scope: Option<&(String, String)>,
-    join_url: &str,
-) -> Result<(), String> {
-    let parsed_origin = conflux_common::derive_http_origin(join_url)
-        .ok_or_else(|| "Refused invalid breakout room URL".to_string())?;
-    let host = parsed_origin
-        .split("://")
-        .nth(1)
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("");
-    if conflux_common::is_link_local_or_unspecified_host(host) {
-        return Err("Refused unsafe breakout room host".to_string());
-    }
-    if let Some((main_origin, main_proto)) = main_scope {
-        if !conflux_common::is_same_origin(main_origin, join_url) {
-            return Err("Refused cross-origin breakout room URL".to_string());
-        }
-        let detected = default_registry().detect(join_url).map(|p| p.protocol_id());
-        if detected != Some(main_proto.as_str()) {
-            return Err("Refused cross-protocol breakout room URL".to_string());
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod breakout_security_tests {
-    use super::validate_breakout_join_url;
-
-    #[test]
-    fn rejects_cross_origin_and_cross_protocol_breakout_urls() {
-        let scope = ("https://bbb.example.org".to_string(), "bbb".to_string());
-        assert!(
-            validate_breakout_join_url(
-                Some(&scope),
-                "https://bbb.example.org/html5client/join?sessionToken=abc"
-            )
-            .is_ok()
-        );
-        // Cross-origin SSRF / external host rejected
-        assert!(
-            validate_breakout_join_url(
-                Some(&scope),
-                "http://127.0.0.1:8080/html5client/join?sessionToken=abc"
-            )
-            .is_err()
-        );
-        assert!(
-            validate_breakout_join_url(
-                Some(&scope),
-                "https://evil.example.org/html5client/join?sessionToken=abc"
-            )
-            .is_err()
-        );
-        // Cross-protocol pivot on same host rejected (e.g. BBB -> SfB/CMS)
-        assert!(
-            validate_breakout_join_url(Some(&scope), "https://bbb.example.org/invited.sf?id=123")
-                .is_err()
-        );
-        // Link-local metadata host rejected even without main_scope
-        assert!(
-            validate_breakout_join_url(None, "http://169.254.169.254/latest/meta-data/").is_err()
-        );
-    }
 }

@@ -6,7 +6,7 @@ mod conference_events;
 mod context;
 mod device_hotplug;
 mod layout_shortcuts;
-mod media_bridge;
+pub(crate) mod media_bridge;
 mod meeting_controls;
 mod polling;
 mod polls_composer;
@@ -317,7 +317,7 @@ pub fn build_ui(
         screencast_gen: Arc::new(AtomicU64::new(0)),
         portal_session_gen: Arc::new(AtomicU64::new(0)),
         vbss_gen: Arc::new(AtomicU64::new(0)),
-        screencast_request_in_flight: Rc::new(Cell::new(false)),
+        screencast_request_in_flight: Rc::new(Cell::new(None)),
         session_gen: Arc::new(AtomicU64::new(0)),
         breakout_gen: Arc::new(AtomicU64::new(0)),
         session_sm: RefCell::new(SessionMachine::new()),

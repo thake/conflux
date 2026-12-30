@@ -283,7 +283,9 @@ pub(crate) fn apply_for_context(
     if ctx.prejoin.prejoin_bg_dropdown.selected() != dd_idx {
         ctx.prejoin.prejoin_bg_dropdown.set_selected(dd_idx);
     }
-    ctx.prejoin.prejoin_bg_browse_btn.set_visible(dd_idx == 6);
+    ctx.prejoin
+        .prejoin_bg_browse_btn
+        .set_visible(dd_idx == 6 || dd_idx == 9);
     ctx.programmatic_bg_sync.set(false);
 
     if let Some(ref pat) = resolved.matched_pattern {

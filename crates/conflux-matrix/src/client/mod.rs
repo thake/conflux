@@ -291,14 +291,16 @@ impl MatrixClient {
                 .filter(|s| !s.is_empty())
             {
                 let candidate = base.trim_end_matches('/');
-                if conflux_common::validate_derived_endpoint_url(
+                if let Ok(mut u) = conflux_common::validate_derived_endpoint_url(
                     &parsed.homeserver_url,
                     candidate,
                     false,
-                )
-                .is_ok()
-                {
-                    hs_url = candidate.to_string();
+                ) {
+                    let _ = u.set_username("");
+                    let _ = u.set_password(None);
+                    u.set_query(None);
+                    u.set_fragment(None);
+                    hs_url = u.as_str().trim_end_matches('/').to_string();
                 } else {
                     warn!(
                         url = %conflux_common::redact_url_query(candidate),
@@ -317,14 +319,16 @@ impl MatrixClient {
                         && let Some(u) = f.get("livekit_service_url").and_then(Value::as_str)
                     {
                         let candidate = u.trim_end_matches('/');
-                        if conflux_common::validate_derived_endpoint_url(
+                        if let Ok(mut lk_u) = conflux_common::validate_derived_endpoint_url(
                             &parsed.homeserver_url,
                             candidate,
                             false,
-                        )
-                        .is_ok()
-                        {
-                            lk_svc_url = Some(candidate.to_string());
+                        ) {
+                            let _ = lk_u.set_username("");
+                            let _ = lk_u.set_password(None);
+                            lk_u.set_query(None);
+                            lk_u.set_fragment(None);
+                            lk_svc_url = Some(lk_u.as_str().trim_end_matches('/').to_string());
                             break;
                         }
                         warn!(

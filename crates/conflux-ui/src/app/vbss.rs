@@ -154,7 +154,7 @@ pub(crate) fn handle_rdp_screen_stopped(ctx: &Rc<AppContext>) {
         m.screen_zoom = 1.0;
         m.screen_popped_out = false;
         m.fake_screen_sharing = false;
-        m.stop_screen_audio();
+        m.stop_screen_audio_async(&ctx.rt);
         m.stop_screenshare_pipelines_async(&ctx.rt);
         if let Some(h) = m.rdp_task.take() {
             h.abort();
@@ -236,7 +236,7 @@ pub(crate) fn handle_screen_share_failed(ctx: &Rc<AppContext>, reason: &str) {
         m.share_placement_gen = m.share_placement_gen.wrapping_add(1);
         m.auto_unfullscreen_placement_gen = None;
         m.fake_screen_sharing = false;
-        m.stop_screen_audio();
+        m.stop_screen_audio_async(&ctx.rt);
         m.stop_screenshare_pipelines_async(&ctx.rt);
         let should_restore = m.take_restore_main_window();
         let should_unfs = std::mem::replace(&mut m.auto_fullscreened_for_share, false);

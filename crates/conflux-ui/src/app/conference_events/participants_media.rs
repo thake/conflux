@@ -532,7 +532,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                         h.abort();
                     }
                     super::super::vbss::clear_vbss_state(&mut m, &rt_for_media, &ctx.vbss_gen);
-                    m.stop_screen_audio();
+                    m.stop_screen_audio_async(&rt_for_media);
                     m.fake_screen_sharing = false;
                     m.stop_screenshare_pipelines_async(&rt_for_media);
                     m.rdp_active = false;
@@ -610,7 +610,7 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
                     if m.webrtc_screen_audio_mode == conflux_core::ScreenAudioMode::MixIntoMainAudio
                         && m.screen_audio_active
                     {
-                        m.stop_screen_audio();
+                        m.stop_screen_audio_async(&rt_for_media);
                     }
                     m.sync_webrtc_server_mic_mute();
                     if let Some(ref pw) = m.presenter_window {

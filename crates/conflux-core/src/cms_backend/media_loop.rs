@@ -265,6 +265,8 @@ pub(super) fn spawn_cms_media_control_loop(
                                                 video_muted,
                                             )
                                             .await;
+                                        } else {
+                                            sharing_active = false;
                                         }
                                         continue;
                                     }
@@ -365,6 +367,8 @@ pub(super) fn spawn_cms_media_control_loop(
                                                 video_muted,
                                             )
                                             .await;
+                                        } else {
+                                            sharing_active = false;
                                         }
                                     }
                                 }

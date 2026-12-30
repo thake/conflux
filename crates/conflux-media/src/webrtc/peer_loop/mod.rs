@@ -796,19 +796,15 @@ impl WebRtcPeer {
                                 for _ in 0..32 {
                                     match self.rtc.poll_output() {
                                         Ok(Output::Transmit(t)) => {
-                                            if let Some(ref turn) = self.turn_relay
-                                                && t.source == turn.relayed_addr()
-                                            {
-                                                turn.send_to_peer(
-                                                    t.destination,
-                                                    t.contents.to_vec(),
-                                                );
-                                            } else {
-                                                let _ = self
-                                                    .socket
-                                                    .send_to(&t.contents, t.destination)
-                                                    .await;
-                                            }
+                                            outbound::send_transmit_pkt(
+                                                &self.socket,
+                                                self.turn_relay.as_ref(),
+                                                dead_turn_relayed_addr,
+                                                local_addr,
+                                                &mut send_err_logged,
+                                                &t,
+                                            )
+                                            .await;
                                         }
                                         Ok(Output::Timeout(_)) | Err(_) => break,
                                         Ok(Output::Event(_)) => {}

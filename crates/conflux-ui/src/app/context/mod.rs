@@ -52,6 +52,7 @@ mod test_handles;
 pub(crate) use header::{HeaderWidgets, format_shortcut_hint};
 pub(crate) use session_helpers::{
     abort_and_clear_session_slots, can_commit_breakout_transition, cleanup_failed_join_forwarder,
+    repark_or_leave, validate_breakout_join_url,
 };
 
 pub(crate) struct AppContext {
@@ -121,7 +122,7 @@ pub(crate) struct AppContext {
     pub(crate) screencast_gen: Arc<AtomicU64>,
     pub(crate) portal_session_gen: Arc<AtomicU64>,
     pub(crate) vbss_gen: Arc<AtomicU64>,
-    pub(crate) screencast_request_in_flight: Rc<Cell<bool>>,
+    pub(crate) screencast_request_in_flight: Rc<Cell<Option<(u64, u64)>>>,
     pub(crate) session_gen: Arc<AtomicU64>,
     pub(crate) breakout_gen: Arc<AtomicU64>,
     pub(crate) session_sm: RefCell<SessionMachine>,

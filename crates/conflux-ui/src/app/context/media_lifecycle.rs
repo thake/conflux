@@ -13,7 +13,7 @@ impl AppContext {
             self.screencast_gen.fetch_add(1, Ordering::SeqCst);
             self.portal_session_gen.fetch_add(1, Ordering::SeqCst);
             self.vbss_gen.fetch_add(1, Ordering::SeqCst);
-            self.screencast_request_in_flight.set(false);
+            self.screencast_request_in_flight.set(None);
             if let Ok(mut g) = self.webrtc_start_task.lock()
                 && let Some(h) = g.take()
             {
@@ -292,7 +292,7 @@ impl AppContext {
                             has_audio: false,
                         });
                 }
-                m.stop_screen_audio();
+                m.stop_screen_audio_async(&self.rt);
                 m.stop_screenshare_pipelines_async(&self.rt);
                 m.fake_screen_sharing = false;
                 let cleared_rdp = if !m.stage_is_whiteboard && m.rdp_active {

@@ -363,7 +363,9 @@ impl VideoBackgroundPlayer {
                     let vframe =
                         gstreamer_video::VideoFrameRef::from_buffer_ref_readable(buf, &info)
                             .map_err(|_| gst::FlowError::Error)?;
-                    let stride = vframe.plane_stride()[0] as usize;
+                    let Ok(stride) = usize::try_from(vframe.plane_stride()[0]) else {
+                        return Ok(gst::FlowSuccess::Ok);
+                    };
                     let src_data = vframe.plane_data(0).map_err(|_| gst::FlowError::Error)?;
                     if stride >= row_bytes
                         && src_data.len() >= (height.saturating_sub(1)) * stride + row_bytes

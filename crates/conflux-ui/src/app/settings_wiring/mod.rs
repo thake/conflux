@@ -252,6 +252,7 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
     }
     {
         let media_sa = Rc::clone(&media);
+        let rt_sa = Arc::clone(&ctx.rt);
         share_screen_audio_check.connect_toggled(move |b| {
             let mut m = media_sa.borrow_mut();
             let active = b.is_active();
@@ -263,15 +264,11 @@ pub(crate) fn wire_settings(ctx: &Rc<AppContext>) {
                 let effective_audio = if active {
                     m.start_screen_audio()
                 } else {
-                    m.stop_screen_audio();
+                    m.stop_screen_audio_async(&rt_sa);
                     false
                 };
                 if let Some(ref cmd_tx) = m.webrtc_cmd_tx {
-                    let (sw, sh) = m
-                        .screencast
-                        .as_ref()
-                        .map(|s| (u32::from(s.width), u32::from(s.height)))
-                        .unwrap_or((1280, 720));
+                    let (sw, sh) = m.active_screencast_dimensions();
                     let _ =
                         cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
                             active: true,

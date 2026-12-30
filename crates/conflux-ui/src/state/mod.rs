@@ -716,6 +716,41 @@ impl MediaState {
         }
     }
 
+    /// Clears pre-join camera preview, settings test camera, and mic monitor immediately on `self`
+    /// and drops their GStreamer pipelines (including any ONNX/Vulkan segmenter worker or looping
+    /// video background thread) on a Tokio blocking worker so Join/Connected transitions never
+    /// stall the GTK4 main loop.
+    pub(crate) fn drain_prejoin_and_test_pipelines_async(&mut self, rt: &tokio::runtime::Runtime) {
+        let prejoin_video = self.prejoin_video.take();
+        let settings_test_video = self.settings_test_video.take();
+        let mic_monitor = self.mic_monitor.take();
+        if prejoin_video.is_some() || settings_test_video.is_some() || mic_monitor.is_some() {
+            rt.spawn_blocking(move || {
+                drop(prejoin_video);
+                drop(settings_test_video);
+                drop(mic_monitor);
+            });
+        }
+    }
+
+    /// Computes scaled outbound screen-share dimensions from the active portal session
+    /// (preferring native `portal_size` over legacy RDP-clamped `(width, height)`).
+    pub(crate) fn active_screencast_dimensions(&self) -> (u32, u32) {
+        self.screencast
+            .as_ref()
+            .map(|sc| {
+                let (raw_w, raw_h) = match sc.portal_size {
+                    Some((pw, ph)) if pw > 0 && ph > 0 => (pw as u32, ph as u32),
+                    _ => (u32::from(sc.width), u32::from(sc.height)),
+                };
+                let (sw, sh) = crate::app::media_bridge::screencast::scale_screenshare_dimensions(
+                    raw_w, raw_h,
+                );
+                (sw as u32, sh as u32)
+            })
+            .unwrap_or((1280, 720))
+    }
+
     /// Clears all non-screenshare live GStreamer pipelines (including webcam AI segmenter &
     /// video-background threads) immediately on `self` and drops them on a Tokio blocking worker
     /// so `teardown_media` and window close never stall the GTK4 main thread.
@@ -810,11 +845,7 @@ impl MediaState {
             && self.webrtc_screen_audio_mode == conflux_core::ScreenAudioMode::DedicatedTrack
             && let Some(ref cmd_tx) = self.webrtc_cmd_tx
         {
-            let (sw, sh) = self
-                .screencast
-                .as_ref()
-                .map(|s| (u32::from(s.width), u32::from(s.height)))
-                .unwrap_or((1280, 720));
+            let (sw, sh) = self.active_screencast_dimensions();
             let _ = cmd_tx.try_send(conflux_core::WebRtcMediaCommand::SetScreenShareActive {
                 active: true,
                 width: sw,

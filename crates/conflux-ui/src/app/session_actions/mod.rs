@@ -262,10 +262,8 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                 }
             }
             if sfb_share.lock().ok().is_none_or(|g| g.is_none())
-                && active_backend_share
-                    .try_lock()
-                    .ok()
-                    .is_some_and(|g| g.is_some())
+                && (!matches!(active_backend_share.try_lock(), Ok(g) if g.is_none())
+                    || media.borrow().webrtc_media_started)
                 && media.borrow().webrtc_outbound_tx.is_none()
             {
                 let _ = tx.try_send(UiMsg::ActionErrorToast(
@@ -273,15 +271,18 @@ pub(crate) fn wire_session_actions(ctx: &Rc<AppContext>) {
                 ));
                 return;
             }
-            if ctx_share.screencast_request_in_flight.get() {
-                return;
-            }
-            ctx_share.screencast_request_in_flight.set(true);
-            let tx = tx.clone();
             let sc_session_gen = sc_gen_share.load(std::sync::atomic::Ordering::SeqCst);
             let sc_webrtc_gen = ctx_share
                 .webrtc_start_gen
                 .load(std::sync::atomic::Ordering::SeqCst);
+            if ctx_share.screencast_request_in_flight.get() == Some((sc_session_gen, sc_webrtc_gen))
+            {
+                return;
+            }
+            ctx_share
+                .screencast_request_in_flight
+                .set(Some((sc_session_gen, sc_webrtc_gen)));
+            let tx = tx.clone();
             rt.spawn(async move {
                 let res = request_wayland_screencast()
                     .await

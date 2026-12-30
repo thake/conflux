@@ -448,7 +448,7 @@ impl SpeechDenoiser {
     /// Releases neural denoiser weights (~20–40 MB) and clears buffered PCM when the live pad
     /// probe switches into `Off` or `Standard` passthrough mode.
     pub fn release_models_for_passthrough(&mut self, mode: NoiseSuppressionMode) {
-        if self.last_mode != mode {
+        if self.last_mode != mode || self.df3.is_some() || self.rnnoise.is_some() {
             self.in_queue.clear();
             self.out_queue.clear();
             self.df3 = None;

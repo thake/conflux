@@ -230,9 +230,7 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
             let updated_recent = {
                 let mut m = media_join.borrow_mut();
                 m.local_display_name = name.clone();
-                m.prejoin_video = None;
-                m.settings_test_video = None;
-                m.mic_monitor = None;
+                m.drain_prejoin_and_test_pipelines_async(&ctx_rb.rt);
                 m.webrtc_media_started = false;
                 m.webrtc_media_pending = false;
                 m.is_reconnecting = false;
@@ -407,8 +405,15 @@ pub(super) fn wire_probe_and_join(ctx: &Rc<AppContext>) {
                             }
                         });
                         let fwd_abort = fwd_handle.abort_handle();
-                        if let Some(prev) = main_task_slot.lock().await.replace(fwd_handle) {
-                            prev.abort();
+                        {
+                            let mut main_g = main_task_slot.lock().await;
+                            if gen_join_ref.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
+                                fwd_abort.abort();
+                                return;
+                            }
+                            if let Some(prev) = main_g.replace(fwd_handle) {
+                                prev.abort();
+                            }
                         }
                         if let Err(e) = backend.join(&url, &name).await {
                             cleanup_failed_join_forwarder(

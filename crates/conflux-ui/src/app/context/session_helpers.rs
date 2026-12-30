@@ -149,12 +149,102 @@ pub(crate) async fn abort_and_clear_session_slots(
     still_owner()
 }
 
+/// Atomically checks `session_gen` inside `parked_slot.lock()` before re-parking `backend`.
+/// If the session already ended, calls `backend.leave().await` outside the lock so `Leave` never
+/// leaks a zombie backend in `parked_slot`.
+pub(crate) async fn repark_or_leave(
+    parked_slot: &tokio::sync::Mutex<Option<Box<dyn conflux_core::MeetingBackend>>>,
+    session_gen: &AtomicU64,
+    expected_gen: u64,
+    backend: Box<dyn conflux_core::MeetingBackend>,
+) {
+    let stale = {
+        let mut parked_g = parked_slot.lock().await;
+        if session_gen.load(Ordering::SeqCst) == expected_gen {
+            *parked_g = Some(backend);
+            None
+        } else {
+            Some(backend)
+        }
+    };
+    if let Some(mut stale_b) = stale {
+        let _ = stale_b.leave().await;
+    }
+}
+
+/// Validates a server-supplied breakout `join_url` before switching backends.
+///
+/// Prevents SSRF and cross-protocol pivots by rejecting link-local/unspecified hosts globally
+/// and enforcing exact origin + `protocol_id` parity whenever `main_scope` is recorded.
+pub(crate) fn validate_breakout_join_url(
+    main_scope: Option<&(String, String)>,
+    join_url: &str,
+) -> Result<(), String> {
+    let parsed_origin = conflux_common::derive_http_origin(join_url)
+        .ok_or_else(|| "Refused invalid breakout room URL".to_string())?;
+    let host = parsed_origin
+        .split("://")
+        .nth(1)
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    if conflux_common::is_link_local_or_unspecified_host(host) {
+        return Err("Refused unsafe breakout room host".to_string());
+    }
+    if let Some((main_origin, main_proto)) = main_scope {
+        if !conflux_common::is_same_origin(main_origin, join_url) {
+            return Err("Refused cross-origin breakout room URL".to_string());
+        }
+        let detected = conflux_core::default_registry()
+            .detect(join_url)
+            .map(|p| p.protocol_id());
+        if detected != Some(main_proto.as_str()) {
+            return Err("Refused cross-protocol breakout room URL".to_string());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod r18_tests {
     use super::{
         abort_and_clear_session_slots, can_commit_breakout_transition,
-        cleanup_failed_join_forwarder,
+        cleanup_failed_join_forwarder, validate_breakout_join_url,
     };
+
+    #[test]
+    fn rejects_cross_origin_and_cross_protocol_breakout_urls() {
+        let scope = ("https://bbb.example.org".to_string(), "bbb".to_string());
+        assert!(
+            validate_breakout_join_url(
+                Some(&scope),
+                "https://bbb.example.org/html5client/join?sessionToken=abc"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_breakout_join_url(
+                Some(&scope),
+                "http://127.0.0.1:8080/html5client/join?sessionToken=abc"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_breakout_join_url(
+                Some(&scope),
+                "https://evil.example.org/html5client/join?sessionToken=abc"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_breakout_join_url(Some(&scope), "https://bbb.example.org/invited.sf?id=123")
+                .is_err()
+        );
+        assert!(
+            validate_breakout_join_url(None, "http://169.254.169.254/latest/meta-data/").is_err()
+        );
+    }
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

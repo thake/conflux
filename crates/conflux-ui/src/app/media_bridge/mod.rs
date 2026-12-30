@@ -58,7 +58,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use tracing::{error, info};
 
-mod screencast;
+pub(crate) mod screencast;
 mod slot_book;
 mod webrtc_ready;
 
@@ -769,7 +769,7 @@ pub(crate) fn handle_media_msg(ctx: &Rc<AppContext>, msg: UiMsg) {
             screencast::handle_screencast_ready(ctx, sc);
         }
         UiMsg::ScreenCastReady(Err(err)) => {
-            ctx.screencast_request_in_flight.set(false);
+            ctx.screencast_request_in_flight.set(None);
             error!(error = %err, "Wayland ScreenCast failed");
             if stack.visible_child_name().as_deref() != Some("meeting") {
                 return;

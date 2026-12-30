@@ -208,16 +208,28 @@ pub(super) fn spawn_remote_viewers_task(ctx: RemoteViewersCtx) -> tokio::task::J
                             m.values()
                                 .any(|(sfu, peer, _)| sfu.is_closed() || peer.is_ice_disconnected())
                         });
-                        let any_missing_wanted_cam = shared_wanted_ids.lock().is_ok_and(|wanted| {
-                            let subs = remote_cams_bg.lock().ok();
-                            let conns = connecting_cams.lock().ok();
-                            let stops = stopping_cams.lock().ok();
-                            wanted.iter().any(|sid| {
-                                !subs.as_ref().is_some_and(|m| m.contains_key(sid))
-                                    && !conns.as_ref().is_some_and(|c| c.contains(sid))
-                                    && !stops.as_ref().is_some_and(|s| s.contains_key(sid))
-                            })
-                        });
+                        // Acquire each `std::sync::Mutex` sequentially (never nested) to preserve
+                        // strict lock-order independence with `viewer_tasks` commit (`cams -> wanted`).
+                        let mut missing_cams: Vec<String> = shared_wanted_ids
+                            .lock()
+                            .map(|w| w.iter().cloned().collect())
+                            .unwrap_or_default();
+                        if !missing_cams.is_empty()
+                            && let Ok(subs) = remote_cams_bg.lock()
+                        {
+                            missing_cams.retain(|sid| !subs.contains_key(sid));
+                        }
+                        if !missing_cams.is_empty()
+                            && let Ok(conns) = connecting_cams.lock()
+                        {
+                            missing_cams.retain(|sid| !conns.contains(sid));
+                        }
+                        if !missing_cams.is_empty()
+                            && let Ok(stops) = stopping_cams.lock()
+                        {
+                            missing_cams.retain(|sid| !stops.contains_key(sid));
+                        }
+                        let any_missing_wanted_cam = !missing_cams.is_empty();
                         if any_dead_cam {
                             cam_retry_backoff.record_success();
                             reconcile_cameras = true;

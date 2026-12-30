@@ -362,6 +362,9 @@ impl FrameCryptor {
         // can never pair a pre-reset counter with a newly rotated key.
         let (tx_guard, counter) = loop {
             let guard = self.tx_key.read().ok()?;
+            if guard.is_none() {
+                return None;
+            }
             let cur = self.tx_counter.load(Ordering::Acquire);
             if cur >= u32::MAX - 1 {
                 drop(guard);

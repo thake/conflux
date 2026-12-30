@@ -57,7 +57,7 @@ pub(super) fn handle_screencast_ready(
     let video_picture = ctx.meeting.video_picture.clone();
     let webrtc_start_gen_for_loop = Arc::clone(&ctx.webrtc_start_gen);
 
-    ctx.screencast_request_in_flight.set(false);
+    ctx.screencast_request_in_flight.set(None);
     if stack.visible_child_name().as_deref() != Some("meeting") || !ctx.can_screenshare.get() {
         rt_for_media.spawn_blocking(move || drop(sc));
         return;

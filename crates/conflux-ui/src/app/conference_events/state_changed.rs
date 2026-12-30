@@ -225,9 +225,7 @@ pub(super) fn handle_state_changed(ctx: &Rc<AppContext>, st: ConferenceState) {
             let (elapsed_badge, start_deferred_webrtc) = {
                 let mut m = media.borrow_mut();
                 m.acquire_call_inhibit(&app_for_quit, &window_for_loop);
-                m.prejoin_video = None;
-                m.mic_monitor = None;
-                m.settings_test_video = None;
+                m.drain_prejoin_and_test_pipelines_async(&rt_for_media);
                 m.is_reconnecting = false;
                 m.last_disconnect_error = None;
                 let start_deferred = if m.webrtc_media_pending && !m.webrtc_media_started {
