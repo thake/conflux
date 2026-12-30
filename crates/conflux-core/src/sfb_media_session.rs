@@ -6,8 +6,8 @@
 //! `vbss_gen`) out of `conflux-ui`'s `AppContext` into `conflux-core`, providing atomic,
 //! generation-safe teardown and blocking-thread `libnice` disposal from one place.
 
-use conflux_media::RdpFrame;
 use conflux_sfb::{AppSharingOffer, NiceIceSession};
+use conflux_sfb_media::RdpFrame;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

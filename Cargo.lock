@@ -857,6 +857,7 @@ dependencies = [
  "conflux-core",
  "conflux-media",
  "conflux-sfb",
+ "conflux-sfb-media",
  "serde_json",
  "thiserror",
  "tokio",
@@ -915,6 +916,7 @@ dependencies = [
  "conflux-matrix",
  "conflux-media",
  "conflux-sfb",
+ "conflux-sfb-media",
  "conflux-sfb-mock",
  "futures-util",
  "hmac 0.12.1",
@@ -930,6 +932,32 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "conflux-effects"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "bytes",
+ "conflux-rtc",
+ "directories",
+ "gstreamer",
+ "gstreamer-app",
+ "gstreamer-video",
+ "image",
+ "ndarray",
+ "reqwest 0.12.28",
+ "ring",
+ "serde",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tract-gpu",
+ "tract-onnx",
+ "tract-wgpu",
+ "uuid",
+ "wgpu",
 ]
 
 [[package]]
@@ -993,25 +1021,34 @@ name = "conflux-media"
 version = "0.1.0"
 dependencies = [
  "ashpd",
- "async-trait",
- "bytemuck",
- "bytes",
  "conflux-common",
+ "conflux-effects",
+ "conflux-rtc",
  "deep-filter-rt",
- "directories",
  "futures-util",
  "gstreamer",
  "gstreamer-app",
  "gstreamer-video",
- "hmac 0.12.1",
  "image",
- "ironrdp",
- "ironrdp-server",
  "libc",
- "md-5 0.10.6",
  "ndarray",
  "nnnoiseless",
- "reqwest 0.12.28",
+ "serde",
+ "str0m",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "conflux-rtc"
+version = "0.1.0"
+dependencies = [
+ "conflux-common",
+ "hmac 0.12.1",
+ "libc",
+ "md-5 0.10.6",
  "ring",
  "rustls",
  "rustls-native-certs",
@@ -1022,12 +1059,8 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
- "tract-gpu",
- "tract-onnx",
- "tract-wgpu",
  "uuid",
  "webpki-roots 1.0.12",
- "wgpu",
  "zeroize",
 ]
 
@@ -1062,6 +1095,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "conflux-sfb-media"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "conflux-effects",
+ "conflux-media",
+ "conflux-rtc",
+ "gstreamer",
+ "gstreamer-app",
+ "gstreamer-video",
+ "ironrdp",
+ "ironrdp-server",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "conflux-sfb-mock"
 version = "0.1.0"
 dependencies = [
@@ -1070,6 +1123,7 @@ dependencies = [
  "conflux-core",
  "conflux-media",
  "conflux-sfb",
+ "conflux-sfb-media",
  "serde",
  "serde_json",
  "tokio",
@@ -1091,6 +1145,7 @@ dependencies = [
  "conflux-livekit",
  "conflux-media",
  "conflux-sfb",
+ "conflux-sfb-media",
  "conflux-sfb-mock",
  "directories",
  "gtk4",

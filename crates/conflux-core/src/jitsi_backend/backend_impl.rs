@@ -170,23 +170,14 @@ impl MeetingBackend for JitsiBackend {
         // collapsing to single-layer non-simulcast on <=2-core CPU-only hosts.
         let (preset_w, preset_h) = conflux_media::camera_resolution_preset().dimensions();
         let hw_multi_session = tokio::task::spawn_blocking(|| {
-            let caps = conflux_media::probe_capabilities();
-            let auto_codec = conflux_media::preferred_auto_video_codec();
-            let av1_enc_ok = conflux_media::has_av1_encode_support();
-            let h264_enc_ok = conflux_media::has_h264_encode_support();
+            let support = conflux_media::codec_runtime_support();
             let (_, planned_codec) = conflux_media::livekit_simulcast_codec_plan(
                 conflux_media::effective_video_codec_policy_override(),
-                auto_codec,
-                av1_enc_ok,
-                h264_enc_ok,
+                support.preferred_auto_codec,
+                support.av1_encode,
+                support.h264_encode,
             );
-            let hw_enc = match planned_codec {
-                "h264" => caps.h264_enc.as_deref(),
-                "vp9" => caps.vp9_enc.as_deref(),
-                "av1" => caps.av1_enc.as_deref(),
-                _ => caps.vp8_enc.as_deref(),
-            };
-            conflux_media::is_hw_accel_enabled() && hw_enc.is_some_and(|n| !n.contains("v4l2"))
+            support.hw_multi_session_for_codec(planned_codec)
         })
         .await
         .unwrap_or(false);
@@ -552,7 +543,7 @@ impl MeetingBackend for JitsiBackend {
                             {
                                 peer.handle.accept_reoffer(reoffer_sdp).await
                             } else {
-                                Err(conflux_media::MediaError::Pipeline(
+                                Err(conflux_media::RtcError::Pipeline(
                                     "No active Jitsi WebRTC peer".into(),
                                 ))
                             };

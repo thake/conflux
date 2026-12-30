@@ -18,21 +18,21 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 
-pub(crate) enum StreamEndedState {
+pub enum StreamEndedState {
     Empty,
     Armed(Box<dyn FnOnce() + Send>),
     AlreadyEnded,
 }
 
-pub(crate) type StreamEndedCallbackSlot = Arc<Mutex<StreamEndedState>>;
+pub type StreamEndedCallbackSlot = Arc<Mutex<StreamEndedState>>;
 
-pub(crate) fn new_stream_ended_slot() -> StreamEndedCallbackSlot {
+pub fn new_stream_ended_slot() -> StreamEndedCallbackSlot {
     Arc::new(Mutex::new(StreamEndedState::Empty))
 }
 
 /// Registers a one-shot external-stop callback. If the bus already observed stream termination
 /// before registration completed, invokes `cb()` immediately (outside the slot lock).
-pub(crate) fn register_stream_ended_callback<F: FnOnce() + Send + 'static>(
+pub fn register_stream_ended_callback<F: FnOnce() + Send + 'static>(
     slot: &StreamEndedCallbackSlot,
     cb: F,
 ) {
@@ -51,7 +51,7 @@ pub(crate) fn register_stream_ended_callback<F: FnOnce() + Send + 'static>(
     }
 }
 
-pub(crate) fn clear_stream_ended_callback(slot: &StreamEndedCallbackSlot) {
+pub fn clear_stream_ended_callback(slot: &StreamEndedCallbackSlot) {
     if let Ok(mut g) = slot.lock() {
         *g = StreamEndedState::Empty;
     }
@@ -72,7 +72,7 @@ fn fire_stream_ended_callback(slot: &StreamEndedCallbackSlot) {
 
 /// Configures a live `appsrc` with bounded downstream-leaky backpressure so a stalled downstream
 /// decoder or sink drops stale buffers instead of growing memory without bound.
-pub(crate) fn configure_live_appsrc(appsrc: &gst_app::AppSrc, max_buffers: u64, max_bytes: u64) {
+pub fn configure_live_appsrc(appsrc: &gst_app::AppSrc, max_buffers: u64, max_bytes: u64) {
     appsrc.set_block(false);
     appsrc.set_max_bytes(max_bytes);
     if appsrc.has_property("max-buffers", None) {
@@ -84,7 +84,7 @@ pub(crate) fn configure_live_appsrc(appsrc: &gst_app::AppSrc, max_buffers: u64, 
 }
 
 /// RAII guard that resets `pipeline` to `gst::State::Null` if dropped before [`Self::disarm`].
-pub(crate) struct PipelineStartGuard<'a> {
+pub struct PipelineStartGuard<'a> {
     pipeline: Option<&'a gst::Pipeline>,
     startup_complete: Option<Arc<AtomicBool>>,
 }
@@ -180,7 +180,7 @@ impl Drop for PipelineStartGuard<'_> {
 
 /// Attaches a zero-allocation `GstBus` sync handler that logs errors/warnings immediately and
 /// drops all bus messages so long-running pipelines never leak queued `GstMessage` objects.
-pub(crate) fn install_bus_drain_handler(pipeline: &gst::Pipeline, label: &'static str) {
+pub fn install_bus_drain_handler(pipeline: &gst::Pipeline, label: &'static str) {
     install_bus_drain_handler_inner(pipeline, label, None, None);
 }
 

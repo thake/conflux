@@ -19,6 +19,7 @@ test-harness = []
 conflux-common.workspace = true
 conflux-sfb.workspace = true
 conflux-media.workspace = true
+conflux-sfb-media.workspace = true
 conflux-core.workspace = true
 gtk4 = { version = "0.9", features = ["v4_12"] }
 pangocairo = "0.20"

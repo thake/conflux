@@ -1,15 +1,15 @@
 #![allow(unused_imports)]
 use clap::{Parser, Subcommand};
-use conflux_media::{
-    MS_RTP_VSR_SOURCE_ANY, MultiStreamVideoReceiver, ScreenCaptureSource, SrtpAudioTransport,
-    SrtpEndpointConfig, SrtpRtcpBridge, SrtpVideoReceiver, SrtpVideoSender, build_ms_rtp_vsr_rtcp,
-    spawn_rdp_sharer, spawn_rdp_viewer,
-};
 use conflux_sfb::{
     AppSharingRole, MeetingClient, MeetingEvent, MeetingState, NiceIceSession, SrtpKeyMaterial,
     TurnAllocation, build_audio_sdp_offer, connect_appsharing_xdata, parse_sdp_answer,
     parse_sdp_sections, spawn_ice_srtp_bridge, spawn_ice_tcp_srtp_bridge,
     spawn_ms_turn_tcp_srtp_bridge,
+};
+use conflux_sfb_media::{
+    MS_RTP_VSR_SOURCE_ANY, MultiStreamVideoReceiver, ScreenCaptureSource, SrtpAudioTransport,
+    SrtpEndpointConfig, SrtpRtcpBridge, SrtpVideoReceiver, SrtpVideoSender, build_ms_rtp_vsr_rtcp,
+    spawn_rdp_sharer, spawn_rdp_viewer,
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -118,7 +118,7 @@ pub(crate) async fn run_appshare_probe(
     let mut admitted = false;
     let mut last_share_try = tokio::time::Instant::now() - std::time::Duration::from_secs(10);
     let mut rdp_started = false;
-    let mut rdp_frame_rx: Option<tokio::sync::mpsc::Receiver<conflux_media::RdpFrame>> = None;
+    let mut rdp_frame_rx: Option<tokio::sync::mpsc::Receiver<conflux_sfb_media::RdpFrame>> = None;
     let mut rdp_handle: Option<tokio::task::JoinHandle<()>> = None;
     let mut _capture_guard: Option<ScreenCaptureSource> = None;
     let mut _xdata_guard: Option<conflux_sfb::AppSharingXDataTransport> = None;

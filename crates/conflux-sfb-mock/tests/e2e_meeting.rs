@@ -186,8 +186,8 @@ async fn two_clients_negotiate_add_audio_video_and_exchange_srtp_audio() {
     assert_eq!(parsed_for_b.remote_srtp_key.as_ref().unwrap(), &key_a);
 
     // Start REAL encrypted G.722 SDES-SRTP audio transports on both Client A and Client B!
-    let transport_a = conflux_media::SrtpAudioTransport::new(
-        &conflux_media::SrtpEndpointConfig {
+    let transport_a = conflux_sfb_media::SrtpAudioTransport::new(
+        &conflux_sfb_media::SrtpEndpointConfig {
             local_bind_port: port_a,
             remote_host: parsed_for_a.remote_ip,
             remote_port: parsed_for_a.remote_port,
@@ -198,8 +198,8 @@ async fn two_clients_negotiate_add_audio_video_and_exchange_srtp_audio() {
     )
     .expect("Client A SRTP audio transport");
 
-    let transport_b = conflux_media::SrtpAudioTransport::new(
-        &conflux_media::SrtpEndpointConfig {
+    let transport_b = conflux_sfb_media::SrtpAudioTransport::new(
+        &conflux_sfb_media::SrtpEndpointConfig {
             local_bind_port: port_b,
             remote_host: parsed_for_b.remote_ip,
             remote_port: parsed_for_b.remote_port,

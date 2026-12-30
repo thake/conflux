@@ -160,7 +160,7 @@ fn fuzz_smoke_sfb_wire_parsers_never_panic_on_mutated_inputs() {
         ],
         &conflux_media::quality::build_rtcp_remb(1000, 2000, 1_500_000),
         &conflux_media::quality::build_rtcp_receiver_report(1000, 2000, 12, 5, 42),
-        &conflux_media::srtp_transport::build_ms_rtp_vsr_rtcp(1000, 2000, 0xFFFF_FFFE, 1, 122),
+        &conflux_sfb_media::srtp_transport::build_ms_rtp_vsr_rtcp(1000, 2000, 0xFFFF_FFFE, 1, 122),
         &[
             0x80, 0x7a, 0x00, 0x01, 0, 0, 0, 90, 0, 0, 0x03, 0xe8, 0x67, 0x42, 0xc0, 0x1e,
         ],
@@ -177,7 +177,7 @@ fn fuzz_smoke_sfb_wire_parsers_never_panic_on_mutated_inputs() {
         let bin = rng.mutate(binary_seeds[i % binary_seeds.len()], 2048);
         let _ = conflux_sfb::turn::TurnAllocation::parse_data_indication(&bin);
         let _ = conflux_media::quality::parse_rtcp_video_feedback(&bin);
-        let _ = conflux_media::srtp_transport::inject_ms_h264pf_pacsi_into_rtp(&bin);
+        let _ = conflux_sfb_media::srtp_transport::inject_ms_h264pf_pacsi_into_rtp(&bin);
 
         let raw_txt = rng.mutate(text_seeds[i % text_seeds.len()].as_bytes(), 2048);
         let txt = String::from_utf8_lossy(&raw_txt);
@@ -279,7 +279,7 @@ fn fuzz_smoke_adversarial_edge_cases_deep_nesting_utf8_and_boundaries() {
     for bin in [&[][..], &[0x80], &[0xff; 64], &huge_zeros, &huge_ff] {
         let _ = conflux_sfb::turn::TurnAllocation::parse_data_indication(bin);
         let _ = conflux_media::quality::parse_rtcp_video_feedback(bin);
-        let _ = conflux_media::srtp_transport::inject_ms_h264pf_pacsi_into_rtp(bin);
+        let _ = conflux_sfb_media::srtp_transport::inject_ms_h264pf_pacsi_into_rtp(bin);
         for codec in [
             E2eeMediaCodec::Opus,
             E2eeMediaCodec::Vp8,

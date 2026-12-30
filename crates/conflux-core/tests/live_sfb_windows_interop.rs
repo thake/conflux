@@ -18,9 +18,11 @@ use conflux_core::{
     ConferenceEvent, ConferenceState, MeetingBackend, activate_av_bridges, activate_vbss_bridge,
     start_av_negotiation_rw, start_vbss_negotiation_rw,
 };
-use conflux_media::{SrtpAudioTransport, SrtpEndpointConfig, SrtpVideoReceiver, SrtpVideoSender};
 use conflux_sfb::AppSharingRole;
 use conflux_sfb::media_negotiation::SrtpKeyMaterial;
+use conflux_sfb_media::{
+    SrtpAudioTransport, SrtpEndpointConfig, SrtpVideoReceiver, SrtpVideoSender,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

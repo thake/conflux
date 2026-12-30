@@ -49,39 +49,16 @@ impl LiveKitSession {
             .await
             .map_err(|e| CoreError::Media(e.to_string()))?;
 
-        let (hw_auto_codec, av1_enc_ok, h264_enc_ok, caps_snap) =
-            tokio::task::spawn_blocking(|| {
-                (
-                    conflux_media::preferred_auto_video_codec(),
-                    conflux_media::has_av1_encode_support(),
-                    conflux_media::has_h264_encode_support(),
-                    conflux_media::probe_capabilities().clone(),
-                )
-            })
+        let support = tokio::task::spawn_blocking(conflux_media::codec_runtime_support)
             .await
-            .unwrap_or((
-                conflux_media::VideoCodec::Vp8,
-                false,
-                false,
-                conflux_media::HwAccelCapabilities::default(),
-            ));
+            .unwrap_or_default();
         let (sim_policy, sim_codec_name) = conflux_media::livekit_simulcast_codec_plan(
             conflux_media::effective_video_codec_policy_override(),
-            hw_auto_codec,
-            av1_enc_ok,
-            h264_enc_ok,
+            support.preferred_auto_codec,
+            support.av1_encode,
+            support.h264_encode,
         );
-        // Check hardware encoder availability for the ACTUAL planned outbound codec (not any
-        // arbitrary GPU encoder): e.g. NVIDIA/AMD have H.264 HW but no VP8 HW, so selecting
-        // VP8/VP9 on a 2–4 core CPU-only codec path must adapt layers for CPU encoding.
-        let planned_hw_enc = match sim_codec_name {
-            "h264" => caps_snap.h264_enc.as_deref(),
-            "vp9" => caps_snap.vp9_enc.as_deref(),
-            "av1" => caps_snap.av1_enc.as_deref(),
-            _ => caps_snap.vp8_enc.as_deref(),
-        };
-        let hw_multi_session = conflux_media::is_hw_accel_enabled()
-            && planned_hw_enc.is_some_and(|n| !n.contains("v4l2"));
+        let hw_multi_session = support.hw_multi_session_for_codec(sim_codec_name);
 
         let want_simulcast = video_source == LiveKitTrackSource::Camera
             && !conflux_media::is_simulcast_env_disabled();

@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 conflux-sfb.workspace = true
 conflux-media.workspace = true
+conflux-sfb-media.workspace = true
 conflux-core.workspace = true
 tokio.workspace = true
 axum.workspace = true

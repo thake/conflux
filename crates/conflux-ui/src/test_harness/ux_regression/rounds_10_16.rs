@@ -299,7 +299,7 @@ pub(super) async fn run_rounds_10_16(
         if let Some(ref tile) = _tile_r112 {
             let _ = ui_tx_u
                 .send(UiMsg::GalleryStreamLabeledAdded {
-                    stream: conflux_media::RemoteVideoStream {
+                    stream: conflux_sfb_media::RemoteVideoStream {
                         ssrc: 9999,
                         sink: tile.sink_element().clone(),
                     },
@@ -308,7 +308,7 @@ pub(super) async fn run_rounds_10_16(
                 })
                 .await;
         }
-        let frame_slot = Arc::new(std::sync::Mutex::new(Some(conflux_media::RdpFrame {
+        let frame_slot = Arc::new(std::sync::Mutex::new(Some(conflux_sfb_media::RdpFrame {
             width: 4,
             height: 4,
             rgba: vec![255u8; 64],

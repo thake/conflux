@@ -40,13 +40,16 @@ use conflux_core::{
     start_av_negotiation,
 };
 use conflux_media::{
-    AudioPipeline, BackgroundEffect, BackgroundPreset, MicLevelMonitor, MultiStreamVideoReceiver,
-    NoiseSuppressionMode, NotificationSound, RdpFrame, RemoteVideoStream, ScreenCaptureSource,
-    SrtpAudioTransport, SrtpEndpointConfig, SrtpVideoSender, VideoPipeline, VideoSource,
-    WebRtcAudioPlayer, WebRtcMicSender, WebRtcVideoDecoderTile, WebRtcVideoSender, play_sound_cue,
-    play_test_chime, request_wayland_screencast,
+    AudioPipeline, BackgroundEffect, BackgroundPreset, MicLevelMonitor, NoiseSuppressionMode,
+    NotificationSound, VideoPipeline, VideoSource, WebRtcAudioPlayer, WebRtcMicSender,
+    WebRtcVideoDecoderTile, WebRtcVideoSender, play_sound_cue, play_test_chime,
+    request_wayland_screencast,
 };
 use conflux_sfb::{AppSharingRole, MeetingEvent, MeetingState, NiceIceSession, SrtpKeyMaterial};
+use conflux_sfb_media::{
+    MultiStreamVideoReceiver, RdpFrame, RemoteVideoStream, ScreenCaptureSource, SrtpAudioTransport,
+    SrtpEndpointConfig, SrtpVideoSender,
+};
 use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;

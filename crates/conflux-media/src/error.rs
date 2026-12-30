@@ -16,6 +16,9 @@ pub enum MediaError {
 
     #[error("Wayland ScreenCast portal error: {0}")]
     ScreenCast(String),
+
+    #[error(transparent)]
+    Rtc(#[from] conflux_rtc::RtcError),
 }
 
 pub type Result<T> = std::result::Result<T, MediaError>;

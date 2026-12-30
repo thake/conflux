@@ -10,7 +10,10 @@ members = [
     "crates/conflux-jitsi",
     "crates/conflux-matrix",
     "crates/conflux-cli",
+    "crates/conflux-rtc",
+    "crates/conflux-effects",
     "crates/conflux-media",
+    "crates/conflux-sfb-media",
     "crates/conflux-core",
     "crates/conflux-ui",
 ]
@@ -41,7 +44,10 @@ conflux-bbb = { path = "crates/conflux-bbb" }
 conflux-cms = { path = "crates/conflux-cms" }
 conflux-jitsi = { path = "crates/conflux-jitsi" }
 conflux-matrix = { path = "crates/conflux-matrix" }
+conflux-rtc = { path = "crates/conflux-rtc" }
+conflux-effects = { path = "crates/conflux-effects" }
 conflux-media = { path = "crates/conflux-media" }
+conflux-sfb-media = { path = "crates/conflux-sfb-media" }
 conflux-core = { path = "crates/conflux-core" }
 
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "sync", "signal"] }

@@ -1,0 +1,25 @@
+[package]
+name = "conflux-sfb-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+conflux-media.workspace = true
+conflux-rtc.workspace = true
+conflux-effects.workspace = true
+gstreamer = "0.23"
+gstreamer-app = "0.23"
+gstreamer-video = "0.23"
+ironrdp = { version = "0.18", features = ["connector", "session", "graphics", "pdu", "svc"] }
+ironrdp-server = { version = "0.14", default-features = false, features = ["nscodec"] }
+bytes = "1"
+async-trait = "0.1"
+tokio.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

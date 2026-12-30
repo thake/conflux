@@ -2,10 +2,8 @@
 //! data definitions.
 
 use super::MediaState;
-use conflux_media::{
-    ScreenAudioCapture, SrtpAudioTransport, SrtpEndpointConfig, SrtpVideoSender, WebRtcMicSender,
-    WebRtcVideoSender,
-};
+use conflux_media::{ScreenAudioCapture, WebRtcMicSender, WebRtcVideoSender};
+use conflux_sfb_media::{SrtpAudioTransport, SrtpEndpointConfig, SrtpVideoSender};
 use gtk4::gdk;
 use gtk4::prelude::*;
 use gtk4::{Overlay, Picture};

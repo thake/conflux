@@ -79,14 +79,14 @@ pub use sfb_media_session::{SfbMediaSession, SharerFrameSlot};
 
 #[cfg(feature = "protocol-sfb")]
 mod sfb_media_bridge {
-    use conflux_media::{
-        MS_RTP_VSR_SOURCE_ANY, RdpFrame, SrtpEndpointConfig, SrtpRtcpBridge, build_ms_rtp_vsr_rtcp,
-        build_ms_rtp_vsr_rtcp_with_mode, spawn_rdp_sharer, spawn_rdp_viewer,
-    };
     use conflux_sfb::{
         AppSharingOffer, AppSharingRole, MediaRelayAccessToken, MeetingClient, NiceIceSession,
         Result, SfbError, SrtpKeyMaterial, connect_appsharing_xdata, parse_sdp_answer,
         parse_sdp_sections,
+    };
+    use conflux_sfb_media::{
+        MS_RTP_VSR_SOURCE_ANY, RdpFrame, SrtpEndpointConfig, SrtpRtcpBridge, build_ms_rtp_vsr_rtcp,
+        build_ms_rtp_vsr_rtcp_with_mode, spawn_rdp_sharer, spawn_rdp_viewer,
     };
     use std::collections::HashMap;
     use std::net::SocketAddr;

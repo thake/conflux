@@ -297,11 +297,12 @@ async fn livekit_simulcast_publish_aligns_sdp_and_add_track_codec_with_hw_plan()
         .await
         .expect("publish audio and video");
 
+    let support = conflux_media::codec_runtime_support();
     let (_, expected_codec) = conflux_media::livekit_simulcast_codec_plan(
         conflux_media::env_video_codec_policy(),
-        conflux_media::preferred_auto_video_codec(),
-        conflux_media::has_av1_encode_support(),
-        conflux_media::has_h264_encode_support(),
+        support.preferred_auto_codec,
+        support.av1_encode,
+        support.h264_encode,
     );
     let tracks = server.recorded_add_tracks().await;
     let video_track = tracks

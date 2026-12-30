@@ -36,7 +36,7 @@ test-fast:
 # Wire-parity & anti-leak unit tests across all audited protocols
 test-parity:
     cargo test -p conflux-common --lib
-    cargo test -p conflux-media --lib rewrites_str0m_origin_and_unspecified_ip_to_chrome_rfc8829_origin
+    cargo test -p conflux-rtc --lib rewrites_str0m_origin_and_unspecified_ip_to_chrome_rfc8829_origin
     cargo test -p conflux-bbb --lib bbb_join_subscribes_conn_status_tracelog_and_initial_chat_last_seen
     cargo test -p conflux-bbb --lib connection_alive_tracelog_is_never_null_and_parses_real_app_rtt
     cargo test -p conflux-jitsi --lib jitsi_presence_and_disco_align_with_jitsi_meet_without_conflux_identifiers

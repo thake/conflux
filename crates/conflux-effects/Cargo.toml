@@ -1,0 +1,31 @@
+[package]
+name = "conflux-effects"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+conflux-rtc.workspace = true
+gstreamer = "0.23"
+gstreamer-app = "0.23"
+gstreamer-video = "0.23"
+tract-onnx = "0.23"
+tract-gpu = "0.23"
+tract-wgpu = "0.23"
+wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "gles", "wgsl"] }
+bytemuck = { version = "1", features = ["derive"] }
+ndarray = "0.17"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+reqwest.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+bytes = "1"
+ring = "0.17"
+directories = "6"
+tracing.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

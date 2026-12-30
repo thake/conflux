@@ -15,64 +15,16 @@ use builders::{has_prop, make_configured_encoder};
 use probe::run_live_hardware_probe;
 
 use crate::error::{MediaError, Result};
+pub use conflux_rtc::codec::{
+    CodecRuntimeSupport, HwAccelCapabilities, VideoCodec, force_disable_hw_accel,
+    is_hw_accel_enabled, is_hw_accel_force_disabled, preferred_hw_encode_codec,
+    set_hw_accel_enabled,
+};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tracing::{debug, info};
-
-/// Supported video codecs across Conflux protocols (SfB 2019, BBB 3.0/4.0, LiveKit, CMS).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum VideoCodec {
-    Vp8 = 0,
-    H264 = 1,
-    Vp9 = 2,
-    Av1 = 3,
-}
-
-impl VideoCodec {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Vp8 => "VP8",
-            Self::H264 => "H.264",
-            Self::Vp9 => "VP9",
-            Self::Av1 => "AV1",
-        }
-    }
-
-    pub fn sdp_name(self) -> &'static str {
-        match self {
-            Self::Vp8 => "VP8",
-            Self::H264 => "H264",
-            Self::Vp9 => "VP9",
-            Self::Av1 => "AV1",
-        }
-    }
-
-    pub fn from_sdp_name(name: &str) -> Self {
-        let lower = name.to_ascii_lowercase();
-        if lower.contains("h264") || lower.contains("avc") {
-            Self::H264
-        } else if lower.contains("vp9") {
-            Self::Vp9
-        } else if lower.contains("av1") {
-            Self::Av1
-        } else {
-            Self::Vp8
-        }
-    }
-
-    pub fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::H264,
-            2 => Self::Vp9,
-            3 => Self::Av1,
-            _ => Self::Vp8,
-        }
-    }
-}
 
 /// How live target bitrate updates are applied to a given GStreamer video encoder element.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,92 +40,6 @@ pub enum BitrateControl {
     V4l2ExtraControls,
     /// Encoder does not expose a mutable live bitrate property.
     None,
-}
-
-/// Hardware video acceleration capabilities verified on this machine at runtime.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct HwAccelCapabilities {
-    pub h264_enc: Option<String>,
-    pub h264_dec: Option<String>,
-    pub vp8_enc: Option<String>,
-    pub vp8_dec: Option<String>,
-    pub vp9_enc: Option<String>,
-    pub vp9_dec: Option<String>,
-    pub av1_enc: Option<String>,
-    pub av1_dec: Option<String>,
-    /// True when GStreamer VA-API `vapostproc` passed a live 1-frame GPU scale/CSC smoke test
-    /// (enables zero-copy PipeWire `memory:DMABuf` capture and GPU scaling/BGRA->I420/NV12).
-    pub va_postproc: bool,
-}
-
-impl HwAccelCapabilities {
-    pub fn any_available(&self) -> bool {
-        self.h264_enc.is_some()
-            || self.h264_dec.is_some()
-            || self.vp8_enc.is_some()
-            || self.vp8_dec.is_some()
-            || self.vp9_enc.is_some()
-            || self.vp9_dec.is_some()
-            || self.av1_enc.is_some()
-            || self.av1_dec.is_some()
-    }
-
-    pub fn backend_family(&self) -> &'static str {
-        let first = self
-            .h264_enc
-            .as_deref()
-            .or(self.h264_dec.as_deref())
-            .or(self.vp8_enc.as_deref())
-            .or(self.vp8_dec.as_deref())
-            .or(self.vp9_enc.as_deref())
-            .or(self.vp9_dec.as_deref())
-            .or(self.av1_enc.as_deref())
-            .or(self.av1_dec.as_deref());
-        match first {
-            Some(name) if name.starts_with("vaapi") => "VA-API",
-            Some(name) if name.starts_with("va") => "VA-API",
-            Some(name) if name.starts_with("nv") => "NVENC/NVDEC",
-            Some(name) if name.starts_with("v4l2") => "V4L2-M2M",
-            Some(name) if name.starts_with("vt") => "VideoToolbox",
-            Some(name) if name.starts_with("d3d11") || name.starts_with("mf") => "D3D11/MF",
-            Some(name) if name.starts_with("qsv") => "Intel QSV",
-            _ => "Software",
-        }
-    }
-
-    /// Compact human-readable summary for the Settings UI and call diagnostics tooltip,
-    /// e.g. `"VA-API (H.264 enc/dec, VP9 dec)"` or `"Software (CPU)"`.
-    pub fn summary_label(&self) -> String {
-        if !self.any_available() {
-            return "Software (CPU)".to_string();
-        }
-        let mut codecs = Vec::new();
-        match (self.h264_enc.is_some(), self.h264_dec.is_some()) {
-            (true, true) => codecs.push("H.264 enc/dec"),
-            (true, false) => codecs.push("H.264 enc"),
-            (false, true) => codecs.push("H.264 dec"),
-            (false, false) => {}
-        }
-        match (self.vp8_enc.is_some(), self.vp8_dec.is_some()) {
-            (true, true) => codecs.push("VP8 enc/dec"),
-            (true, false) => codecs.push("VP8 enc"),
-            (false, true) => codecs.push("VP8 dec"),
-            (false, false) => {}
-        }
-        match (self.vp9_enc.is_some(), self.vp9_dec.is_some()) {
-            (true, true) => codecs.push("VP9 enc/dec"),
-            (true, false) => codecs.push("VP9 enc"),
-            (false, true) => codecs.push("VP9 dec"),
-            (false, false) => {}
-        }
-        match (self.av1_enc.is_some(), self.av1_dec.is_some()) {
-            (true, true) => codecs.push("AV1 enc/dec"),
-            (true, false) => codecs.push("AV1 enc"),
-            (false, true) => codecs.push("AV1 dec"),
-            (false, false) => {}
-        }
-        format!("{} ({})", self.backend_family(), codecs.join(", "))
-    }
 }
 
 /// Constructed GStreamer video encoder together with its metadata & live control helpers.
@@ -352,8 +218,6 @@ impl BuiltVideoDecoder {
     }
 }
 
-static HW_ACCEL_ENABLED: AtomicBool = AtomicBool::new(true);
-static HW_FORCE_DISABLED: AtomicBool = AtomicBool::new(false);
 static HW_CAPS_CACHE: OnceLock<HwAccelCapabilities> = OnceLock::new();
 static EMPTY_HW_CAPS: HwAccelCapabilities = HwAccelCapabilities {
     h264_enc: None,
@@ -367,62 +231,24 @@ static EMPTY_HW_CAPS: HwAccelCapabilities = HwAccelCapabilities {
     va_postproc: false,
 };
 
-fn env_disables_hw_accel() -> bool {
-    std::env::var("CONFLUX_HW_ACCEL").ok().is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        )
-    })
+/// Registers `conflux-media`'s GStreamer/GPU codec-support probe with `conflux-rtc` once.
+pub(crate) fn ensure_rtc_codec_support_registered() {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| {
+        conflux_rtc::register_codec_support_provider(codec_runtime_support);
+    });
 }
 
-/// Permanently disables hardware video acceleration for this process (e.g. `--no-hw-accel` CLI flag)
-/// and guarantees GPU drivers are never probed.
-pub fn force_disable_hw_accel() {
-    HW_FORCE_DISABLED.store(true, Ordering::Relaxed);
-    HW_ACCEL_ENABLED.store(false, Ordering::Relaxed);
-}
-
-/// Returns `true` when hardware acceleration was force-disabled via `--no-hw-accel` or `CONFLUX_HW_ACCEL=0`.
-pub fn is_hw_accel_force_disabled() -> bool {
-    HW_FORCE_DISABLED.load(Ordering::Relaxed) || env_disables_hw_accel()
-}
-
-/// Enables or disables hardware video acceleration globally (persisted via UI settings).
-pub fn set_hw_accel_enabled(enabled: bool) {
-    HW_ACCEL_ENABLED.store(enabled, Ordering::Relaxed);
-}
-
-/// Returns `true` when hardware video acceleration is enabled by settings and not force-disabled
-/// by `--no-hw-accel` or `CONFLUX_HW_ACCEL=0`.
-pub fn is_hw_accel_enabled() -> bool {
-    !is_hw_accel_force_disabled() && HW_ACCEL_ENABLED.load(Ordering::Relaxed)
-}
-
-/// Selects the preferred outbound video codec from verified hardware encoder capabilities.
-///
-/// Priority when hardware acceleration is enabled:
-/// 1. `H264` — broadest WebRTC/SFU/MCU interoperability and GPU silicon support (`vah264enc`,
-///    `nvh264enc`, `qsvh264enc`, `vtenc_h264`, `mfh264enc`, `v4l2h264enc`).
-/// 2. `Vp9` — hardware VP9 (`vavp9enc`, `nvvp9enc`, `qsvvp9enc`) for spatial/SVC efficiency.
-/// 3. `Vp8` — hardware VP8 (`vavp8enc`, `nvvp8enc`, `qsvvp8enc`).
-/// 4. `Av1` — hardware AV1 (`vaav1enc`, `nvav1enc`, `qsvav1enc`, `vtenc_av1`, `mfav1enc`).
-/// 5. `Vp8` — software CPU fallback when hardware acceleration is disabled (`--no-hw-accel`)
-///    or no verified hardware video encoder is available.
-pub fn preferred_hw_encode_codec(caps: &HwAccelCapabilities, hw_enabled: bool) -> VideoCodec {
-    if !hw_enabled {
-        return VideoCodec::Vp8;
-    }
-    if caps.h264_enc.is_some() {
-        VideoCodec::H264
-    } else if caps.vp9_enc.is_some() {
-        VideoCodec::Vp9
-    } else if caps.vp8_enc.is_some() {
-        VideoCodec::Vp8
-    } else if caps.av1_enc.is_some() {
-        VideoCodec::Av1
-    } else {
-        VideoCodec::Vp8
+/// Returns a complete snapshot of runtime GStreamer/GPU codec availability for `conflux-rtc`.
+pub fn codec_runtime_support() -> CodecRuntimeSupport {
+    let hw_caps = probe_capabilities().clone();
+    CodecRuntimeSupport {
+        preferred_auto_codec: preferred_auto_video_codec(),
+        av1_encode: has_av1_encode_support(),
+        av1_decode: has_av1_decode_support(),
+        h264_encode: has_h264_encode_support(),
+        h264_decode: has_h264_decode_support(),
+        hw_caps,
     }
 }
 
@@ -534,6 +360,7 @@ pub fn try_cached_active_summary_label() -> Option<String> {
 /// Must be called after `gstreamer::init()`. Returns empty capabilities without touching GPU
 /// drivers when disabled via `--no-hw-accel`, `CONFLUX_HW_ACCEL=0`, or persisted Settings.
 pub fn probe_capabilities() -> &'static HwAccelCapabilities {
+    ensure_rtc_codec_support_registered();
     if !is_hw_accel_enabled() {
         return &EMPTY_HW_CAPS;
     }

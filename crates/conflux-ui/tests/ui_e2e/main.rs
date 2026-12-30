@@ -2,13 +2,14 @@
 mod common;
 
 use conflux_core::{activate_av_bridges, start_av_negotiation};
-use conflux_media::{
-    RdpFrame, SrtpAudioTransport, SrtpEndpointConfig, SrtpVideoReceiver, SrtpVideoSender,
-    build_rtcp_receiver_report, spawn_rdp_sharer,
-};
+use conflux_media::build_rtcp_receiver_report;
 use conflux_sfb::{
     MeetingClient, MeetingEvent, MeetingState, SrtpKeyMaterial, accept_appsharing_xdata,
     parse_sdp_answer,
+};
+use conflux_sfb_media::{
+    RdpFrame, SrtpAudioTransport, SrtpEndpointConfig, SrtpVideoReceiver, SrtpVideoSender,
+    spawn_rdp_sharer,
 };
 use conflux_sfb_mock::{MockServerConfig, start_mock_server};
 use std::collections::HashMap;

@@ -628,10 +628,6 @@ impl Drop for WebRtcAudioPlayer {
     }
 }
 
-/// Bitmask flags representing LiveKit `SubscribedQualityUpdate` spatial layers requested by
-/// the SFU for our outbound camera track. Used lock-free inside `WebRtcVideoSender` to pause
-/// unsubscribed encoder branches (`valve drop=true`) at 0% encode CPU.
-pub const SIMULCAST_MASK_Q: u8 = 0b001;
-pub const SIMULCAST_MASK_H: u8 = 0b010;
-pub const SIMULCAST_MASK_F: u8 = 0b100;
-pub const SIMULCAST_MASK_ALL: u8 = SIMULCAST_MASK_Q | SIMULCAST_MASK_H | SIMULCAST_MASK_F;
+pub use conflux_rtc::simulcast::{
+    SIMULCAST_MASK_ALL, SIMULCAST_MASK_F, SIMULCAST_MASK_H, SIMULCAST_MASK_Q,
+};

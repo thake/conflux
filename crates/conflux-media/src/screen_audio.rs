@@ -262,7 +262,6 @@ mod tests {
     use crate::audio_dsp::{
         AudioProcessingConfig, NoiseSuppressionMode, new_shared_audio_processing,
     };
-    use crate::srtp_transport::{SrtpAudioTransport, SrtpEndpointConfig};
     use crate::webrtc::WebRtcMediaKind;
     use crate::webrtc_media::WebRtcMicSender;
     use std::time::Duration;
@@ -386,54 +385,5 @@ mod tests {
         );
         drop(cap);
         drop(mic);
-    }
-
-    #[test]
-    fn screen_audio_mixer_injects_into_sfb_srtp_even_when_mic_muted() {
-        crate::init().expect("GStreamer init");
-        // SAFETY: unit tests run with --test-threads=1 in this workspace
-        unsafe {
-            std::env::set_var("CONFLUX_FAKE_MEDIA", "1");
-        }
-        let key = [0x5Au8; 30];
-        let port = {
-            let s = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral UDP port");
-            s.local_addr().unwrap().port()
-        };
-        let cfg = SrtpEndpointConfig {
-            local_bind_port: port,
-            remote_host: "127.0.0.1".into(),
-            remote_port: port,
-            local_key: key,
-            remote_key: key,
-        };
-        let mut transport = SrtpAudioTransport::new(&cfg, true).expect("SrtpAudioTransport");
-        transport.start().expect("start SRTP loopback");
-        // Mute microphone completely
-        transport.set_muted(true);
-        std::thread::sleep(Duration::from_millis(350));
-        let muted_peak = transport.rx_last_peak_abs();
-        assert!(
-            muted_peak < 100,
-            "Muted SRTP audio without screen audio should be near-silent, got peak={muted_peak}"
-        );
-
-        // Start desktop screen-share audio while mic stays muted!
-        let cap = ScreenAudioCapture::start(transport.screen_audio_mixer())
-            .expect("ScreenAudioCapture start");
-        let mut active_peak = 0u32;
-        for _ in 0..20 {
-            std::thread::sleep(Duration::from_millis(50));
-            active_peak = active_peak.max(transport.rx_last_peak_abs());
-            if active_peak > 2_000 {
-                break;
-            }
-        }
-        assert!(
-            active_peak > 2_000,
-            "Decrypted G.722 SRTP loopback must carry strong screen-share audio even with mic muted (peak={active_peak})"
-        );
-        drop(cap);
-        transport.stop();
     }
 }

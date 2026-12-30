@@ -4,11 +4,9 @@ use crate::stage::{rebuild_stage, sync_popout_window};
 use crate::state::{LayoutMode, MediaState, UiMsg, VbssSessionSlot};
 use crate::theme::{DockStyle, set_dock_btn_state};
 use conflux_core::{ConferenceEvent, activate_vbss_bridge, start_vbss_negotiation_rw};
-use conflux_media::{
-    AdaptiveVideoQuality, RdpFrame, ScreenCastSession, SrtpEndpointConfig, SrtpVideoReceiver,
-    SrtpVideoSender,
-};
+use conflux_media::{AdaptiveVideoQuality, ScreenCastSession};
 use conflux_sfb::{AppSharingRole, MeetingClient, SrtpKeyMaterial};
+use conflux_sfb_media::{RdpFrame, SrtpEndpointConfig, SrtpVideoReceiver, SrtpVideoSender};
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;

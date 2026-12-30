@@ -15,9 +15,11 @@ use conflux_core::{
     activate_vbss_bridge, parse_av_answer_media, parse_vbss_answer_media, renegotiate_av_video_rw,
     start_av_negotiation_rw, start_vbss_negotiation_rw,
 };
-use conflux_media::{SrtpAudioTransport, SrtpEndpointConfig, SrtpVideoReceiver, SrtpVideoSender};
 use conflux_sfb::AppSharingRole;
 use conflux_sfb::media_negotiation::SrtpKeyMaterial;
+use conflux_sfb_media::{
+    SrtpAudioTransport, SrtpEndpointConfig, SrtpVideoReceiver, SrtpVideoSender,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;

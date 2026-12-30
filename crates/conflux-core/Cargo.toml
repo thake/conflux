@@ -7,7 +7,7 @@ publish = false
 
 [features]
 default = ["protocol-sfb", "protocol-bbb", "protocol-livekit", "protocol-cms", "protocol-jitsi", "protocol-matrix"]
-protocol-sfb = ["dep:conflux-sfb"]
+protocol-sfb = ["dep:conflux-sfb", "dep:conflux-sfb-media"]
 protocol-bbb = ["dep:conflux-bbb", "dep:conflux-livekit"]
 protocol-livekit = ["dep:conflux-livekit"]
 protocol-cms = ["dep:conflux-cms"]
@@ -17,6 +17,7 @@ protocol-matrix = ["dep:conflux-matrix", "dep:conflux-livekit"]
 [dependencies]
 conflux-common.workspace = true
 conflux-sfb = { workspace = true, optional = true }
+conflux-sfb-media = { workspace = true, optional = true }
 conflux-bbb = { workspace = true, optional = true }
 conflux-livekit = { workspace = true, optional = true }
 conflux-cms = { workspace = true, optional = true }
@@ -34,6 +35,7 @@ uuid.workspace = true
 async-trait = "0.1"
 
 [dev-dependencies]
+conflux-sfb-media.workspace = true
 conflux-sfb-mock = { path = "../conflux-sfb-mock" }
 conflux-bbb = { path = "../conflux-bbb", features = ["mock-server"] }
 conflux-cms = { path = "../conflux-cms", features = ["mock-server"] }
