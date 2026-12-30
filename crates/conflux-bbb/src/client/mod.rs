@@ -249,7 +249,7 @@ impl BbbClient {
                                     k.eq_ignore_ascii_case("passcode")
                                         || k.eq_ignore_ascii_case("access_code")
                                 })
-                                .map(|(_, v)| v.into_owned())
+                                .map(|(_, v)| v.trim().to_string())
                         })
                         .unwrap_or_default();
                     if let Ok(resp) = self
@@ -451,7 +451,10 @@ impl BbbClient {
             ws_cookie.as_deref(),
         )
         .await?;
-        info!(ws = %parsed.ws_graphql_url, "Connected to BigBlueButton 3.0 GraphQL WebSocket");
+        info!(
+            ws = %conflux_common::redact_url_secrets(&parsed.ws_graphql_url),
+            "Connected to BigBlueButton 3.0 GraphQL WebSocket"
+        );
 
         // Reset shared state and store SFU/LiveKit endpoints + detected version for media negotiation
         {
@@ -830,4 +833,31 @@ impl BbbClient {
         });
         Ok(())
     }
+
+    #[cfg(test)]
+    pub(crate) async fn seed_breakout_test_room(
+        &self,
+        origin: &str,
+        room_id: &str,
+        room_name: &str,
+        join_url: &str,
+    ) {
+        let mut s = self.shared.write().await;
+        s.origin = origin.to_string();
+        s.breakout_rooms.push(BbbBreakoutRoom {
+            id: room_id.to_string(),
+            name: room_name.to_string(),
+            sequence: 1,
+            duration_secs: 600,
+            remaining_secs: Some(600),
+            is_free_join: true,
+            join_url: Some(join_url.to_string()),
+            participants: Vec::new(),
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn normalize_bbb_resource_url(raw: &str, origin: &str) -> String {
+    transport::normalize_bbb_resource_url(raw, origin)
 }

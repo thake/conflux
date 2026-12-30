@@ -569,3 +569,67 @@ async fn sfb_webticket_session_sends_webticket_headers_across_post_201_chat_typi
     }
     srv.abort();
 }
+
+#[tokio::test]
+async fn sfb_ucwa_errors_redact_query_secrets() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        for _ in 0..3 {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let mut b = [0u8; 2048];
+            let _ = s.read(&mut b).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail")
+                .await;
+        }
+    });
+
+    let client = MeetingClient::new().unwrap();
+    let err1 = client
+        .ucwa
+        .discover_oauth_challenge(&format!(
+            "http://127.0.0.1:{port}/ucwa/oauth/v1/applications?token=SECRET_TOK_1"
+        ))
+        .await
+        .expect_err("401/500 without challenge must fail");
+    assert!(
+        !err1.to_string().contains("SECRET_TOK_1"),
+        "discover_oauth_challenge leaked query token: {err1}"
+    );
+
+    let err2 = client
+        .ucwa
+        .request_anonymous_token(
+            &format!("http://127.0.0.1:{port}/WebTicket/oauthtoken?secret=SECRET_TOK_2"),
+            "sip:alice@example.com;gruu;opaque=app:conf:focus:id:1",
+            None,
+        )
+        .await
+        .expect_err("500 token request must fail");
+    assert!(
+        !err2.to_string().contains("SECRET_TOK_2"),
+        "request_anonymous_token leaked query secret: {err2}"
+    );
+
+    let err3 = client
+        .ucwa
+        .request_anonymous_webticket(
+            &format!(
+                "http://127.0.0.1:{port}/WebTicket/WebTicketService.svc/Anon?secret=SECRET_TOK_3"
+            ),
+            &format!("http://127.0.0.1:{port}/ucwa/v1/applications"),
+            "sip:alice@example.com;gruu;opaque=app:conf:focus:id:1",
+            None,
+        )
+        .await
+        .expect_err("500 webticket request must fail");
+    assert!(
+        !err3.to_string().contains("SECRET_TOK_3"),
+        "request_anonymous_webticket leaked query secret: {err3}"
+    );
+
+    srv.abort();
+}

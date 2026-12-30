@@ -42,10 +42,23 @@ pub(super) fn build_bbb_http_client(cookie_jar: Arc<reqwest::cookie::Jar>) -> Re
 
 pub(super) fn normalize_bbb_resource_url(raw: &str, origin: &str) -> String {
     let trimmed = raw.trim();
+    if trimmed.starts_with("//") {
+        let scheme = origin.split("://").next().unwrap_or("https");
+        return format!("{scheme}:{trimmed}");
+    }
     if trimmed.starts_with('/') {
         return format!("{origin}{trimmed}");
     }
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+    let has_http_scheme = trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    if !has_http_scheme {
+        if url::Url::parse(trimmed).is_ok() {
+            return trimmed.to_string();
+        }
         return format!("{origin}/{trimmed}");
     }
     if let (Ok(parsed), Ok(base)) = (url::Url::parse(trimmed), url::Url::parse(origin))
@@ -118,7 +131,12 @@ pub(super) async fn connect_graphql_ws(
         conflux_common::proxy::DEFAULT_CONNECT_TIMEOUT,
     )
     .await
-    .map_err(|e| BbbError::WebSocket(format!("GraphQL WS connect failed: {e}")))?;
+    .map_err(|e| {
+        BbbError::WebSocket(format!(
+            "GraphQL WS connect failed: {}",
+            crate::url::redact_untrusted_url(&e.to_string())
+        ))
+    })?;
     let (mut ws_sink, mut ws_source) = ws_stream.split();
 
     let init_msg = json!({
@@ -133,7 +151,7 @@ pub(super) async fn connect_graphql_ws(
         }
     });
     debug!(
-        ws_url = %ws_graphql_url,
+        ws_url = %crate::url::redact_untrusted_url(ws_graphql_url),
         has_cookie = ws_cookie.is_some(),
         "Sending BBB GraphQL connection_init"
     );

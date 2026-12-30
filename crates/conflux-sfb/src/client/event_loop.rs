@@ -98,7 +98,10 @@ impl MeetingClient {
                                     let mut guard = session.write().await;
                                     if let Some(sess) = guard.as_mut() {
                                         sess.renegotiations_url = Some(full.clone());
-                                        info!(renegotiations_url = %full, "Conference renegotiations endpoint ready");
+                                        info!(
+                                            renegotiations_url = %conflux_common::redact_url_secrets(&full),
+                                            "Conference renegotiations endpoint ready"
+                                        );
                                     }
                                     drop(guard);
                                     // Drain any remote participantVideo MSI fetches deferred until AV is established
@@ -206,7 +209,10 @@ impl MeetingClient {
                                 let mut guard = session.write().await;
                                 if let Some(sess) = guard.as_mut() {
                                     sess.add_application_sharing_url = Some(full.clone());
-                                    info!(add_application_sharing_url = %full, "Conference addApplicationSharing endpoint ready");
+                                    info!(
+                                        add_application_sharing_url = %conflux_common::redact_url_secrets(&full),
+                                        "Conference addApplicationSharing endpoint ready"
+                                    );
                                 }
                             }
                         }
@@ -227,7 +233,10 @@ impl MeetingClient {
                                 let mut guard = session.write().await;
                                 if let Some(sess) = guard.as_mut() {
                                     sess.app_sharing_renegotiations_url = Some(full.clone());
-                                    info!(app_sharing_renegotiations_url = %full, "Conference applicationSharing renegotiations endpoint ready");
+                                    info!(
+                                        app_sharing_renegotiations_url = %conflux_common::redact_url_secrets(&full),
+                                        "Conference applicationSharing renegotiations endpoint ready"
+                                    );
                                 }
                             }
                         }
@@ -245,7 +254,10 @@ impl MeetingClient {
                             let mut s = session.write().await;
                             if let Some(active) = s.as_mut() {
                                 if let Some(sm) = batch.discovered_send_message_url {
-                                    info!(send_message_url = %sm, "Meeting chat sendMessage endpoint ready");
+                                    info!(
+                                        send_message_url = %conflux_common::redact_url_secrets(&sm),
+                                        "Meeting chat sendMessage endpoint ready"
+                                    );
                                     active.send_message_url = Some(sm);
                                 }
                                 if let Some(sit) = batch.discovered_set_is_typing_url {
@@ -275,11 +287,17 @@ impl MeetingClient {
                                     });
                                 }
                                 if let Some(aav) = batch.discovered_add_audio_video_url {
-                                    info!(add_audio_video_url = %aav, "Conference addAudioVideo endpoint ready");
+                                    info!(
+                                        add_audio_video_url = %conflux_common::redact_url_secrets(&aav),
+                                        "Conference addAudioVideo endpoint ready"
+                                    );
                                     active.add_audio_video_url = Some(aav);
                                 }
                                 if let Some(aas) = batch.discovered_add_application_sharing_url {
-                                    info!(add_application_sharing_url = %aas, "Conference addApplicationSharing endpoint ready");
+                                    info!(
+                                        add_application_sharing_url = %conflux_common::redact_url_secrets(&aas),
+                                        "Conference addApplicationSharing endpoint ready"
+                                    );
                                     active.add_application_sharing_url = Some(aas);
                                 }
                                 if let Some(stop_as) = batch.discovered_stop_application_sharing_url

@@ -73,13 +73,25 @@ impl MeetingProvider for JitsiProvider {
         jitsi_capabilities(true)
     }
 
+    fn owns_custom_scheme(&self, raw_url: &str) -> bool {
+        let lower = raw_url.trim().to_ascii_lowercase();
+        lower.starts_with("jitsi://") || lower.starts_with("org.jitsi.meet://")
+    }
+
     fn matches_url(&self, url: &str) -> u8 {
         JitsiMeetingUrl::match_score(url)
     }
 
     fn url_requests_e2ee(&self, raw_url: &str) -> bool {
+        let lower = raw_url.to_ascii_lowercase();
         conflux_common::has_generic_e2ee_url_flag(raw_url)
-            || raw_url.to_ascii_lowercase().contains("config.e2ee")
+            || (lower.contains("config.e2ee")
+                && !lower.contains("config.e2ee=false")
+                && !lower.contains("config.e2ee=0")
+                && !lower.contains("config.e2eeenabled=false")
+                && !lower.contains("config.e2eeenabled=0")
+                && !lower.contains("config.e2ee.enabled=false")
+                && !lower.contains("config.e2ee.enabled=0"))
     }
 
     fn error_requests_passcode(&self, err: &str) -> bool {

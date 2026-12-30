@@ -28,3 +28,9 @@ pub enum CmsError {
     #[error("CMS protocol error: {0}")]
     Protocol(String),
 }
+
+impl From<reqwest::Error> for CmsError {
+    fn from(e: reqwest::Error) -> Self {
+        Self::Http(e.without_url().to_string())
+    }
+}

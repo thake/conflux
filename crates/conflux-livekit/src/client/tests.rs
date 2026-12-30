@@ -411,3 +411,27 @@ async fn livekit_add_track_with_simulcast_codec_declares_vp9_spatial_layers() {
     client.leave().await.unwrap();
     server.shutdown();
 }
+
+#[test]
+fn livekit_client_build_rtc_url_handles_mixed_case_scheme_and_redacts_secrets() {
+    let url = LiveKitClient::build_rtc_url("HTTPS://livekit.example.com/livekit/", "tok123", true)
+        .expect("mixed-case HTTPS scheme must normalize to wss://");
+    assert!(url.starts_with("wss://livekit.example.com/livekit/rtc?"));
+
+    let err = LiveKitClient::build_rtc_url("https://user:topsecret@bad host", "tok123", true)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !err.contains("topsecret"),
+        "build_rtc_url error leaked userinfo secret: {err}"
+    );
+
+    let sanitized = crate::url::redact_embedded_url_secrets(
+        "HTTP error for wss://user:pwsecret@lk.example.com/rtc?access_token=jwtsecret123&sdk=js",
+    );
+    assert!(
+        !sanitized.contains("pwsecret") && !sanitized.contains("jwtsecret123"),
+        "WS error redaction leaked secret: {sanitized}"
+    );
+    assert!(sanitized.contains("sdk=js"));
+}

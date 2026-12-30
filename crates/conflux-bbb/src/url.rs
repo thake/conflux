@@ -40,7 +40,7 @@ impl BbbMeetingUrl {
     }
     pub fn parse(raw: &str) -> Result<Self> {
         let trimmed = raw.trim();
-        let safe_raw = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+        let safe_raw = redact_untrusted_url(trimmed);
         let parsed =
             Url::parse(trimmed).map_err(|e| BbbError::InvalidUrl(format!("{safe_raw}: {e}")))?;
         let scheme = parsed.scheme();
@@ -63,33 +63,28 @@ impl BbbMeetingUrl {
         let session_token = parsed
             .query_pairs()
             .find(|(k, _)| k.eq_ignore_ascii_case("sessionToken"))
-            .map(|(_, v)| v.into_owned())
+            .map(|(_, v)| v.trim().to_string())
             .filter(|v| !v.is_empty());
 
         let path = parsed.path();
-        let room_slug = if let Some(rest) = path.strip_prefix("/b/") {
-            rest.split('/')
-                .next()
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        } else if let Some(rest) = path.strip_prefix("/rooms/") {
-            rest.split('/')
-                .next()
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        } else if let Some(rest) = path.strip_prefix("/demo/") {
-            rest.split('/')
-                .next()
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        } else {
-            None
+        let path_lower = path.to_ascii_lowercase();
+        let mut segs = path.trim_start_matches('/').split('/');
+        let room_slug = match (segs.next(), segs.next()) {
+            (Some(prefix), Some(slug))
+                if !slug.is_empty()
+                    && (prefix.eq_ignore_ascii_case("b")
+                        || prefix.eq_ignore_ascii_case("rooms")
+                        || prefix.eq_ignore_ascii_case("demo")) =>
+            {
+                Some(slug.to_string())
+            }
+            _ => None,
         };
 
         let looks_like_bbb = session_token.is_some()
             || room_slug.is_some()
-            || path.contains("/html5client")
-            || path.contains("/bigbluebutton/")
+            || path_lower.contains("/html5client")
+            || path_lower.contains("/bigbluebutton/")
             || host.to_ascii_lowercase().contains("bbb")
             || host.to_ascii_lowercase().contains("bigbluebutton");
 
@@ -113,17 +108,34 @@ impl BbbMeetingUrl {
 
     /// Returns a URL matching confidence score (`0..=100`) for protocol auto-detection.
     pub fn match_score(raw: &str) -> u8 {
-        let lower = raw.trim().to_ascii_lowercase();
-        if lower.contains("/html5client")
-            || lower.contains("/bigbluebutton/")
-            || lower.contains("sessiontoken=")
-        {
+        let trimmed = raw.trim();
+        let Ok(parsed) = Url::parse(trimmed) else {
+            return 0;
+        };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return 0;
+        }
+        let path = parsed.path().to_ascii_lowercase();
+        let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        let has_session_token = parsed
+            .query_pairs()
+            .any(|(k, v)| k.eq_ignore_ascii_case("sessionToken") && !v.trim().is_empty());
+        if path.contains("/html5client") || path.contains("/bigbluebutton/") || has_session_token {
             return 95;
         }
-        if lower.contains("/b/") || lower.contains("/rooms/") || lower.contains("/demo/") {
+        let has_livekit_token = parsed.query_pairs().any(|(k, v)| {
+            (k.eq_ignore_ascii_case("token") || k.eq_ignore_ascii_case("access_token"))
+                && !v.trim().is_empty()
+        });
+        if path.starts_with("/b/")
+            || (path.starts_with("/rooms/") && !has_livekit_token)
+            || path.starts_with("/demo/")
+        {
             return 85;
         }
-        if (lower.contains("bbb.") || lower.contains("bigbluebutton")) && Self::parse(raw).is_ok() {
+        if (host.contains("bbb.") || host.starts_with("bbb") || host.contains("bigbluebutton"))
+            && Self::parse(trimmed).is_ok()
+        {
             return 75;
         }
         0
@@ -133,48 +145,50 @@ impl BbbMeetingUrl {
     /// `/api/join` URL (only when `checksum=` is also present, since unsigned links allow
     /// custom user-chosen names).
     pub fn extract_signed_full_name(raw_url: &str) -> Option<String> {
-        let query = raw_url.trim().split_once('?')?.1.split('#').next()?;
+        let parsed = Url::parse(raw_url.trim()).ok()?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return None;
+        }
+        if !parsed
+            .path()
+            .to_ascii_lowercase()
+            .contains("/bigbluebutton/api/join")
+        {
+            return None;
+        }
         let mut full_name: Option<String> = None;
         let mut has_checksum = false;
-        for pair in query.split('&') {
-            let Some((k, v)) = pair.split_once('=') else {
-                continue;
-            };
-            if k.eq_ignore_ascii_case("fullName") && !v.is_empty() {
-                full_name = Some(percent_decode_query_value(v));
-            } else if k.eq_ignore_ascii_case("checksum") && !v.is_empty() {
+        for (k, v) in parsed.query_pairs() {
+            if k.eq_ignore_ascii_case("fullName") {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    full_name = Some(trimmed.to_string());
+                }
+            } else if k.eq_ignore_ascii_case("checksum") && !v.trim().is_empty() {
                 has_checksum = true;
             }
         }
-        if has_checksum {
-            full_name.filter(|s| !s.trim().is_empty())
-        } else {
-            None
-        }
+        if has_checksum { full_name } else { None }
     }
 }
 
-fn percent_decode_query_value(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-        } else if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(b) = u8::from_str_radix(hex, 16)
-        {
-            out.push(b);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
+pub(crate) fn redact_untrusted_url(raw: &str) -> String {
+    let redacted = conflux_common::redact_url_secrets(raw);
+    if Url::parse(raw.trim()).is_ok() {
+        return redacted;
     }
-    String::from_utf8_lossy(&out).trim().to_string()
+    let Some((scheme, rest)) = redacted.split_once("://") else {
+        return redacted;
+    };
+    let (authority, suffix) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if let Some((_, host)) = authority.rsplit_once('@') {
+        format!("{scheme}://[REDACTED]@{host}{suffix}")
+    } else {
+        redacted
+    }
 }
 
 #[cfg(test)]
@@ -236,6 +250,102 @@ mod tests {
                 "https://bbb.example.org/bigbluebutton/api/join?fullName=Unsigned&meetingID=m1"
             ),
             None
+        );
+    }
+
+    #[test]
+    fn parse_redacts_userinfo_secrets_and_rejects_whitespace_session_token() {
+        let err1 = BbbMeetingUrl::parse(
+            "https://alice:topsecret@bad host/html5client?sessionToken=tok123",
+        )
+        .expect_err("malformed URL with space in host must fail");
+        assert!(
+            !err1.to_string().contains("topsecret") && !err1.to_string().contains("tok123"),
+            "InvalidUrl leaked secret: {err1}"
+        );
+
+        let err2 = BbbMeetingUrl::parse("https://alice:topsecret@example.org/notbbb")
+            .expect_err("non-BBB URL must fail");
+        assert!(
+            !err2.to_string().contains("topsecret"),
+            "non-BBB InvalidUrl leaked userinfo secret: {err2}"
+        );
+
+        let u = BbbMeetingUrl::parse("https://bbb.example.org/html5client/?sessionToken=%20%20")
+            .unwrap();
+        assert_eq!(u.session_token, None);
+
+        let u_empty =
+            BbbMeetingUrl::parse("https://bbb.example.org/html5client/?sessionToken=").unwrap();
+        assert_eq!(u_empty.session_token, None);
+    }
+
+    #[test]
+    fn match_score_ignores_query_and_fragment_substrings_and_non_http_schemes() {
+        assert_eq!(
+            BbbMeetingUrl::match_score("https://example.org/meeting/5543327?redirect=/b/other"),
+            0
+        );
+        assert_eq!(
+            BbbMeetingUrl::match_score("https://example.org/docs#ref=/rooms/1"),
+            0
+        );
+        assert_eq!(
+            BbbMeetingUrl::match_score("https://example.org/?sessionToken="),
+            0
+        );
+        assert_eq!(
+            BbbMeetingUrl::match_score("javascript://bbb.example.org/b/room"),
+            0
+        );
+        assert!(BbbMeetingUrl::match_score("HTTPS://[::1]:8443/b/demo-room") >= 80);
+    }
+
+    #[test]
+    fn extract_signed_full_name_validates_bbb_join_url_and_non_empty_checksum() {
+        assert_eq!(
+            BbbMeetingUrl::extract_signed_full_name(
+                "https://bbb.example.org/bigbluebutton/api/join?fullName=Alice&checksum=%20%20"
+            ),
+            None
+        );
+        assert_eq!(
+            BbbMeetingUrl::extract_signed_full_name(
+                "https://bbb.example.org/bigbluebutton/api/join?fullName=%20%20&checksum=abc123"
+            ),
+            None
+        );
+        assert_eq!(
+            BbbMeetingUrl::extract_signed_full_name(
+                "https://meet.jit.si/room?fullName=Evil&checksum=abc123"
+            ),
+            None
+        );
+        assert_eq!(
+            BbbMeetingUrl::extract_signed_full_name("not-a-url?fullName=Evil&checksum=abc123"),
+            None
+        );
+        assert_eq!(
+            BbbMeetingUrl::extract_signed_full_name(
+                "https://bbb.example.org/b/room?fullName=Evil&checksum=abc123"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn regression_uppercase_path_matched_by_match_score_must_parse() {
+        let raw_b = "https://conf.school.edu/B/ada-lov-123";
+        assert!(BbbMeetingUrl::match_score(raw_b) >= 80);
+        let parsed_b = BbbMeetingUrl::parse(raw_b)
+            .expect("URL matched by match_score(/B/...) must also parse");
+        assert_eq!(parsed_b.room_slug.as_deref(), Some("ada-lov-123"));
+
+        let raw_html5 = "https://conf.school.edu/HTML5CLIENT/";
+        assert!(BbbMeetingUrl::match_score(raw_html5) >= 90);
+        assert!(
+            BbbMeetingUrl::parse(raw_html5).is_ok(),
+            "URL matched by match_score(/HTML5CLIENT/) must also parse"
         );
     }
 }

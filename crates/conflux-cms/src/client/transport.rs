@@ -307,9 +307,12 @@ pub(super) async fn connect_ws(
     origin: &str,
     cookie: Option<&str>,
 ) -> Result<WsStream> {
-    let mut req = ws_url
-        .into_client_request()
-        .map_err(|e| CmsError::WebSocket(format!("invalid WS request {ws_url}: {e}")))?;
+    let mut req = ws_url.into_client_request().map_err(|e| {
+        CmsError::WebSocket(format!(
+            "invalid WS request {}: {e}",
+            crate::url::redact_untrusted_url(ws_url)
+        ))
+    })?;
     let headers = req.headers_mut();
     headers.insert("Pragma", HeaderValue::from_static("no-cache"));
     headers.insert("Cache-Control", HeaderValue::from_static("no-cache"));
@@ -340,7 +343,11 @@ pub(super) async fn connect_ws(
         conflux_common::proxy::connect_ws_with_proxy(req, Some(ws_cfg), Duration::from_secs(10))
             .await
             .map_err(|e| {
-                CmsError::WebSocket(format!("WebSocket connect failed ({ws_url}): {e}"))
+                CmsError::WebSocket(format!(
+                    "WebSocket connect failed ({}): {}",
+                    crate::url::redact_untrusted_url(ws_url),
+                    crate::url::redact_untrusted_url(&e.to_string())
+                ))
             })?;
     Ok(stream)
 }

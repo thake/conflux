@@ -92,17 +92,20 @@ impl LiveKitClient {
         auto_subscribe: bool,
         reconnect_sid: Option<&str>,
     ) -> Result<String> {
-        let mut normalized = base_url.trim().trim_end_matches('/').to_string();
-        if let Some(rest) = normalized.strip_prefix("https://") {
-            normalized = format!("wss://{rest}");
-        } else if let Some(rest) = normalized.strip_prefix("http://") {
-            normalized = format!("ws://{rest}");
-        }
-        if !normalized.ends_with("/rtc") {
+        let trimmed = base_url.trim().trim_end_matches('/');
+        let lower = trimmed.to_ascii_lowercase();
+        let mut normalized = if lower.starts_with("https://") {
+            format!("wss://{}", &trimmed[8..])
+        } else if lower.starts_with("http://") {
+            format!("ws://{}", &trimmed[7..])
+        } else {
+            trimmed.to_string()
+        };
+        if !normalized.to_ascii_lowercase().ends_with("/rtc") {
             normalized.push_str("/rtc");
         }
         let mut parsed = Url::parse(&normalized).map_err(|e| {
-            let safe = conflux_common::redact_url_query(base_url);
+            let safe = crate::url::redact_url_for_error(base_url);
             LiveKitError::InvalidUrl(format!("Invalid LiveKit URL '{safe}': {e}"))
         })?;
         let host = parsed
@@ -177,7 +180,10 @@ impl LiveKitClient {
             conflux_common::proxy::DEFAULT_CONNECT_TIMEOUT,
         )
         .await
-        .map_err(|e| LiveKitError::WebSocket(format!("LiveKit WS connect failed: {e}")))?;
+        .map_err(|e| {
+            let safe_err = crate::url::redact_embedded_url_secrets(&e.to_string());
+            LiveKitError::WebSocket(format!("LiveKit WS connect failed: {safe_err}"))
+        })?;
         let (mut ws_sink, mut ws_source) = ws_stream.split();
 
         let (events_tx, events_rx) = broadcast::channel(256);
@@ -208,8 +214,9 @@ impl LiveKitClient {
                         )));
                     }
                     Err(e) => {
+                        let safe_err = crate::url::redact_embedded_url_secrets(&e.to_string());
                         return Err(LiveKitError::WebSocket(format!(
-                            "LiveKit WS read error: {e}"
+                            "LiveKit WS read error: {safe_err}"
                         )));
                     }
                     _ => {}
@@ -383,8 +390,10 @@ impl LiveKitClient {
                                     break "WebSocket stream ended".into();
                                 }
                                 Some(Err(e)) => {
-                                    warn!(error = %e, "LiveKit WS read error");
-                                    break e.to_string();
+                                    let safe_err =
+                                        crate::url::redact_embedded_url_secrets(&e.to_string());
+                                    warn!(error = %safe_err, "LiveKit WS read error");
+                                    break safe_err;
                                 }
                                 _ => {}
                             }

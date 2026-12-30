@@ -72,7 +72,10 @@ impl UcwaClient {
                 truncate_error_excerpt(&body)
             )));
         }
-        info!(url = %url, "Sent UCWA audioVideoSession renegotiation SDP offer");
+        info!(
+            url = %conflux_common::redact_url_secrets(&url),
+            "Sent UCWA audioVideoSession renegotiation SDP offer"
+        );
         Ok(())
     }
 
@@ -149,7 +152,10 @@ impl UcwaClient {
                 truncate_error_excerpt(&body)
             )));
         }
-        info!(url = %url, "Sent UCWA applicationSharingSession renegotiation SDP offer");
+        info!(
+            url = %conflux_common::redact_url_secrets(&url),
+            "Sent UCWA applicationSharingSession renegotiation SDP offer"
+        );
         Ok(())
     }
 
@@ -174,7 +180,10 @@ impl UcwaClient {
                 truncate_error_excerpt(&body)
             )));
         }
-        info!(url = %stop_url, "Terminated UCWA applicationSharing session");
+        info!(
+            url = %conflux_common::redact_url_secrets(stop_url),
+            "Terminated UCWA applicationSharing session"
+        );
         Ok(())
     }
 

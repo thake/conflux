@@ -55,11 +55,6 @@ impl std::fmt::Debug for CmsMeetingUrl {
     }
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    let h = host.trim_matches(['[', ']']);
-    h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
-}
-
 /// Checks whether a path segment looks like a BCP-47 locale tag:
 /// - `de`, `en`, `fr`, `es`, ... (2-letter ISO 639-1)
 /// - `de-DE`, `en-US`, `fr-CA`, `es-419`, `de_CH` (`<lang>-<region>` / `<lang>_<region>`)
@@ -170,13 +165,19 @@ impl CmsMeetingUrl {
             return Err(CmsError::InvalidUrl("URL is empty".into()));
         }
 
-        let (explicit_scheme, normalized_raw) = if let Some(rest) = trimmed
-            .strip_prefix("cms://")
-            .or_else(|| trimmed.strip_prefix("CMS://"))
+        let (explicit_scheme, normalized_raw) = if trimmed
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("cms://"))
         {
-            let host_part = rest.split('/').next().unwrap_or("");
-            let host_only = host_part.split(':').next().unwrap_or("");
-            let scheme = if is_loopback_host(host_only) {
+            let rest = &trimmed[6..];
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            let host_port = authority.rsplit('@').next().unwrap_or("");
+            let host_only = if let Some(after_bracket) = host_port.strip_prefix('[') {
+                after_bracket.split(']').next().unwrap_or("")
+            } else {
+                host_port.split(':').next().unwrap_or("")
+            };
+            let scheme = if conflux_common::is_loopback_host(host_only) {
                 "http"
             } else {
                 "https"
@@ -243,8 +244,9 @@ impl CmsMeetingUrl {
                 numeric_id = Some((*id_seg).to_string());
             } else {
                 let decoded = percent_decode_basic(id_seg);
-                if decoded.contains('@') {
-                    uri = Some(decoded);
+                let trimmed_uri = decoded.trim();
+                if !trimmed_uri.is_empty() && trimmed_uri.contains('@') {
+                    uri = Some(trimmed_uri.to_string());
                 }
             }
         }
@@ -373,6 +375,25 @@ impl CmsMeetingUrl {
     }
 }
 
+pub(crate) fn redact_untrusted_url(raw: &str) -> String {
+    let redacted = conflux_common::redact_url_secrets(raw);
+    if Url::parse(raw.trim()).is_ok() {
+        return redacted;
+    }
+    let Some((scheme, rest)) = redacted.split_once("://") else {
+        return redacted;
+    };
+    let (authority, suffix) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if let Some((_, host)) = authority.rsplit_once('@') {
+        format!("{scheme}://[REDACTED]@{host}{suffix}")
+    } else {
+        redacted
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,5 +509,34 @@ mod tests {
         let summary = u.redacted_summary();
         assert!(!summary.contains("9850559056"));
         assert!(summary.contains("REDACTED"));
+    }
+
+    #[test]
+    fn parses_mixed_case_cms_scheme_ipv6_loopback_and_empty_secrets() {
+        let u_ipv6 = CmsMeetingUrl::parse("cms://[::1]:9000/meeting/9999?passcode=1111").unwrap();
+        assert_eq!(u_ipv6.origin, "http://[::1]:9000");
+        assert_eq!(u_ipv6.ws_url(), "ws://[::1]:9000/websockify/");
+
+        let u_mixed = CmsMeetingUrl::parse("Cms://[::1]:9000/meeting/9999?passcode=1111").unwrap();
+        assert_eq!(u_mixed.origin, "http://[::1]:9000");
+
+        let u_userinfo =
+            CmsMeetingUrl::parse("cms://user:pass@localhost:9000/meeting/9999").unwrap();
+        assert_eq!(u_userinfo.origin, "http://localhost:9000");
+
+        let u_ws = CmsMeetingUrl::parse(
+            "HTTPS://CMS.EXAMPLE.COM/en-US/meeting/5543327?passcode=%20%20&secret=%20%20",
+        )
+        .unwrap();
+        assert_eq!(u_ws.origin, "https://cms.example.com");
+        assert_eq!(u_ws.passcode, None);
+        assert_eq!(u_ws.secret, None);
+
+        let u_red = CmsMeetingUrl::parse(
+            "https://cms.example.com/en-US/meeting/5543327?passcode=[REDACTED]&secret=[REDACTED]",
+        )
+        .unwrap();
+        assert_eq!(u_red.passcode, None);
+        assert_eq!(u_red.secret, None);
     }
 }

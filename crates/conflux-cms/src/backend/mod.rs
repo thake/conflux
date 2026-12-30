@@ -177,6 +177,13 @@ impl MeetingProvider for CmsProvider {
         cms_capabilities(false)
     }
 
+    fn owns_custom_scheme(&self, raw_url: &str) -> bool {
+        raw_url
+            .trim()
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("cms://"))
+    }
+
     fn matches_url(&self, url: &str) -> u8 {
         CmsMeetingUrl::match_score(url)
     }

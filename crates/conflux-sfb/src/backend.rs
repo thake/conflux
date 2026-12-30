@@ -75,23 +75,31 @@ impl MeetingProvider for SfbProvider {
             .strip_prefix("lync15classic:")
             .or_else(|| lower_prefix.strip_prefix("lync15:"))
             .or_else(|| lower_prefix.strip_prefix("lync:"))
-            .or_else(|| lower_prefix.strip_prefix("sfb:"))?;
+            .or_else(|| lower_prefix.strip_prefix("sfb:"))
+            .or_else(|| lower_prefix.strip_prefix("conf:"))?;
         s = &s[s.len() - stripped.len()..];
         if let Some((prefix, query)) = s.split_once('?')
             && prefix
                 .trim()
                 .trim_start_matches('/')
                 .eq_ignore_ascii_case("confjoin")
-            && let Some(val) = query.split('&').find_map(|pair| {
-                let (k, v) = pair.split_once('=')?;
-                percent_decode_lossy(k)
-                    .eq_ignore_ascii_case("url")
-                    .then_some(v)
-            })
         {
-            return Some(percent_decode_lossy(val));
+            return query.split('&').find_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                if percent_decode_lossy(k).eq_ignore_ascii_case("url") {
+                    let decoded = percent_decode_lossy(v);
+                    let trimmed = decoded.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                } else {
+                    None
+                }
+            });
         }
-        Some(s.to_string())
+        if s.starts_with("//") {
+            return Some(format!("https:{s}"));
+        }
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -109,32 +117,40 @@ impl MeetingProvider for SfbProvider {
         {
             return 100;
         }
-        // Avoid claiming BigBlueButton, LiveKit, or Cisco Meeting Server URLs
+        // Avoid claiming BigBlueButton, LiveKit, Cisco Meeting Server, Jitsi, or Matrix URLs
         if lower.contains("/html5client")
             || lower.contains("/bigbluebutton/")
             || lower.contains("sessiontoken=")
             || lower.contains("/b/")
+            || lower.contains("/rooms/")
             || lower.contains("/invited.sf")
             || lower.contains("/meeting/")
             || lower.contains("access_token=")
             || lower.ends_with("/rtc")
+            || lower.contains("livekit")
+            || lower.contains("meet.jit.si")
+            || lower.contains(".jit.si")
+            || lower.contains("/xmpp-websocket")
+            || lower.contains("call.element.io")
+            || lower.contains("/_matrix/")
+            || lower.contains("/room/")
+            || lower.contains("#/room/")
         {
             return 0;
         }
         if let Ok(parsed) = MeetingUrl::parse(url) {
-            if lower.contains("meet.")
-                || lower.contains("lync")
-                || lower.contains("sfb")
+            let host_lower = parsed.host.to_ascii_lowercase();
+            if host_lower.contains("meet.")
+                || host_lower.contains("lync")
+                || host_lower.contains("sfb")
                 || lower.contains("?sl=")
                 || lower.contains("&sl=")
                 || lower.contains("/meet/")
             {
                 return 80;
             }
-            // Local loopback mock SfB URLs (`http://127.0.0.1:<port>/<organizer>/<meetingId>`)
-            if matches!(parsed.host.as_str(), "127.0.0.1" | "localhost" | "::1")
-                && parsed.meeting_id.is_some()
-            {
+            // Local loopback mock SfB URLs (`http://127.0.0.1:<port>/<organizer>/<meetingId>`, `http://[::1]:<port>/...`)
+            if conflux_common::is_loopback_host(&parsed.host) && parsed.meeting_id.is_some() {
                 return 45;
             }
         }
@@ -564,4 +580,52 @@ fn percent_decode_lossy(input: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use conflux_core::ProtocolRegistry;
+
+    #[test]
+    fn sfb_provider_unwraps_sfb_and_lync_double_slash_urls_for_host_key() {
+        let mut reg = ProtocolRegistry::new();
+        reg.register(Box::new(SfbProvider));
+
+        assert_eq!(
+            reg.extract_host_key("sfb://meet.example.com/alice/1234")
+                .as_deref(),
+            Some("meet.example.com")
+        );
+        assert_eq!(
+            reg.extract_host_key("LYNC://meet.example.com:8443/alice/1234")
+                .as_deref(),
+            Some("meet.example.com:8443")
+        );
+        assert_eq!(
+            SfbProvider.unwrap_url_for_host_key("lync15:confjoin?url="),
+            None
+        );
+        assert_eq!(
+            SfbProvider.unwrap_url_for_host_key("lync15:confjoin?url=%20%20"),
+            None
+        );
+    }
+
+    #[test]
+    fn sfb_provider_matches_url_excludes_jitsi_matrix_livekit_and_supports_ipv6_loopback() {
+        let p = SfbProvider;
+        assert_eq!(
+            p.matches_url("https://meet.livekit.io/rooms/standup?token=xyz"),
+            0
+        );
+        assert_eq!(p.matches_url("https://meet.jit.si/org/room"), 0);
+        assert_eq!(p.matches_url("https://call.element.io/meet/room"), 0);
+        assert_eq!(
+            p.matches_url("https://example.org/_matrix/client/meet/room"),
+            0
+        );
+        assert!(p.matches_url("http://[::1]:8443/alice/MOCK1") > 0);
+        assert!(p.matches_url("HTTPS://MEET.EXAMPLE.COM/alice/ABCD1234") >= 80);
+    }
 }

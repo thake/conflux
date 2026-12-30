@@ -304,7 +304,7 @@ impl MatrixClient {
                     hs_url = u.as_str().trim_end_matches('/').to_string();
                 } else {
                     warn!(
-                        url = %conflux_common::redact_url_query(candidate),
+                        url = %crate::url::redact_url_for_error(candidate),
                         "Ignoring unsafe Matrix .well-known homeserver base_url"
                     );
                 }
@@ -333,7 +333,7 @@ impl MatrixClient {
                             break;
                         }
                         warn!(
-                            url = %conflux_common::redact_url_query(candidate),
+                            url = %crate::url::redact_url_for_error(candidate),
                             "Ignoring unsafe Matrix .well-known livekit_service_url"
                         );
                     }
@@ -531,7 +531,7 @@ impl MatrixClient {
                     "Refusing unsafe LiveKit SFU URL from lk-jwt-service: {e}"
                 ))
             })?;
-        info!(sfu_url = %conflux_common::redact_url_query(&grant.url), %room_id, "Obtained MatrixRTC LiveKit SFU JWT from lk-jwt-service");
+        info!(sfu_url = %crate::url::redact_url_for_error(&grant.url), %room_id, "Obtained MatrixRTC LiveKit SFU JWT from lk-jwt-service");
 
         // 5. Publish MSC3401/MSC4143 MatrixRTC `org.matrix.msc3401.call.member` state event
         //    matching Element Call (`membershipID` + `focus_selection: "multi_sfu"`).

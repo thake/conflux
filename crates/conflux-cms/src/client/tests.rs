@@ -481,3 +481,52 @@ async fn cms_http_error_sanitization_strips_secret_query_and_enforces_body_cap()
     assert!(cap_err.to_string().contains("64-byte safety limit"));
     srv.await.unwrap();
 }
+
+#[test]
+fn cms_provider_owns_custom_scheme_case_insensitively() {
+    use conflux_core::protocol::MeetingProvider;
+    let p = crate::CmsProvider;
+    assert!(p.owns_custom_scheme("cms://cms.example.com/meeting/123"));
+    assert!(p.owns_custom_scheme("Cms://cms.example.com/meeting/123"));
+    assert!(!p.owns_custom_scheme("https://cms.example.com/meeting/123"));
+}
+
+#[tokio::test]
+async fn cms_error_from_reqwest_strips_url_secrets() {
+    use tokio::net::TcpListener;
+
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unused_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+
+    let secret_url = format!(
+        "http://127.0.0.1:{unused_port}/api/join?passcode=FROM_REQWEST_PIN&secret=FROM_REQWEST_SECRET"
+    );
+    let req_err = reqwest::Client::new()
+        .get(&secret_url)
+        .send()
+        .await
+        .expect_err("connecting to closed port must fail");
+    let cms_err = CmsError::from(req_err);
+    let msg = cms_err.to_string();
+    assert!(
+        !msg.contains("FROM_REQWEST_PIN") && !msg.contains("FROM_REQWEST_SECRET"),
+        "From<reqwest::Error> for CmsError leaked query secrets: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn regression_cms_connect_ws_malformed_url_redacts_userinfo_secret() {
+    let err = crate::client::transport::connect_ws(
+        "ws://user:SECRET_PW@bad host/websockify/?token=TOK123",
+        "https://cms.example.com",
+        None,
+    )
+    .await
+    .expect_err("malformed WS URL must fail");
+    let msg = err.to_string();
+    assert!(
+        !msg.contains("SECRET_PW") && !msg.contains("TOK123"),
+        "CMS WS error leaked userinfo or token secret: {msg}"
+    );
+}

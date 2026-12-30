@@ -23,7 +23,7 @@ Conflux automatically detects the right protocol from any meeting link you paste
 - **Distraction-Free Dark Interface:** Unified stepped dark theme across every screen (with **Light** and **System + Dark Calls** options in Settings) and automatic screen-sleep/suspend inhibition during active calls.
 - **Conference Rooms & Smart Join:** Pre-join camera preview & always-on mic meter (with clipping alert), **Saved Rooms** with custom names and `#tags`, **Recent Rooms**, instant **Quick Search**, automatic **per-host display-name recall**, built-in **Meeting Links Help**, and auto-detected E2EE passphrase / meeting passcode prompts.
 - **Studio-Grade Audio & GPU-Accelerated Video:** **DeepFilterNet3 AI Studio** noise suppression (default) + AEC3/AGC (6 dB headroom + soft-limiter & in-call clipping indicator), halo-free guided-filter background blur & virtual backgrounds, hardware-aware codec negotiation (`Auto (GPU)` / `H.264` / `VP8` / `VP9 SVC` / `AV1` in Settings; VA-API / NVENC / QSV / VideoToolbox / D3D11 with one-click disable), 360p–1080p presets, and adaptive multi-layer simulcast.
-- **Flexible Layouts, Collaboration & Dual-Monitor Presenter Mode:** 5 meeting layouts (Gallery, Speaker, Gallery at Top, Side-by-Side, Focus) with gallery paging across all view modes, active-speaker highlighting, raised-hand video badges, **Breakout Room Templates** (emoji room names & per-protocol options), **Multi-Choice Custom Polls**, simultaneous webcam + screen share with system audio, and a **Presenter Companion** supporting both **Minimal** floating strip and **2nd Monitor** gallery modes.
+- **Flexible Layouts, Collaboration & Dual-Monitor Presenter Mode:** 6 meeting layouts (Gallery, Strip Bottom / Speaker, Strip Top, Strip Left, Strip Right / Side-by-Side, No Strip / Focus) with gallery paging across all 6 view modes, active-speaker highlighting, raised-hand video badges, **Breakout Room Templates** (emoji room names & per-protocol options), **Multi-Choice Custom Polls**, simultaneous webcam + screen share with system audio, and a **Presenter Companion** supporting both **Minimal** floating strip and **2nd Monitor** gallery modes.
 - **Security & Ergonomics:** Optional **SFrame AES-128-GCM** end-to-end encryption (with HKDF ratcheting, replay protection & verified Chrome WebCrypto H.264/Opus interop), strict TLS + same-origin redirect / SSRF guards, automated `cargo-deny` supply-chain checks & untrusted wire-parser fuzzing, Live Diagnostics HUD (`Ctrl+Shift+I`), configurable keyboard shortcuts, rich harmonic notifications, GNOME-style sidebar Settings, and 8 languages (`en`, `de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`).
 
 ---
@@ -100,12 +100,19 @@ cargo deb -p conflux-ui
 
 Tagged releases (`v*`) automatically publish auditable `.deb` packages, standalone Linux `.tar.gz` archives (including `conflux` + `conflux-cli`), and `SHA256SUMS.txt` via GitHub Actions.
 
-### Run from Source
+### Run & Verify from Source
 ```bash
+# Run desktop app
 cargo run --release -p conflux-ui
+
+# Install fast local Git pre-commit hook & run static/unit/headless-UI checks
+make install-hooks
+make check-fast
+make test-core
+make test-ui-fast
 ```
 
-For full build prerequisites (Linux, macOS, Windows), workspace architecture, CLI usage, and local Docker integration test suites, see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+For full build prerequisites (Linux, macOS, Windows), the 15-crate workspace architecture, CLI usage, and canonical `make` test/live Docker targets, see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
 ## License
 

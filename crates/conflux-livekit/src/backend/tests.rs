@@ -435,3 +435,14 @@ async fn livekit_backend_skips_update_name_when_jwt_forbids_metadata_update() {
     let _ = backend.leave().await;
     server.shutdown();
 }
+
+#[test]
+fn livekit_provider_owns_custom_schemes() {
+    use conflux_core::protocol::MeetingProvider;
+    let p = LiveKitProvider;
+    assert!(p.owns_custom_scheme("livekit://rtc.example.com/room"));
+    assert!(p.owns_custom_scheme("LIVEKIT://rtc.example.com/room"));
+    assert!(p.owns_custom_scheme("livekit+wss://rtc.example.com/room"));
+    assert!(p.owns_custom_scheme("LiveKit+WS://127.0.0.1:7880/rtc"));
+    assert!(!p.owns_custom_scheme("https://meet.livekit.io/rooms/test"));
+}

@@ -654,7 +654,7 @@ impl BbbClient {
                 if !conflux_common::is_same_origin(&origin, &normalized) {
                     return Err(BbbError::Breakout(format!(
                         "Refusing cross-origin breakout join URL '{}'",
-                        conflux_common::redact_url_query(&normalized)
+                        crate::url::redact_untrusted_url(&normalized)
                     )));
                 }
                 normalized

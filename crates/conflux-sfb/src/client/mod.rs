@@ -288,7 +288,7 @@ impl MeetingClient {
                 );
                 warn!(
                     error = %oauth_err,
-                    %ucwa_v1_url,
+                    ucwa_v1_url = %conflux_common::redact_url_secrets(&ucwa_v1_url),
                     "UCWA OAuth anonymous join failed; falling back to SOAP WebTicket /ucwa/v1/applications"
                 );
                 let fallback_res: Result<AnonymousSession> = async {
@@ -357,7 +357,11 @@ impl MeetingClient {
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
 
         if let Some(join_url) = session.join_online_meeting_url.as_deref() {
-            info!(%join_url, %conference_uri, "Invoking UCWA joinOnlineMeeting");
+            info!(
+                join_url = %conflux_common::redact_url_secrets(join_url),
+                %conference_uri,
+                "Invoking UCWA joinOnlineMeeting"
+            );
             if let Err(e) = self
                 .ucwa
                 .join_online_meeting(join_url, &auth, &conference_uri, display_name)
@@ -604,7 +608,11 @@ impl MeetingClient {
             (resolved, sess.auth())
         };
         let v = self.ucwa.fetch_resource(&url, &auth).await?;
-        info!(%url, json = %v, "Fetched UCWA participantApplicationSharing resource");
+        info!(
+            url = %conflux_common::redact_url_secrets(&url),
+            json = %v,
+            "Fetched UCWA participantApplicationSharing resource"
+        );
         let msi = v
             .get("applicationSharingSourceId")
             .or_else(|| v.get("sourceId"))

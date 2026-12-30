@@ -166,7 +166,7 @@ impl BbbSfuClient {
         let mut req = full_url.as_str().into_client_request().map_err(|_| {
             BbbError::WebSocket(format!(
                 "Invalid SFU WS URL: {}",
-                conflux_common::redact_url_secrets(&full_url)
+                crate::url::redact_untrusted_url(&full_url)
             ))
         })?;
         req.headers_mut().insert(
@@ -207,7 +207,12 @@ impl BbbSfuClient {
             conflux_common::proxy::DEFAULT_CONNECT_TIMEOUT,
         )
         .await
-        .map_err(|e| BbbError::WebSocket(format!("bbb-webrtc-sfu connect failed: {e}")))?;
+        .map_err(|e| {
+            BbbError::WebSocket(format!(
+                "bbb-webrtc-sfu connect failed: {}",
+                crate::url::redact_untrusted_url(&e.to_string())
+            ))
+        })?;
         let (mut ws_sink, mut ws_source) = ws_stream.split();
 
         let (ws_tx, mut ws_rx) = mpsc::channel::<SfuWsOutgoing>(64);

@@ -235,7 +235,8 @@ impl UcwaClient {
         }
 
         Err(SfbError::Ucwa(format!(
-            "no MsRtcOAuth WWW-Authenticate challenge returned by {ucwa_public_url} (HTTP {})",
+            "no MsRtcOAuth WWW-Authenticate challenge returned by {} (HTTP {})",
+            conflux_common::redact_url_secrets(ucwa_public_url),
             resp.status()
         )))
     }
@@ -273,7 +274,8 @@ impl UcwaClient {
         let body = read_response_text_limited(resp, MAX_UCWA_BODY_BYTES).await?;
         if !status.is_success() {
             return Err(SfbError::Ucwa(format!(
-                "anonymous token request to {token_url} failed ({status}): {}",
+                "anonymous token request to {} failed ({status}): {}",
+                conflux_common::redact_url_secrets(token_url),
                 truncate_error_excerpt(&body)
             )));
         }
@@ -384,7 +386,9 @@ impl UcwaClient {
                         "PUT communication supportedModalities returned non-2xx"
                     );
                 }
-                Err(e) => warn!(error = %e, "PUT communication supportedModalities failed"),
+                Err(e) => {
+                    warn!(error = %e.without_url(), "PUT communication supportedModalities failed");
+                }
             }
         }
 
@@ -435,9 +439,9 @@ impl UcwaClient {
             .is_some_and(|s| s.eq_ignore_ascii_case("Enabled"));
 
         info!(
-            %app_self_url,
+            app_self_url = %conflux_common::redact_url_secrets(&app_self_url),
             events_url = %conflux_common::redact_url_query(&events_url),
-            join_url = ?join_online_meeting_url,
+            join_url = ?join_online_meeting_url.as_deref().map(conflux_common::redact_url_secrets),
             vbss_enabled,
             "UCWA 2.0 anonymous application initialized"
         );

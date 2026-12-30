@@ -165,6 +165,11 @@ impl MeetingProvider for MatrixProvider {
         matrix_capabilities()
     }
 
+    fn owns_custom_scheme(&self, raw_url: &str) -> bool {
+        let lower = raw_url.trim().to_ascii_lowercase();
+        lower.starts_with("matrix://") || lower.starts_with("element://")
+    }
+
     fn matches_url(&self, url: &str) -> u8 {
         MatrixCallUrl::match_score(url)
     }

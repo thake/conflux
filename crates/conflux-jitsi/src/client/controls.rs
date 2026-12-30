@@ -425,7 +425,8 @@ impl JitsiClient {
         } else {
             room.id.as_str()
         };
-        Some(url.breakout_join_url(target))
+        let join_url = url.breakout_join_url(target);
+        (!join_url.is_empty()).then_some(join_url)
     }
 
     pub async fn leave(&self) -> Result<()> {
@@ -743,10 +744,6 @@ pub(super) fn extract_js_string(js: &str, key: &str) -> Option<String> {
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().trim().to_string())
         .filter(|s| !s.is_empty())
-}
-
-pub(super) fn redact_url_query(url: &str) -> &str {
-    url.split(['?', '#']).next().unwrap_or(url)
 }
 
 pub(super) fn xml_esc(s: &str) -> String {

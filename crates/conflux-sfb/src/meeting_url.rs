@@ -27,19 +27,37 @@ impl MeetingUrl {
             return Err(SfbError::InvalidMeetingUrl("URL is empty".into()));
         }
 
-        // Unwrap desktop protocol handlers such as `lync15:confjoin?url=...` or `sfb://...`
+        // Unwrap desktop protocol handlers such as `lync15:confjoin?url=...` or `sfb://...` / `lync://...`
         let lower = trimmed.to_ascii_lowercase();
-        let unwrapped = if lower.starts_with("lync15:")
-            || lower.starts_with("lync15classic:")
-            || lower.starts_with("lync://")
-            || lower.starts_with("conf:")
-        {
-            extract_embedded_url(trimmed)?
-        } else if lower.starts_with("sfb://") || lower.starts_with("sfb:") {
-            if lower.contains("url=") {
+        let custom_rest = lower
+            .strip_prefix("lync15classic:")
+            .or_else(|| lower.strip_prefix("lync15:"))
+            .or_else(|| lower.strip_prefix("lync:"))
+            .or_else(|| lower.strip_prefix("sfb:"))
+            .or_else(|| lower.strip_prefix("conf:"))
+            .map(|r| &trimmed[trimmed.len() - r.len()..]);
+        let unwrapped = if let Some(rest) = custom_rest {
+            let has_url_param = Url::parse(trimmed)
+                .is_ok_and(|u| u.query_pairs().any(|(k, _)| k.eq_ignore_ascii_case("url")));
+            let is_confjoin = rest
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches('/')
+                .eq_ignore_ascii_case("confjoin");
+            if has_url_param || is_confjoin {
                 extract_embedded_url(trimmed)?
-            } else if lower.starts_with("sfb://") {
-                format!("https://{}", &trimmed[6..])
+            } else if rest.starts_with("//") {
+                format!("https:{rest}")
+            } else if rest
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+                || rest
+                    .get(..8)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+            {
+                rest.to_string()
             } else {
                 extract_embedded_url(trimmed)?
             }
@@ -135,7 +153,14 @@ fn extract_embedded_url(handler_url: &str) -> Result<String> {
     let parsed = Url::parse(handler_url)?;
     for (k, v) in parsed.query_pairs() {
         if k.eq_ignore_ascii_case("url") {
-            return Ok(v.into_owned());
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return Err(SfbError::InvalidMeetingUrl(format!(
+                    "protocol handler URL has an empty 'url=' query parameter: {}",
+                    conflux_common::redact_url_secrets(handler_url)
+                )));
+            }
+            return Ok(trimmed.to_string());
         }
     }
     Err(SfbError::InvalidMeetingUrl(format!(
@@ -189,5 +214,48 @@ mod tests {
         assert_eq!(u2.host, "company.example.com");
         assert_eq!(u2.organizer, "alice");
         assert_eq!(u2.meeting_id.as_deref(), Some("ABCD1234"));
+    }
+
+    #[test]
+    fn empty_embedded_url_in_handler_is_rejected_without_leaking_secrets() {
+        let err1 = MeetingUrl::parse("lync15:confjoin?url=").expect_err("empty url= must fail");
+        assert!(
+            matches!(err1, SfbError::InvalidMeetingUrl(_)),
+            "expected InvalidMeetingUrl, got {err1:?}"
+        );
+
+        let err2 = MeetingUrl::parse("lync15:confjoin?url=%20%20&secret=TOPSECRET")
+            .expect_err("whitespace url= must fail");
+        assert!(
+            matches!(err2, SfbError::InvalidMeetingUrl(_)),
+            "expected InvalidMeetingUrl, got {err2:?}"
+        );
+        let msg2 = err2.to_string();
+        assert!(
+            !msg2.contains("TOPSECRET"),
+            "secret leaked in error: {msg2}"
+        );
+    }
+
+    #[test]
+    fn regression_lync_double_slash_direct_host_url_must_parse() {
+        // SfbProvider::matches_url and unwrap_url_for_host_key accept LYNC://host/org/id
+        let u1 = MeetingUrl::parse("LYNC://meet.example.com:8443/alice/1234")
+            .expect("LYNC:// direct host URL accepted by SfbProvider must parse");
+        assert_eq!(u1.host, "meet.example.com");
+        assert_eq!(u1.port, Some(8443));
+        assert_eq!(u1.organizer, "alice");
+        assert_eq!(u1.meeting_id.as_deref(), Some("1234"));
+    }
+
+    #[test]
+    fn regression_sfb_confjoin_percent_encoded_url_key_must_unwrap() {
+        // SfbProvider::unwrap_url_for_host_key decodes %75rl= in sfb://confjoin
+        let u2 =
+            MeetingUrl::parse("sfb://confjoin?%75rl=https%3A%2F%2Fmeet.example.com%2Falice%2F1234")
+                .expect("sfb://confjoin with percent-encoded %75rl= must unwrap");
+        assert_eq!(u2.host, "meet.example.com");
+        assert_eq!(u2.organizer, "alice");
+        assert_eq!(u2.meeting_id.as_deref(), Some("1234"));
     }
 }

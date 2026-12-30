@@ -69,6 +69,13 @@ impl MeetingProvider for LiveKitProvider {
         livekit_capabilities()
     }
 
+    fn owns_custom_scheme(&self, raw_url: &str) -> bool {
+        let lower = raw_url.trim().to_ascii_lowercase();
+        lower.starts_with("livekit://")
+            || lower.starts_with("livekit+wss://")
+            || lower.starts_with("livekit+ws://")
+    }
+
     fn matches_url(&self, url: &str) -> u8 {
         LiveKitMeetingUrl::match_score(url)
     }

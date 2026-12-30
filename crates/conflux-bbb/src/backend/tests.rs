@@ -322,3 +322,73 @@ async fn bbb3_paused_remote_camera_emits_video_ended_when_remote_stops() {
     backend.leave().await.unwrap();
     v3.shutdown();
 }
+
+#[tokio::test]
+async fn bbb_breakout_url_normalization_handles_uppercase_scheme_and_redacts_userinfo() {
+    let normalized = crate::client::normalize_bbb_resource_url(
+        "HTTPS://BBB.EXAMPLE.ORG/bigbluebutton/api/join?sessionToken=tok",
+        "https://bbb.example.org",
+    );
+    assert_eq!(
+        normalized,
+        "HTTPS://BBB.EXAMPLE.ORG/bigbluebutton/api/join?sessionToken=tok"
+    );
+    assert!(conflux_common::is_same_origin(
+        "https://bbb.example.org",
+        &normalized
+    ));
+
+    let proto_rel = crate::client::normalize_bbb_resource_url(
+        "//evil.example.org/bigbluebutton/api/join",
+        "https://bbb.example.org",
+    );
+    assert!(
+        !conflux_common::is_same_origin("https://bbb.example.org", &proto_rel),
+        "protocol-relative //evil.example.org must not be treated as same-origin: {proto_rel}"
+    );
+
+    let backend = BbbBackend::new().unwrap();
+    backend
+        .inner()
+        .seed_breakout_test_room(
+            "https://bbb.example.org",
+            "r-evil",
+            "Evil Room",
+            "https://user:SECRET_PW@evil.example.org/bigbluebutton/api/join?sessionToken=TOK123",
+        )
+        .await;
+    let err = backend
+        .inner()
+        .join_breakout_room("r-evil")
+        .await
+        .expect_err("cross-origin breakout URL must be rejected");
+    let msg = err.to_string();
+    assert!(
+        !msg.contains("SECRET_PW") && !msg.contains("TOK123"),
+        "breakout error leaked secret: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn regression_bbb_breakout_malformed_url_redacts_userinfo_secret() {
+    let backend = BbbBackend::new().unwrap();
+    backend
+        .inner()
+        .seed_breakout_test_room(
+            "https://bbb.example.org",
+            "r-malformed",
+            "Malformed Room",
+            "https://user:SECRET_PW@bad host/bigbluebutton/api/join?sessionToken=TOK123",
+        )
+        .await;
+    let err = backend
+        .inner()
+        .join_breakout_room("r-malformed")
+        .await
+        .expect_err("malformed cross-origin breakout URL must be rejected");
+    let msg = err.to_string();
+    assert!(
+        !msg.contains("SECRET_PW") && !msg.contains("TOK123"),
+        "malformed breakout error leaked secret: {msg}"
+    );
+}

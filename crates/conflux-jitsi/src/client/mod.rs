@@ -407,7 +407,7 @@ impl JitsiClient {
         let events_tx = self.events_tx.clone();
         let shared = Arc::clone(&self.shared);
         let handle = tokio::spawn(async move {
-            let safe_url = redact_url_query(&ws_url);
+            let safe_url = crate::url::redact_url_for_error(&ws_url);
             let outer_origin = shared.read().await.url.as_ref().map(|u| u.origin.clone());
             if let Some(ref origin) = outer_origin
                 && let Err(e) = conflux_common::validate_derived_endpoint_url(origin, &ws_url, true)
@@ -547,12 +547,16 @@ impl JitsiClient {
                 };
                 if !resolved.contains("room=") {
                     let sep = if resolved.contains('?') { '&' } else { '?' };
-                    resolved.push_str(&format!("{sep}room={}", parsed.room));
+                    let enc_room: String =
+                        url::form_urlencoded::byte_serialize(parsed.room.as_bytes()).collect();
+                    resolved.push_str(&format!("{sep}room={enc_room}"));
                 }
                 if let Some(ref jwt) = parsed.jwt
                     && !resolved.contains("token=")
                 {
-                    resolved.push_str(&format!("&token={jwt}"));
+                    let enc_jwt: String =
+                        url::form_urlencoded::byte_serialize(jwt.as_bytes()).collect();
+                    resolved.push_str(&format!("&token={enc_jwt}"));
                 }
                 ws_url = resolved;
             }

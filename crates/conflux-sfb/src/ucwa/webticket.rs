@@ -360,7 +360,8 @@ impl UcwaClient {
         let body = read_response_text_limited(resp, MAX_UCWA_BODY_BYTES).await?;
         if !status.is_success() {
             return Err(SfbError::Ucwa(format!(
-                "anonymous WebTicket request to {webticket_url} failed ({status}): {}",
+                "anonymous WebTicket request to {} failed ({status}): {}",
+                conflux_common::redact_url_secrets(webticket_url),
                 truncate_error_excerpt(&body)
             )));
         }

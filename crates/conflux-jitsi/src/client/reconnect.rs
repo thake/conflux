@@ -22,7 +22,7 @@ pub(super) async fn reconnect_xmpp_ws(
     const BACKOFF_SECS: [u64; 6] = [1, 2, 4, 8, 12, 15];
     let _ = events_tx.send(JitsiEvent::StateChanged(JitsiState::Reconnecting));
 
-    let safe_ws = redact_url_query(ws_with_room);
+    let safe_ws = crate::url::redact_url_for_error(ws_with_room);
     for (idx, delay_secs) in BACKOFF_SECS.iter().enumerate() {
         if leaving.load(std::sync::atomic::Ordering::SeqCst) {
             return None;
@@ -79,10 +79,11 @@ pub(super) async fn reconnect_xmpp_ws(
                 }
             }
             Err(e) => {
+                let safe_err = crate::url::redact_url_for_error(&e.to_string());
                 warn!(
                     ws = %safe_ws,
                     attempt = idx + 1,
-                    error = %e,
+                    error = %safe_err,
                     "Jitsi XMPP WebSocket reconnect attempt failed"
                 );
             }

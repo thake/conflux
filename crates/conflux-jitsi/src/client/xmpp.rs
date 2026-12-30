@@ -56,14 +56,18 @@ impl JitsiClient {
         // `session.jitsi_web_query_room` (required by `mod_muc_breakout_rooms` & lobby modules).
         let ws_with_room = if cfg.ws_url.contains("room=") {
             cfg.ws_url.clone()
-        } else if cfg.ws_url.contains('?') {
-            format!("{}&room={}", cfg.ws_url, parsed.room)
         } else {
-            format!("{}?room={}", cfg.ws_url, parsed.room)
+            let enc_room: String =
+                url::form_urlencoded::byte_serialize(parsed.room.as_bytes()).collect();
+            if cfg.ws_url.contains('?') {
+                format!("{}&room={enc_room}", cfg.ws_url)
+            } else {
+                format!("{}?room={enc_room}", cfg.ws_url)
+            }
         };
         let req = build_jitsi_ws_request(&ws_with_room, Some("xmpp"))?;
 
-        let safe_ws = redact_url_query(&ws_with_room);
+        let safe_ws = crate::url::redact_url_for_error(&ws_with_room);
         let mut ws_cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
         ws_cfg.max_message_size = Some(4 * 1024 * 1024);
         ws_cfg.max_frame_size = Some(1024 * 1024);
@@ -73,7 +77,10 @@ impl JitsiClient {
             conflux_common::proxy::DEFAULT_CONNECT_TIMEOUT,
         )
         .await
-        .map_err(|e| JitsiError::WebSocket(format!("connect {safe_ws}: {e}")))?;
+        .map_err(|e| {
+            let safe_err = crate::url::redact_url_for_error(&e.to_string());
+            JitsiError::WebSocket(format!("connect {safe_ws}: {safe_err}"))
+        })?;
 
         info!(ws = %safe_ws, room = %room_jid, nick = %local_nick, "Connected to Jitsi XMPP WebSocket");
 
