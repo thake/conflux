@@ -4,8 +4,8 @@ use super::context::{
     format_shortcut_hint, repark_or_leave, validate_breakout_join_url,
 };
 use crate::chat::{
-    MAX_CHAT_ROWS, append_chat_row_capped, make_chat_bubble, make_participant_row,
-    make_system_divider, sync_drawer_ui, update_typing_label,
+    MAX_CHAT_ROWS, append_chat_row_capped, make_chat_bubble, make_system_divider, sync_drawer_ui,
+    update_typing_label,
 };
 use crate::config::{
     NotificationSettings, UserSettings, extract_host_key, parse_tags, redact_url_secrets,

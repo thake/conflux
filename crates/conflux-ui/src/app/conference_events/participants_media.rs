@@ -436,6 +436,17 @@ pub(super) fn handle_participants_media(ctx: &Rc<AppContext>, ev: ConferenceEven
             };
             participants_list.invalidate_sort();
             participants_list.invalidate_filter();
+            {
+                let m = media.borrow();
+                if m.reaction_for_participant(&p.id, &p.display_name).is_some() {
+                    super::collaboration::refresh_participant_row_reaction(
+                        &participants_list,
+                        &m,
+                        &p.id,
+                        &p.display_name,
+                    );
+                }
+            }
             if roster_changed {
                 let (count, unread) = {
                     let m = media.borrow();

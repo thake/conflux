@@ -367,6 +367,8 @@ fn parse_participant(p: &lk::ParticipantInfo) -> LiveKitParticipant {
         name: p.name.clone(),
         state,
         tracks: p.tracks.iter().map(parse_track).collect(),
+        can_publish: p.permission.as_ref().map(|perm| perm.can_publish),
+        can_publish_data: p.permission.as_ref().map(|perm| perm.can_publish_data),
     }
 }
 

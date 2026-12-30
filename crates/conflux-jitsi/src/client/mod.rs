@@ -587,12 +587,19 @@ pub(super) fn check_self_muc_unavailable(root: roxmltree::Node<'_, '_>) -> Optio
     kicked.then_some(SelfMucExit::Kicked)
 }
 
-pub(super) fn emit_self_muc_exit(exit: SelfMucExit, events_tx: &broadcast::Sender<JitsiEvent>) {
+pub(super) fn emit_self_muc_exit(
+    exit: SelfMucExit,
+    in_lobby: bool,
+    events_tx: &broadcast::Sender<JitsiEvent>,
+) {
     match exit {
         SelfMucExit::Kicked => {
-            let _ = events_tx.send(JitsiEvent::StateChanged(JitsiState::Denied(
-                "You were removed from the meeting by a moderator.".into(),
-            )));
+            let reason = if in_lobby {
+                "Host denied entry from Jitsi Lobby"
+            } else {
+                "You were removed from the meeting by a moderator."
+            };
+            let _ = events_tx.send(JitsiEvent::StateChanged(JitsiState::Denied(reason.into())));
         }
         SelfMucExit::Destroyed(reason) => {
             if let Some(r) = reason {
@@ -600,5 +607,22 @@ pub(super) fn emit_self_muc_exit(exit: SelfMucExit, events_tx: &broadcast::Sende
             }
             let _ = events_tx.send(JitsiEvent::StateChanged(JitsiState::Left));
         }
+    }
+}
+
+/// Clears cached Prosody lobby state & waiting-room guest entries when a moderator is demoted
+/// or leaves the lobby MUC while remaining connected in the main room.
+fn drain_jitsi_lobby_guests(s: &mut SharedJitsiState, events_tx: &broadcast::Sender<JitsiEvent>) {
+    s.lobby_room_jid = None;
+    s.lobby_real_jids.clear();
+    let lobby_nicks: Vec<String> = s
+        .participants
+        .iter()
+        .filter(|(_, p)| p.in_lobby)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for nick in lobby_nicks {
+        s.participants.remove(&nick);
+        let _ = events_tx.send(JitsiEvent::ParticipantLeft { nick });
     }
 }

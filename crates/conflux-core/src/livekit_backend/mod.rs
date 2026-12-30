@@ -329,6 +329,7 @@ impl MeetingBackend for LiveKitBackend {
         let tx = self.events_tx.clone();
         let roster_bg = Arc::clone(&self.participants);
         let sid_to_ident_bg = Arc::clone(&self.sid_to_identity);
+        let caps_bg = Arc::clone(&self.caps);
         let media_active_bg = Arc::clone(&self.media_active);
         media_active_bg.store(false, Ordering::Relaxed);
         {
@@ -372,6 +373,21 @@ impl MeetingBackend for LiveKitBackend {
                                 if (!local_sid_bg.is_empty() && p.sid == local_sid_bg)
                                     || (!local_identity_bg.is_empty() && p.identity == local_identity_bg)
                                 {
+                                    if (p.can_publish.is_some() || p.can_publish_data.is_some())
+                                        && let Ok(mut g) = caps_bg.lock()
+                                    {
+                                        let can_pub = p.can_publish.unwrap_or(g.audio);
+                                        let can_data = p.can_publish_data.unwrap_or(g.chat);
+                                        let next = livekit_capabilities_for_permissions(
+                                            can_pub, can_data,
+                                        );
+                                        if *g != next {
+                                            *g = next;
+                                            let _ = tx.send(
+                                                ConferenceEvent::CapabilitiesChanged(next),
+                                            );
+                                        }
+                                    }
                                     continue;
                                 }
                                 let mapped = map_lk_participant(&p);

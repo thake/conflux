@@ -72,10 +72,6 @@ pub(crate) fn sync_drawer_ui(
     }
 }
 
-pub(crate) fn make_participant_row(name: &str, role: &str) -> GtkBox {
-    make_participant_row_with_mute(name, role, false)
-}
-
 pub(crate) fn make_participant_row_with_mute(name: &str, role: &str, is_muted: bool) -> GtkBox {
     let row = GtkBox::builder()
         .orientation(Orientation::Horizontal)

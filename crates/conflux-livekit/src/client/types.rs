@@ -168,6 +168,8 @@ pub struct LiveKitParticipant {
     pub name: String,
     pub state: LiveKitParticipantState,
     pub tracks: Vec<LiveKitTrackInfo>,
+    pub can_publish: Option<bool>,
+    pub can_publish_data: Option<bool>,
 }
 
 #[derive(Clone)]

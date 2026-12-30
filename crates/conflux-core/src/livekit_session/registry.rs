@@ -455,6 +455,8 @@ mod tests {
             identity: "alice".into(),
             name: "Alice".into(),
             state: conflux_livekit::LiveKitParticipantState::Active,
+            can_publish: None,
+            can_publish_data: None,
             tracks: vec![
                 LiveKitTrackInfo {
                     sid: "TR_V1".into(),
@@ -495,6 +497,8 @@ mod tests {
             identity: "self-id".into(),
             name: "Me".into(),
             state: conflux_livekit::LiveKitParticipantState::Active,
+            can_publish: None,
+            can_publish_data: None,
             tracks: p.tracks.clone(),
         };
         let out_self = reg.apply_participant_updated(
@@ -553,6 +557,8 @@ mod tests {
             identity: "alice".into(),
             name: "Alice".into(),
             state: conflux_livekit::LiveKitParticipantState::Active,
+            can_publish: None,
+            can_publish_data: None,
             tracks: vec![LiveKitTrackInfo {
                 sid: "TR_OLD".into(),
                 name: "camera".into(),
@@ -568,6 +574,8 @@ mod tests {
             identity: "bob".into(),
             name: "Bob".into(),
             state: conflux_livekit::LiveKitParticipantState::Active,
+            can_publish: None,
+            can_publish_data: None,
             tracks: vec![LiveKitTrackInfo {
                 sid: "TR_NEW".into(),
                 name: "camera".into(),
@@ -615,6 +623,8 @@ mod tests {
             identity: "bot".into(),
             name: "Bot".into(),
             state: conflux_livekit::LiveKitParticipantState::Active,
+            can_publish: None,
+            can_publish_data: None,
             tracks: vec![LiveKitTrackInfo {
                 sid: "TR_DATA".into(),
                 name: "data".into(),

@@ -3,7 +3,9 @@
 //! (Audio, Background, Shortcuts, Notifications, Meeting Links Help), Lobby, all 5 layouts,
 //! Diagnostics HUD + E2EE, Whiteboard/Breakouts, Live Polls, and Minimal + 2nd-Monitor Presenter modes.
 
-use crate::chat::{make_chat_bubble, make_participant_row, make_system_divider, sync_drawer_ui};
+use crate::chat::{
+    make_chat_bubble, make_participant_row_with_mute, make_system_divider, sync_drawer_ui,
+};
 use crate::config::parse_tags;
 use crate::i18n::tr;
 use crate::snapshot_demo::{capture_window_snapshot, load_demo_portrait, make_demo_screen_texture};
@@ -294,7 +296,7 @@ pub(crate) fn spawn_snapshot_capture(w: SnapshotWidgets, dir: PathBuf) {
         ];
         for (_, name, role) in &demo_participants {
             w.participants_list
-                .append(&make_participant_row(name, role));
+                .append(&make_participant_row_with_mute(name, role, false));
         }
         w.chat_list
             .append(&make_system_divider("Anna Weber joined", "09:01"));

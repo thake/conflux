@@ -412,20 +412,16 @@ impl JitsiClient {
                                 if is_lobby_room {
                                     if ptype == "unavailable" {
                                         if nick == lnick {
-                                            let kicked = root.descendants().any(|n| {
-                                                n.is_element()
-                                                    && n.tag_name().name() == "status"
-                                                    && n.attribute("code") == Some("307")
-                                            });
-                                            if kicked {
-                                                shared.write().await.lobby_room_jid = None;
-                                                let _ = events_tx.send(JitsiEvent::StateChanged(
-                                                    JitsiState::Denied(
-                                                        "Host denied entry from Jitsi Lobby".into(),
-                                                    ),
-                                                ));
-                                                terminal_state_sent = true;
-                                                break;
+                                            if let Some(exit) = check_self_muc_unavailable(root) {
+                                                if connected_emitted {
+                                                    let mut s = shared.write().await;
+                                                    drain_jitsi_lobby_guests(&mut s, &events_tx);
+                                                } else {
+                                                    shared.write().await.lobby_room_jid = None;
+                                                    emit_self_muc_exit(exit, true, &events_tx);
+                                                    terminal_state_sent = true;
+                                                    break;
+                                                }
                                             }
                                         } else {
                                             let mut s = shared.write().await;
@@ -568,7 +564,7 @@ impl JitsiClient {
                                             nick: nick.to_string(),
                                         });
                                     } else if let Some(exit) = check_self_muc_unavailable(root) {
-                                        emit_self_muc_exit(exit, &events_tx);
+                                        emit_self_muc_exit(exit, false, &events_tx);
                                         terminal_state_sent = true;
                                         break;
                                     }
@@ -583,9 +579,14 @@ impl JitsiClient {
                                 let is_mod = role_str.eq_ignore_ascii_case("moderator");
 
                                 if nick == lnick {
-                                    let mut s = shared.write().await;
-                                    s.is_moderator = is_mod;
-                                    drop(s);
+                                    let demoted = last_is_moderator == Some(true) && !is_mod;
+                                    {
+                                        let mut s = shared.write().await;
+                                        s.is_moderator = is_mod;
+                                        if demoted {
+                                            drain_jitsi_lobby_guests(&mut s, &events_tx);
+                                        }
+                                    }
                                     if joined_muc && !connected_emitted {
                                         connected_emitted = true;
                                         last_is_moderator = Some(is_mod);

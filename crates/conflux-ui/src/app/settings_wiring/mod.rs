@@ -3,8 +3,8 @@ use super::context::{
     AppContext, can_commit_breakout_transition, cleanup_failed_join_forwarder, format_shortcut_hint,
 };
 use crate::chat::{
-    MAX_CHAT_ROWS, append_chat_row_capped, make_chat_bubble, make_participant_row,
-    make_system_divider, sync_drawer_ui, update_typing_label,
+    MAX_CHAT_ROWS, append_chat_row_capped, make_chat_bubble, make_system_divider, sync_drawer_ui,
+    update_typing_label,
 };
 use crate::config::{
     NotificationSettings, ShortcutSettings, UserSettings, extract_host_key, parse_tags,
