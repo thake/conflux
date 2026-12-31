@@ -13,7 +13,31 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install desktop-file-utils
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends desktop-file-utils
+
+      - name: Static Analysis — RustSec Advisories, Licenses & Bans (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          command: check advisories licenses bans sources
+
+      - name: Static Analysis — Privacy & No-Recorder Policy Scan
+        run: python3 scripts/privacy_scan.py
+
+      - name: Validate Freedesktop .desktop entry
+        run: desktop-file-validate packaging/org.thake.Conflux.desktop
+
   build-artifacts:
+    needs: preflight
     strategy:
       fail-fast: false
       matrix:
@@ -37,22 +61,10 @@ jobs:
             libgtk-4-dev \
             libnice-dev \
             libgstreamer1.0-dev \
-            libgstreamer-plugins-base1.0-dev \
-            desktop-file-utils
+            libgstreamer-plugins-base1.0-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-
-      - name: Static Analysis — RustSec Advisories, Licenses & Bans (cargo-deny)
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
-        with:
-          command: check advisories licenses bans sources
-
-      - name: Static Analysis — Privacy & No-Recorder Policy Scan
-        run: python3 scripts/privacy_scan.py
-
-      - name: Validate Freedesktop .desktop entry
-        run: desktop-file-validate packaging/org.thake.Conflux.desktop
 
       - name: Install pinned cargo-auditable & cargo-deb
         run: |
