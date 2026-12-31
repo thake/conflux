@@ -288,11 +288,7 @@ pub(super) async fn run_livekit_e2e(h: TestHarnessHandles) {
                 .is_some_and(|pw| pw.is_visible()),
         ));
     }
-    {
-        let m = media_b.borrow();
-        let Some(ref v) = m.webrtc_video_tx else {
-            fail("Standalone LiveKit webrtc_video_tx missing");
-        };
+    let expected_rids = {
         let (cam_w, cam_h) = conflux_rtc::camera_resolution_preset().dimensions();
         let support = conflux_rtc::codec_runtime_support();
         let (_, sim_codec) = conflux_rtc::livekit_simulcast_codec_plan(
@@ -301,12 +297,18 @@ pub(super) async fn run_livekit_e2e(h: TestHarnessHandles) {
             support.av1_encode,
             support.h264_encode,
         );
-        let expected_rids = conflux_rtc::SimulcastLayerSpec::negotiated_rids_for_host(
+        conflux_rtc::SimulcastLayerSpec::negotiated_rids_for_host(
             cam_w,
             cam_h,
             20,
             support.hw_multi_session_for_codec(sim_codec),
-        );
+        )
+    };
+    {
+        let m = media_b.borrow();
+        let Some(ref v) = m.webrtc_video_tx else {
+            fail("Standalone LiveKit webrtc_video_tx missing");
+        };
         if expected_rids.len() >= 2 {
             if !v.is_simulcast()
                 || v.active_simulcast_rids() != expected_rids
@@ -354,15 +356,16 @@ pub(super) async fn run_livekit_e2e(h: TestHarnessHandles) {
     if !lk_adapted_down {
         fail("Standalone LiveKit live vp8enc bitrate did not adapt down under low BWE");
     }
-    if media_b
-        .borrow()
-        .webrtc_video_tx
-        .as_ref()
-        .map(|v| v.active_simulcast_rids())
-        .unwrap_or_default()
-        != vec!["q".to_string()]
+    if expected_rids.len() >= 2
+        && media_b
+            .borrow()
+            .webrtc_video_tx
+            .as_ref()
+            .map(|v| v.active_simulcast_rids())
+            .unwrap_or_default()
+            != vec!["q".to_string()]
     {
-        fail("Standalone LiveKit simulcast did not suspend h & f layers under low BWE");
+        fail("Standalone LiveKit simulcast did not suspend upper layers under low BWE");
     }
     let lk_frames_degraded_start = media_b
         .borrow()
@@ -427,19 +430,20 @@ pub(super) async fn run_livekit_e2e(h: TestHarnessHandles) {
     {
         fail("Standalone LiveKit webcam stopped producing VP8 frames after High recovery");
     }
-    if media_b
-        .borrow()
-        .webrtc_video_tx
-        .as_ref()
-        .map(|v| v.active_simulcast_rids())
-        .unwrap_or_default()
-        != vec!["q".to_string(), "h".to_string(), "f".to_string()]
-    {
-        fail(
-            "Standalone LiveKit simulcast did not resume all 3 layers (q/h/f) after High recovery",
-        );
+    if expected_rids.len() >= 2 {
+        let active = media_b
+            .borrow()
+            .webrtc_video_tx
+            .as_ref()
+            .map(|v| v.active_simulcast_rids())
+            .unwrap_or_default();
+        if active != expected_rids {
+            fail(&format!(
+                "Standalone LiveKit simulcast did not resume all host-adapted layers after High recovery: expected={expected_rids:?} active={active:?}"
+            ));
+        }
     }
-    // Verify Settings -> Simulcast toggle (false -> single-layer, true -> 3-layer) + HW-Accel CPU fallback + Standard NS / AEC / AGC
+    // Verify Settings -> Simulcast toggle (false -> single-layer, true -> host-adapted simulcast) + HW-Accel CPU fallback + Standard NS / AEC / AGC
     simulcast_b.set_active(false);
     tick().await;
     if media_b
@@ -452,13 +456,14 @@ pub(super) async fn run_livekit_e2e(h: TestHarnessHandles) {
     }
     simulcast_b.set_active(true);
     tick().await;
-    if !media_b
-        .borrow()
-        .webrtc_video_tx
-        .as_ref()
-        .is_some_and(|v| v.is_simulcast())
+    if expected_rids.len() >= 2
+        && !media_b
+            .borrow()
+            .webrtc_video_tx
+            .as_ref()
+            .is_some_and(|v| v.is_simulcast())
     {
-        fail("Re-enabling Simulcast setting did not restore 3-layer simulcast encoder");
+        fail("Re-enabling Simulcast setting did not restore multi-layer simulcast encoder");
     }
     hw_accel_b.set_active(false);
     tick().await;
