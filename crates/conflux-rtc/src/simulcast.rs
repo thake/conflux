@@ -115,13 +115,22 @@ impl SimulcastLayerSpec {
 
     /// Adapts a webcam simulcast ladder to host CPU count and hardware-encode availability so
     /// 2–4 core CPU-only laptops or single-session ARM64 V4L2-M2M encoders are never oversubscribed.
-    pub fn adapt_for_host_hardware(mut layers: Vec<Self>, hw_multi_session: bool) -> Vec<Self> {
-        if hw_multi_session || layers.len() <= 1 {
-            return layers;
-        }
+    pub fn adapt_for_host_hardware(layers: Vec<Self>, hw_multi_session: bool) -> Vec<Self> {
         let cpus = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(2);
+        Self::adapt_for_cpu_count(layers, hw_multi_session, cpus)
+    }
+
+    /// Pure deterministic core of [`Self::adapt_for_host_hardware`] parameterized by CPU count.
+    pub fn adapt_for_cpu_count(
+        mut layers: Vec<Self>,
+        hw_multi_session: bool,
+        cpus: usize,
+    ) -> Vec<Self> {
+        if hw_multi_session || layers.len() <= 1 {
+            return layers;
+        }
         if cpus <= 2 {
             // 1–2 core CPU-only machine: keep single top layer only (no parallel encoders)
             if let Some(top) = layers.pop() {
@@ -133,6 +142,29 @@ impl SimulcastLayerSpec {
         }
         layers
     }
+
+    /// Returns the expected negotiated simulcast RIDs for a webcam stream on the current host
+    /// (`["q", "h", "f"]` on >=5-core or multi-session HW hosts, `["q", "f"]` on 3–4 core CPU-only
+    /// hosts, or `[]` when single-layer / disabled via `CONFLUX_SIMULCAST=0`).
+    pub fn negotiated_rids_for_host(
+        width: i32,
+        height: i32,
+        fps: i32,
+        hw_multi_session: bool,
+    ) -> Vec<String> {
+        if is_simulcast_env_disabled() {
+            return Vec::new();
+        }
+        let adapted = Self::adapt_for_host_hardware(
+            Self::default_webcam_layers(width.max(320), height.max(240), fps),
+            hw_multi_session,
+        );
+        if adapted.len() <= 1 {
+            Vec::new()
+        } else {
+            adapted.into_iter().map(|s| s.rid).collect()
+        }
+    }
 }
 
 /// Returns `true` when `CONFLUX_SIMULCAST=0` explicitly disables multi-layer simulcast encoding.
@@ -141,4 +173,44 @@ pub fn is_simulcast_env_disabled() -> bool {
         std::env::var("CONFLUX_SIMULCAST").ok().as_deref(),
         Some("0" | "false" | "off")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adapt_for_cpu_count_scales_hd_simulcast_layers_deterministically() {
+        let hd = SimulcastLayerSpec::default_webcam_layers(1280, 720, 20);
+        let rids =
+            |v: Vec<SimulcastLayerSpec>| -> Vec<String> { v.into_iter().map(|s| s.rid).collect() };
+        assert_eq!(
+            rids(SimulcastLayerSpec::adapt_for_cpu_count(
+                hd.clone(),
+                false,
+                2
+            )),
+            vec!["f"]
+        );
+        assert_eq!(
+            rids(SimulcastLayerSpec::adapt_for_cpu_count(
+                hd.clone(),
+                false,
+                4
+            )),
+            vec!["q", "f"]
+        );
+        assert_eq!(
+            rids(SimulcastLayerSpec::adapt_for_cpu_count(
+                hd.clone(),
+                false,
+                8
+            )),
+            vec!["q", "h", "f"]
+        );
+        assert_eq!(
+            rids(SimulcastLayerSpec::adapt_for_cpu_count(hd, true, 2)),
+            vec!["q", "h", "f"]
+        );
+    }
 }

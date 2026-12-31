@@ -221,10 +221,24 @@ async fn live_standalone_livekit_multiparty_simulcast_and_screenshare_suite() {
         bridge_alice.screen_audio_mode,
         ScreenAudioMode::DedicatedTrack
     );
+    let (cam_w, cam_h) = conflux_rtc::camera_resolution_preset().dimensions();
+    let support = conflux_rtc::codec_runtime_support();
+    let (_, sim_codec) = conflux_rtc::livekit_simulcast_codec_plan(
+        conflux_rtc::effective_video_codec_policy_override(),
+        support.preferred_auto_codec,
+        support.av1_encode,
+        support.h264_encode,
+    );
+    let expected_rids = conflux_rtc::SimulcastLayerSpec::negotiated_rids_for_host(
+        cam_w,
+        cam_h,
+        20,
+        support.hw_multi_session_for_codec(sim_codec),
+    );
     assert_eq!(
         bridge_alice.negotiated_simulcast_rids.borrow().as_slice(),
-        &["q", "h", "f"],
-        "[L4] Expected negotiated 3-layer simulcast RIDs ['q','h','f']"
+        expected_rids.as_slice(),
+        "[L4] Expected negotiated host-adapted simulcast RIDs {expected_rids:?}"
     );
 
     let (_col_alice, ta1, ta2) =
@@ -424,12 +438,12 @@ async fn live_standalone_livekit_multiparty_simulcast_and_screenshare_suite() {
             });
     }
     let recovered_ok = wait_for(6, || async {
-        alice_cam.active_simulcast_rids() == vec!["q".to_string(), "h".to_string(), "f".to_string()]
+        alice_cam.active_simulcast_rids() == expected_rids
     })
     .await;
     assert!(
         recovered_ok,
-        "[L4] Expected simulcast 3-layer recovery to ['q','h','f'], got {:?}",
+        "[L4] Expected simulcast recovery to {expected_rids:?}, got {:?}",
         alice_cam.active_simulcast_rids()
     );
 

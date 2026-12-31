@@ -89,9 +89,23 @@ async fn standalone_livekit_provider_detect_probe_join_media_and_leave() {
         .unwrap();
     assert!(backend.capabilities().share_screen_audio);
     assert_eq!(bridge.screen_audio_mode, ScreenAudioMode::DedicatedTrack);
+    let (cam_w, cam_h) = conflux_rtc::camera_resolution_preset().dimensions();
+    let support = conflux_rtc::codec_runtime_support();
+    let (_, sim_codec) = conflux_rtc::livekit_simulcast_codec_plan(
+        conflux_rtc::effective_video_codec_policy_override(),
+        support.preferred_auto_codec,
+        support.av1_encode,
+        support.h264_encode,
+    );
+    let expected_rids = conflux_rtc::SimulcastLayerSpec::negotiated_rids_for_host(
+        cam_w,
+        cam_h,
+        20,
+        support.hw_multi_session_for_codec(sim_codec),
+    );
     assert_eq!(
         bridge.negotiated_simulcast_rids.borrow().as_slice(),
-        &["q", "h", "f"]
+        expected_rids.as_slice()
     );
     bridge
         .cmd_tx

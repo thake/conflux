@@ -311,15 +311,33 @@ pub(super) async fn run_bbb_e2e(h: TestHarnessHandles, viewer_only: bool, test_l
             let Some(ref v) = m.webrtc_video_tx else {
                 fail("BBB 4.0 LiveKit webrtc_video_tx missing");
             };
-            if !v.is_simulcast()
-                || v.active_simulcast_rids() != vec!["q", "h", "f"]
-                || v.layer_sent_frames().iter().any(|(_, c)| *c == 0)
-            {
-                fail(&format!(
-                    "BBB 4.0 LiveKit multi-layer simulcast (q/h/f) did not encode all 3 layers: active={:?} counts={:?}",
-                    v.active_simulcast_rids(),
-                    v.layer_sent_frames()
-                ));
+            let (cam_w, cam_h) = conflux_rtc::camera_resolution_preset().dimensions();
+            let support = conflux_rtc::codec_runtime_support();
+            let (_, sim_codec) = conflux_rtc::livekit_simulcast_codec_plan(
+                conflux_rtc::effective_video_codec_policy_override(),
+                support.preferred_auto_codec,
+                support.av1_encode,
+                support.h264_encode,
+            );
+            let expected_rids = conflux_rtc::SimulcastLayerSpec::negotiated_rids_for_host(
+                cam_w,
+                cam_h,
+                20,
+                support.hw_multi_session_for_codec(sim_codec),
+            );
+            if expected_rids.len() >= 2 {
+                if !v.is_simulcast()
+                    || v.active_simulcast_rids() != expected_rids
+                    || v.layer_sent_frames().iter().any(|(_, c)| *c == 0)
+                {
+                    fail(&format!(
+                        "BBB 4.0 LiveKit multi-layer simulcast did not encode all host-adapted layers: expected={expected_rids:?} active={:?} counts={:?}",
+                        v.active_simulcast_rids(),
+                        v.layer_sent_frames()
+                    ));
+                }
+            } else if v.sent_frame_count() == 0 {
+                fail("BBB 4.0 LiveKit single-layer webcam did not encode any frames");
             }
         }
         {
