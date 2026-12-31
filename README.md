@@ -91,7 +91,7 @@ Conflux automatically detects the right protocol from any meeting link you paste
 # Build & install stripped release binaries (`conflux` + `conflux-cli`) to ~/.local/bin
 make install
 
-# Or build & install the desktop launcher + URL handlers (sfb://, lync15://, livekit://)
+# Or build & install the desktop launcher + URL handlers (sfb://, lync15://, livekit://, jitsi://, matrix://, element://, cms://)
 ./packaging/install-desktop.sh
 
 # Or build a Debian / Ubuntu package
