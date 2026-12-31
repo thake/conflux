@@ -88,6 +88,40 @@ async fn parses_sfb_remote_sdp_candidates_into_libnice() {
 }
 
 #[tokio::test]
+async fn sfb_sdp_offer_never_emits_link_local_or_mismatched_ip_family_candidates() {
+    let session = NiceIceSession::gather_av(None, true).await.unwrap();
+    let offer = session
+        .build_av_sdp_offer(
+            "0",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            Some("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"),
+            false,
+        )
+        .unwrap();
+    let is_ipv4_offer = offer.contains("c=IN IP4 ");
+    for line in offer.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("a=candidate:") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            let ip = parts.get(4).copied().unwrap_or("");
+            assert!(
+                !ip.to_ascii_lowercase().starts_with("fe80:"),
+                "must never emit IPv6 link-local candidate in SfB SDP: {line}"
+            );
+            assert!(
+                !ip.starts_with("169.254."),
+                "must never emit IPv4 link-local candidate in SfB SDP: {line}"
+            );
+            if is_ipv4_offer {
+                assert!(
+                    !ip.contains(':'),
+                    "must not mix IPv6 candidate into IN IP4 [MS-ICE2] SDP offer: {line}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn enforces_sfb_2019_multiplexed_gallery_sdp_and_recvonly_invariants() {
     let session = NiceIceSession::gather_av(None, true).await.unwrap();
     let offer = session

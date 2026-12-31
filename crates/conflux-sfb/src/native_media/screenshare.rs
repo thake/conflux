@@ -304,7 +304,7 @@ fn spawn_sharer_offer(
 }
 
 pub(super) fn handle_screen_share_started(
-    session: &Arc<SfbNativeMediaSession>,
+    session: &SfbNativeMediaSession,
     rt: &tokio::runtime::Handle,
     presenter_id: String,
     presenter_name: String,
@@ -323,8 +323,12 @@ pub(super) fn handle_screen_share_started(
             return;
         };
         if !st.active {
+            // Buffer pre-start remote screen shares (e.g. joining a meeting where a presenter is
+            // already sharing before the UI transitions to Connected and calls `start()`).
+            st.pending_remote_screenshare = Some((presenter_id, presenter_name));
             return;
         }
+        st.pending_remote_screenshare = None;
         let is_self = match st.self_participant_id.as_deref() {
             Some(sid) if !presenter_id.is_empty() => sid == presenter_id.as_str(),
             _ => {
@@ -438,6 +442,7 @@ pub(super) fn handle_screen_share_stopped(
         let Ok(mut st) = session.state.lock() else {
             return;
         };
+        st.pending_remote_screenshare = None;
         if !st.active {
             return;
         }

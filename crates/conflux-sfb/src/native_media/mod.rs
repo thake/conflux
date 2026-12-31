@@ -72,6 +72,7 @@ pub(crate) struct SfbNativeState {
     pub(crate) share_audio_wanted: bool,
     pub(crate) is_self_sharing: bool,
     pub(crate) screen_share_active_remote: bool,
+    pub(crate) pending_remote_screenshare: Option<(String, String)>,
 }
 
 impl Default for SfbNativeState {
@@ -118,6 +119,7 @@ impl Default for SfbNativeState {
             share_audio_wanted: false,
             is_self_sharing: false,
             screen_share_active_remote: false,
+            pending_remote_screenshare: None,
         }
     }
 }
@@ -318,6 +320,7 @@ impl SfbNativeMediaSession {
             st.fake_screen_sharing = false;
             st.is_self_sharing = false;
             st.screen_share_active_remote = false;
+            st.pending_remote_screenshare = None;
             st.stop_screen_audio_async(rt);
             st.stop_screenshare_pipelines_async(rt);
             self.clear_vbss_state(&mut st, rt);
@@ -390,7 +393,7 @@ impl NativeMediaSession for SfbNativeMediaSession {
     ) -> mpsc::Receiver<NativeMediaEvent> {
         let (tx, rx) = mpsc::channel(128);
         let my_gen = self.media_gen_atomic.fetch_add(1, Ordering::SeqCst) + 1;
-        let (local_key_b64, local_vkey_b64) = {
+        let (local_key_b64, local_vkey_b64, pending_share) = {
             let mut st = self.state.lock().unwrap_or_else(|e| {
                 warn!("SfB native media state mutex was poisoned during start; recovering");
                 e.into_inner()
@@ -415,13 +418,18 @@ impl NativeMediaSession for SfbNativeMediaSession {
             st.local_srtp_key = SrtpKeyMaterial::generate();
             st.local_video_srtp_key = SrtpKeyMaterial::generate();
             st.av_started = true;
+            let pending_share = st.pending_remote_screenshare.take();
             (
                 st.local_srtp_key.to_sdp_inline_base64(),
                 st.local_video_srtp_key.to_sdp_inline_base64(),
+                pending_share,
             )
         };
         av::spawn_av_negotiation(self, rt, my_gen, local_key_b64, local_vkey_b64);
         screenshare::spawn_initial_appsharing_viewer(self, rt, my_gen);
+        if let Some((presenter_id, presenter_name)) = pending_share {
+            screenshare::handle_screen_share_started(self, rt, presenter_id, presenter_name);
+        }
         rx
     }
 
@@ -708,5 +716,103 @@ mod tests {
         let _ = session.telemetry();
         session.teardown_media(&rt);
         session.shutdown(&rt);
+    }
+
+    #[tokio::test]
+    async fn pre_start_screen_share_started_replays_when_session_starts_and_clears_on_stop() {
+        use super::{NativeMediaEvent, NativeMediaSession, SfbNativeMediaSession};
+        use conflux_media::{
+            AudioProcessingConfig, NativeMediaStartConfig, new_shared_audio_processing,
+            new_shared_background_effect,
+        };
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::{RwLock, broadcast};
+
+        let make_cfg = || NativeMediaStartConfig {
+            mic_device: None,
+            speaker_device: None,
+            camera_device: None,
+            initial_mic_muted: false,
+            initial_speaker_muted: false,
+            initial_camera_wanted: false,
+            audio_dsp: new_shared_audio_processing(AudioProcessingConfig::default()),
+            background_effect: new_shared_background_effect(Default::default()),
+            can_audio: true,
+            can_video: true,
+            self_participant_id: Some("/ucwa/self".into()),
+            local_display_name: "Local User".into(),
+        };
+
+        // Case 1: ScreenShareStarted arrives BEFORE session.start() -> must replay on start()
+        let client = Arc::new(RwLock::new(
+            crate::MeetingClient::new().expect("MeetingClient::new"),
+        ));
+        let (tx, rx) = broadcast::channel(16);
+        let session = SfbNativeMediaSession::new(client, rx);
+        let _ = tx.send(crate::MeetingEvent::ScreenShareStarted {
+            presenter_id: "/ucwa/participants/alice".into(),
+            presenter_name: "Alice Presenter".into(),
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let rt = tokio::runtime::Handle::current();
+        let mut ev_rx = session.start(&rt, make_cfg());
+        let mut saw_notice = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(100), ev_rx.recv()).await {
+                Ok(Some(NativeMediaEvent::SystemNotice(msg)))
+                    if msg.contains("Alice Presenter started sharing") =>
+                {
+                    saw_notice = true;
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+        }
+        session.teardown_media(&rt);
+        session.shutdown(&rt);
+        assert!(
+            saw_notice,
+            "ScreenShareStarted arriving before NativeMediaSession::start() must replay once active"
+        );
+
+        // Case 2: ScreenShareStarted followed by ScreenShareStopped BEFORE start() -> must NOT replay
+        let client2 = Arc::new(RwLock::new(
+            crate::MeetingClient::new().expect("MeetingClient::new"),
+        ));
+        let (tx2, rx2) = broadcast::channel(16);
+        let session2 = SfbNativeMediaSession::new(client2, rx2);
+        let _ = tx2.send(crate::MeetingEvent::ScreenShareStarted {
+            presenter_id: "/ucwa/participants/bob".into(),
+            presenter_name: "Bob Presenter".into(),
+        });
+        let _ = tx2.send(crate::MeetingEvent::ScreenShareStopped {
+            presenter_id: "/ucwa/participants/bob".into(),
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let mut ev_rx2 = session2.start(&rt, make_cfg());
+        let mut saw_stale = false;
+        let deadline2 = tokio::time::Instant::now() + Duration::from_millis(200);
+        while tokio::time::Instant::now() < deadline2 {
+            match tokio::time::timeout(Duration::from_millis(50), ev_rx2.recv()).await {
+                Ok(Some(NativeMediaEvent::SystemNotice(msg)))
+                    if msg.contains("Bob Presenter started sharing") =>
+                {
+                    saw_stale = true;
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+        }
+        session2.teardown_media(&rt);
+        session2.shutdown(&rt);
+        assert!(
+            !saw_stale,
+            "Stopped pre-start screen share must not replay after start()"
+        );
     }
 }

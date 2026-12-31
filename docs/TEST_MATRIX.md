@@ -108,37 +108,32 @@ Side-by-side comparison making it immediately clear whether a quality-scaling me
 
 ### Honest Verification Scope & Known Limitations
 
-#### Post-Refactor Readiness & Portability Sweep Status (Offline Gate + Tier 1 Headless DE Matrix)
-- **Executed offline verification gate results:**
-  - **`make check`:** **PASS** (exit `0`) — `size-check` (`351` Rust files checked, default cap `950`, legacy ratchet `0`), `boundary-check` (`80` UI files, `7` CLI files, `10` manifests), `privacy-scan` (clean), `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `7` standalone `--all-targets` checks, and `12` `RUSTFLAGS="-D warnings"` single-protocol feature isolation checks across `conflux-cli` & `conflux-ui`.
-  - **`make test-core`:** **PASS** (exit `0`) — **220 passed, 0 failed, 0 ignored**:
-    - `conflux-bbb` (`--lib`): 39 passed, 0 failed, 0 ignored
-    - `conflux-cms` (`--lib`): 25 passed, 0 failed, 0 ignored
-    - `conflux-core` (`--lib`): 6 passed, 0 failed, 0 ignored
-    - `conflux-jitsi` (`--lib`): 31 passed, 0 failed, 0 ignored
-    - `conflux-livekit` (`--lib`): 29 passed, 0 failed, 0 ignored
-    - `conflux-matrix` (`--lib`): 13 passed, 0 failed, 0 ignored
-    - `conflux-sfb` (`--lib`): 54 passed, 0 failed, 0 ignored
-    - `conflux-cli --test resilience_faults`: 23 passed, 0 failed, 0 ignored
-  - **`make test-parity`:** **PASS** (exit `0`) — 31 passed, 0 failed across wire-parity & security tests (`conflux-{common,rtc,bbb,jitsi,livekit,matrix,cms,sfb}`).
-  - **Shared / Media / RTC / Effects unit tests (`cargo test -p conflux-common -p conflux-rtc -p conflux-effects -p conflux-media -p conflux-sfb-media --lib`):** **PASS** (exit `0`) — **112 passed, 0 failed, 0 ignored** (`conflux-common` 12, `conflux-rtc` 30, `conflux-effects` 11, `conflux-media` 43 incl. sound-theme preference & decode-error synthesized chime fallback, `conflux-sfb-media` 16).
-  - **`make test-ui`:** **PASS** — **93 passed, 0 failed, 7 ignored** (`conflux-ui --lib`: 80/0/0, `atspi_smoke`: 1/0/0, `ui_e2e`: 11/0/7 `#[ignore]` live Docker/SfB UI tests, `ui_snapshots`: 1/0/0 generating 21 PNG snapshots).
+#### Post-Refactor Release-Readiness Sweep Status (Offline Gate + Tier 1 DE Matrix + 6/6 Live Local Stacks)
+- **Proven on real live servers (post-15-crate split, `2026-12-30`–`2026-12-31`):**
+  - **Local Docker Stacks (`make verify-live` — 5/5 PASS):** `bbb3` PASS (`104s`), `bbb4` PASS (`104s`), `livekit` PASS (`99s`), `jitsi` PASS (`33s`), `matrix` PASS (`27s`).
+  - **Local KVM Skype for Business Server SE (`7.0.2046.123`, `sfb-fe.sfb.lab`) — 5/5 PASS:**
+    - `live_sfb_capabilities_suite`: PASS (open lobby, chat, typing, multiparty churn, lobby-gated room, SOAP WebTicket post-201, organizer `/admit`/`/reject`/`/promote`/`/eject`).
+    - `live_sfb_av_and_renegotiation_e2e`: PASS (`19.2s` — bidirectional G.722 + H.264/X-H264UC via real `RTCAVMCU`, mid-call renegotiation, 3-peer multiparty churn).
+    - `live_sfb_vbss_screenshare_e2e`: PASS (`3.2s` — `alice_ice=true alice_tx_pkts=116`, `bob_ice=true bob_rx_pkts=33 bob_decoded_frames=8` via real `RTCASMCU` + clean `ScreenShareStopped`).
+    - `live_sfb_organizer_audio_moderation_e2e`: PASS (`2.9s` — real SfB `participantAudio.audioMuted=true` + guest `LocalAudioMuted(true)`).
+    - `headless_gtk4_ui_live_sfb_e2e`: PASS (`17.3s` — real headless GTK4 desktop binary + live `RTCAVMCU` `peer_rx_audio=267 peer_rx_video=154` + live `RTCASMCU` VbSS screen share received & rendered, incl. late-join pre-start `ScreenShareStarted` buffering).
+  - **Earlier live sweeps (pre-split `6dfe209`, not re-run post-split):** Windows `lync.exe` interop/takeover (`live_sfb_windows_{interop,takeover}.rs`), bidirectional Google Chrome WebCrypto Insertable Streams ↔ Conflux GPU `vah264enc` H.264 + Opus SFrame E2EE (`live_browser_h264_e2ee.rs`), `live_jitsi_lobby_breakouts.rs`, `live_e2ee_interop.rs`, `live_screenshare_takeover.rs`, and `coturn` relay-only UDP/TCP/TLS (`live_coturn_relay.rs`).
+- **Executed offline & container verification gate results (post-15-crate split):**
+  - **`make check`:** **PASS** (exit `0`) — `size-check` (`354` Rust files checked, default cap `950`, legacy ratchet `0`), `boundary-check` (`80` UI files, `7` CLI files, `10` manifests), `privacy-scan` (clean), `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `7` standalone `--all-targets` checks, and `12` `RUSTFLAGS="-D warnings"` single-protocol feature isolation checks across `conflux-cli` & `conflux-ui`.
+  - **`make test-all`:** **PASS** (exit `0`) — **442 passed, 0 failed, 7 live/env-gated ignored** (`conflux-ui --lib`, `atspi_smoke`, `ui_e2e` incl. `R35.1`–`R35.5`, `ui_snapshots` generating 21 PNG snapshots, `resilience_faults` 26/26 across all 6 protocols, and all workspace `--lib` crates).
+  - **`make test-parity`:** **PASS** (`37/37`) · **`make fuzz-smoke`:** **PASS** (`5/5`) · **`conflux-sfb --features media --lib`:** **PASS** (`60/60`, incl. `[MS-ICE2]` link-local/family filtering & pre-start `ScreenShareStarted` replay).
+  - **Additional offline E2E suites:** `webrtc_loopback` (`20/20`), `bbb_e2e` (`7/7`, 1 ignored), `cms_e2e` (`2/2`), `conflux-sfb-mock/e2e_meeting` (`7/7`), `memory_safety_e2e` (`4/4`).
   - **`make test-matrix` (Tier 1 Headless Linux DE / Display / Audio / No-GPU Matrix):** **PASS** (exit `0`) across all 4 isolated container profiles (`sway` dual-output Wayland + fractional scaling, `kwin` virtual KDE Wayland + Breeze icons, `x11-hicolor` Xvfb/Openbox/PulseAudio + non-Adwaita icons, `minimal-nogpu-vp8` bare Xvfb with `VK_ICD_FILENAMES=/dev/null` and `--no-hw-accel` auto-Cairo): `R33` 10/10, `R34` 9/9, and 21/21 non-empty PNG snapshots on every profile.
-- **Suites NOT executed in this readiness gate:**
-  - `make fuzz-smoke` (`crates/conflux-cli/tests/parser_fuzz_smoke.rs`) and `conflux-cli --test memory_safety_e2e` were **not executed in this readiness gate**.
-  - All `#[ignore]` live-server integration tests (`crates/conflux-cli/tests/live_{bbb_av,bbb_capabilities,bbb_multiparty,livekit_av,jitsi_av,jitsi_lobby_breakouts,matrix_av,e2ee_interop,screenshare_takeover,browser_h264_e2ee,cms_av,sfb_av,sfb_capabilities,sfb_moderation,sfb_windows_interop,sfb_windows_takeover}.rs`, `crates/conflux-media/tests/live_coturn_relay.rs`, and `make verify-live PROTO=bbb3|bbb4|livekit|jitsi|matrix`) were **not executed in this readiness gate**.
-  - The **🐳 Live** results cited in the tables above come from the **2026-12-30 pre-split live regression sweep (`6dfe209`)** and were **not** re-run in this post-refactor offline sweep.
-
-#### Historical Live-Server Proof (`2026-12-30` on `6dfe209`, prior to 15-crate split)
-- **Proven on real live servers (2026-12-30 on `6dfe209`):** BigBlueButton 3.0 (`v3.0.44` `bbb-webrtc-sfu` + Official Chrome HTML5 `ui-live v3` + `capabilities v3` + Hasura `user_guest` schema), BigBlueButton 4.0 (`v4.0.3` LiveKit + Official Chrome HTML5 `ui-live v4` + `capabilities v4`), Standalone LiveKit (`livekit:v1.13.11` 3-peer Adaptive Stream / `SubscribedQualityUpdate` + headless GTK4 UI), Jitsi Meet (Prosody + Jicofo + JVB + headless GTK4 UI + Lobby Admit/Deny + real `@breakout.meet.jitsi` occupancy, MUC presence renegotiation on breakout return, and XEP-0045 `<destroy/>`), MatrixRTC (Synapse + `lk-jwt-service` + LiveKit + GPU H.264 simulcast + headless GTK4 UI), and local KVM Skype for Business Server 2019/SE (`7.0.2046.123` `RTCAVMCU` + `RTCASMCU` + capabilities `S1`–`S9` + VbSS + organizer audio mute + headless GTK4 UI). Earlier sweeps also live-verified bidirectional Google Chrome WebCrypto Insertable Streams ↔ Conflux GPU `vah264enc` H.264 + Opus SFrame E2EE (`crates/conflux-cli/tests/live_browser_h264_e2ee.rs`) and `coturn` relay-only UDP/TCP/TLS (`crates/conflux-media/tests/live_coturn_relay.rs`).
 
 #### Mock / Unit Only & Hardware-Pending Gaps
 - **Mock / unit tests only (not tested against a live server):**
-  - **Cisco Meeting Server Web Bridge 3:** Verified against Conflux's deterministic CMS mock server + real `str0m` DTLS-SRTP (`resilience_faults`, `ui_e2e`) because no local CMS OVA/server is hosted in CI or the local lab.
-  - **Legacy SfB IronRDP `x-data` screen sharing:** Verified via unit/mock loopback tests (`conflux_sfb_media::rdp_sharer`, `ui_e2e`); live SfB Server SE screen sharing uses VbSS (`RTCASMCU`), which was live-verified prior to the crate split.
-  - **SfB organizer `unmute` & `enableAudienceMuteLock`:** Verified on mock/unit tests (`enableAudienceMuteLock` returned `403` on the open-lobby lab room; organizer audio `mute` was live-verified prior to the crate split).
+  - **Cisco Meeting Server Web Bridge 3:** Verified against Conflux's deterministic CMS mock server + real `str0m` DTLS-SRTP (`cms_e2e`, `resilience_faults`, `ui_e2e`) because no local CMS OVA/server is hosted in CI or the local lab.
+  - **Legacy SfB IronRDP `x-data` screen sharing:** Verified via unit/mock loopback tests (`conflux_sfb_media::rdp_sharer`, `ui_e2e`); live SfB Server SE screen sharing uses VbSS (`RTCASMCU`), which is live-verified post-split.
+  - **SfB organizer `unmute` & `enableAudienceMuteLock`:** Verified on mock/unit tests (`enableAudienceMuteLock` returned `403` on the open-lobby lab room; organizer audio `mute` is live-verified post-split).
 - **Untested / hardware-pending:**
+  - **Physical hardware & desktop portals:** Real V4L2 webcam, PipeWire mic + `webrtcdsp` AEC, `xdg-desktop-portal` ScreenCast picker on multi-monitor Wayland/X11 sessions, and physical speaker output require manual verification on a desktop host.
   - **Single-SSRC VP9 spatial SVC (`L3T3`) & non-AMD-Renoir HW video encoders:** GStreamer's `vp9enc` exposes temporal (`L1T3`) but not single-stream spatial (`ss_number_layers`) properties; Conflux instead delivers 3-layer spatial simulcast (`q`/`h`/`f`) × `L1T3` temporal SVC per layer (unit + LiveKit signaling verified). Hardware-aware `Auto` codec selection (`H264 > Vp9 > Vp8 > Av1` → CPU `Vp8` fallback when `--no-hw-accel` or no HW encoder) was live-proven on AMD Renoir VA-API (`vah264enc`) across **MatrixRTC**, **Jitsi Meet**, and **Standalone LiveKit / BBB 4.0**; HW `vavp8enc`/`vavp9enc`/`vaav1enc`/`nv*enc`/`qsv*enc` selection & builder paths are wired and unit-tested only, pending hardware with those encoder engines.
+  - **Long-running `cargo-fuzz` libFuzzer targets:** `fuzz/` is excluded from the workspace; deterministic corpus mutations are verified via `make fuzz-smoke` (`5/5`).
   - **Transitive upstream dependencies:** Zero direct `chrono` dependencies remain in Conflux crates (migrated to `jiff`), but `chrono` is still pulled transitively by `livekit-protocol -> pbjson-types` (`RUSTSEC-2026-0543` ignored in `deny.toml` for that transitive edge only). Upstream `ironrdp-server`/`ironrdp-connector` unconditionally depend on `picky` and `reqwest 0.13.5` when RDP support is compiled (isolated exclusively to `conflux-sfb-media`).
 
 ---

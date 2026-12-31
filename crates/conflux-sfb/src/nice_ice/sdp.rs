@@ -304,6 +304,23 @@ impl NiceIceSession {
             }
         }
 
+        // Filter out link-local (169.254.0.0/16, fe80::/10) and loopback (127.0.0.0/8, ::1)
+        // host candidates whenever any usable address exists — Microsoft [MS-ICE2] rejects or
+        // stalls ICE when link-local or mixed-family IPv6 candidates appear inside `c=IN IP4`.
+        let usable_hosts: Vec<(u8, String, String, String)> = udp_hosts
+            .iter()
+            .filter(|(_, _, ip, _)| {
+                !conflux_common::is_link_local_or_unspecified_host(ip)
+                    && !conflux_common::is_loopback_host(ip)
+            })
+            .cloned()
+            .collect();
+        let host_pool = if usable_hosts.is_empty() {
+            &udp_hosts
+        } else {
+            &usable_hosts
+        };
+
         let primary_local = conflux_common::discover_primary_ipv4()
             .map(|ip| ip.to_string())
             .or_else(|| {
@@ -320,26 +337,27 @@ impl NiceIceSession {
             .or_else(|| {
                 primary_local
                     .as_ref()
-                    .and_then(|p| udp_hosts.iter().find(|h| h.2 == *p).map(|h| h.2.clone()))
+                    .and_then(|p| host_pool.iter().find(|h| h.2 == *p).map(|h| h.2.clone()))
             })
             .or_else(|| {
-                udp_hosts
+                host_pool
                     .iter()
                     .find(|h| !h.2.contains(':'))
                     .map(|h| h.2.clone())
             })
-            .or_else(|| udp_hosts.first().map(|h| h.2.clone()))
+            .or_else(|| host_pool.first().map(|h| h.2.clone()))
             .unwrap_or_else(|| "127.0.0.1".into());
-        let host_rtp = udp_hosts
+        let host_rtp = host_pool
             .iter()
             .find(|h| h.0 == 1 && h.2 == preferred_host_ip)
-            .or_else(|| udp_hosts.iter().find(|h| h.0 == 1));
-        let host_rtcp = udp_hosts
+            .or_else(|| host_pool.iter().find(|h| h.0 == 1));
+        let host_rtcp = host_pool
             .iter()
             .find(|h| h.0 == 2 && h.2 == preferred_host_ip)
-            .or_else(|| udp_hosts.iter().find(|h| h.0 == 2));
+            .or_else(|| host_pool.iter().find(|h| h.0 == 2));
 
         let origin_ip = host_rtp.map(|h| h.2.clone()).unwrap_or(preferred_host_ip);
+        let origin_is_ipv6 = origin_ip.contains(':');
         let rtp_port = host_rtp
             .map(|h| h.3.clone())
             .unwrap_or_else(|| "50004".into());
@@ -347,9 +365,9 @@ impl NiceIceSession {
             .map(|h| h.3.clone())
             .unwrap_or_else(|| "50005".into());
 
-        // Emit standard RFC 5245 / [MS-ICE2] host candidates for the preferred NIC first,
-        // followed by additional non-loopback local NICs (e.g. VPN / secondary LAN) so multi-NIC
-        // hosts connect cleanly without requiring `CONFLUX_SFB_LOCAL_IP`.
+        // Emit standard RFC 5245 / [MS-ICE2] host candidates matching `origin_ip`'s address
+        // family: preferred NIC first, followed by additional same-family local NICs (e.g. VPN /
+        // secondary LAN / VM bridge) without mixing IPv6 into `c=IN IP4` offers.
         let mut cand_lines: Vec<String> = Vec::new();
         let mut seen_host_ips: Vec<String> = Vec::new();
         if let Some((_, _prio, ip, port)) = host_rtp {
@@ -364,8 +382,8 @@ impl NiceIceSession {
             ));
         }
         let mut foundation: u32 = 10;
-        for (comp, _prio, ip, port) in &udp_hosts {
-            if seen_host_ips.contains(ip) {
+        for (comp, _prio, ip, port) in host_pool {
+            if ip.contains(':') != origin_is_ipv6 || seen_host_ips.contains(ip) {
                 continue;
             }
             if *comp == 1 {
@@ -374,7 +392,7 @@ impl NiceIceSession {
                 cand_lines.push(format!(
                     "a=candidate:{foundation} 1 UDP {prio_rtp} {ip} {port} typ host"
                 ));
-                if let Some((_, _, _, rtcp_p)) = udp_hosts.iter().find(|h| h.0 == 2 && h.2 == *ip) {
+                if let Some((_, _, _, rtcp_p)) = host_pool.iter().find(|h| h.0 == 2 && h.2 == *ip) {
                     let prio_rtcp = prio_rtp.saturating_sub(513);
                     cand_lines.push(format!(
                         "a=candidate:{foundation} 2 UDP {prio_rtcp} {ip} {rtcp_p} typ host"
@@ -385,6 +403,9 @@ impl NiceIceSession {
         }
         let mut relay_foundations: Vec<String> = Vec::new();
         for (comp, prio, ip, port, raddr, rport) in &udp_relays {
+            if ip.contains(':') != origin_is_ipv6 {
+                continue;
+            }
             let rf = match relay_foundations.iter().position(|existing| existing == ip) {
                 Some(idx) => 2 + idx,
                 None => {
