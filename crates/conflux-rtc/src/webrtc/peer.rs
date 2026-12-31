@@ -75,6 +75,15 @@ pub(crate) fn enlarge_udp_socket_buffers(_socket: &UdpSocket) {}
 impl WebRtcPeer {
     /// Creates an offering WebRTC peer and generates its initial SDP offer.
     pub async fn new_offerer(cfg: WebRtcSessionConfig) -> Result<(Self, String)> {
+        Self::new_offerer_with_options(cfg, WebRtcOfferOptions::default()).await
+    }
+
+    /// Creates an offering WebRTC peer with additional standards-level offer options and
+    /// generates its initial SDP offer.
+    pub async fn new_offerer_with_options(
+        cfg: WebRtcSessionConfig,
+        opts: WebRtcOfferOptions,
+    ) -> Result<(Self, String)> {
         let sockets = sockets::WebRtcSockets::bind(cfg.bind_addr).await?;
         let local_addr = sockets.primary_addr();
 
@@ -127,8 +136,14 @@ impl WebRtcPeer {
             hw_auto_codec,
         );
         let initial_codec = codec_plan::initial_codec_for_policy(effective_policy, av1_ok, h264_ok);
-        builder =
-            codec_plan::configure_rtc_codecs(builder, effective_policy, av1_ok, h264_ok, false);
+        builder = codec_plan::configure_rtc_codecs(
+            builder,
+            effective_policy,
+            av1_ok,
+            h264_ok,
+            false,
+            opts.legacy_audio_codecs,
+        );
         let mut rtc = builder.build(Instant::now());
         sockets.register_host_candidates(&mut rtc)?;
         let gathered_srflx = sockets
@@ -407,8 +422,14 @@ impl WebRtcPeer {
                 policy_override,
                 hw_auto_codec,
             ) {
-                builder =
-                    codec_plan::configure_rtc_codecs(builder, answer_policy, av1_ok, h264_ok, true);
+                builder = codec_plan::configure_rtc_codecs(
+                    builder,
+                    answer_policy,
+                    av1_ok,
+                    h264_ok,
+                    true,
+                    false,
+                );
             }
         } else {
             let (av1_dec_ok, h264_dec_ok) = tokio::task::spawn_blocking(|| {

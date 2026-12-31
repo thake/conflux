@@ -39,6 +39,6 @@ pub use mock_server::{MockCmsConfig, MockCmsServer};
 pub use types::{
     CmsCallInfo, CmsChatMessage, CmsConfiguration, CmsEvent, CmsIceCandidate, CmsJoinResponse,
     CmsJwtClaims, CmsOfferStream, CmsParticipant, CmsSessionState, CmsStreamAdvertisement,
-    CmsStreamPurpose, CmsStreamSelection, CmsTurnServer,
+    CmsStreamPurpose, CmsStreamSelection, CmsStreamSizeHint, CmsTurnServer,
 };
 pub use url::CmsMeetingUrl;

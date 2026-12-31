@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+conflux-common.workspace = true
 conflux-rtc.workspace = true
 gstreamer = "0.23"
 gstreamer-app = "0.23"

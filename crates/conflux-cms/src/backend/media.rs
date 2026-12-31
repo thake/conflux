@@ -72,6 +72,20 @@ pub(super) fn extract_cms_candidates(
     out
 }
 
+pub(super) async fn send_stream_size_hint(client: &CmsClient, width: u32, height: u32) {
+    if let Err(e) = client
+        .send_stream_size_hint(&[CmsStreamSizeHint {
+            purpose: CmsStreamPurpose::Main,
+            width,
+            height,
+            no_go: Vec::new(),
+        }])
+        .await
+    {
+        warn!(error = %e, width, height, "CMS /api/call/streams/size_hint failed");
+    }
+}
+
 /// Establishes a fresh Unified Plan WebRTC DTLS-SRTP peer against Cisco Meeting Server.
 ///
 /// Used both on initial `start_webrtc_media()` and during transparent in-place media recovery
@@ -165,33 +179,38 @@ pub(super) async fn establish_cms_webrtc_peer(
     let main_stream_id = uuid::Uuid::new_v4().to_string();
     let main_audio_track_id = uuid::Uuid::new_v4().to_string();
     let main_video_track_id = uuid::Uuid::new_v4().to_string();
-    let (mut peer, offer_sdp) = WebRtcPeer::new_offerer(WebRtcSessionConfig {
-        audio: true,
-        screen_audio: false,
-        video: true,
-        screen_video: true,
-        screen_video_direction: Some(screen_dir),
-        direction: WebRtcDirection::SendRecv,
-        bind_addr,
-        audio_stream_id: Some(main_stream_id.clone()),
-        audio_track_id: Some(main_audio_track_id),
-        video_stream_id: Some(main_stream_id),
-        video_track_id: Some(main_video_track_id),
-        opus_vp8_only: false,
-        video_codec_policy: conflux_rtc::webrtc::WebRtcVideoCodecPolicy::Auto,
-        simulcast_rids: Vec::new(),
-        verify_fingerprint: true,
-        keyframe_flag: Some(Arc::clone(keyframe_requested)),
-        screen_keyframe_flag: Some(Arc::clone(screen_keyframe_requested)),
-        enable_bwe: true,
-        extended_vp8_descriptor: false,
-        quality: Some(Arc::clone(quality)),
-        sfu_subscribed_mask: None,
-        stun_servers,
-        turn_servers,
-        e2ee: None,
-        data_channels: Vec::new(),
-    })
+    let (mut peer, offer_sdp) = WebRtcPeer::new_offerer_with_options(
+        WebRtcSessionConfig {
+            audio: true,
+            screen_audio: false,
+            video: true,
+            screen_video: true,
+            screen_video_direction: Some(screen_dir),
+            direction: WebRtcDirection::SendRecv,
+            bind_addr,
+            audio_stream_id: Some(main_stream_id.clone()),
+            audio_track_id: Some(main_audio_track_id),
+            video_stream_id: Some(main_stream_id),
+            video_track_id: Some(main_video_track_id),
+            opus_vp8_only: false,
+            video_codec_policy: WebRtcVideoCodecPolicy::PreferVp8,
+            simulcast_rids: Vec::new(),
+            verify_fingerprint: true,
+            keyframe_flag: Some(Arc::clone(keyframe_requested)),
+            screen_keyframe_flag: Some(Arc::clone(screen_keyframe_requested)),
+            enable_bwe: true,
+            extended_vp8_descriptor: false,
+            quality: Some(Arc::clone(quality)),
+            sfu_subscribed_mask: None,
+            stun_servers,
+            turn_servers,
+            e2ee: None,
+            data_channels: Vec::new(),
+        },
+        WebRtcOfferOptions {
+            legacy_audio_codecs: true,
+        },
+    )
     .await
     .map_err(|e| CoreError::Media(format!("CMS WebRTC offerer failed: {e}")))?;
 
@@ -295,10 +314,13 @@ pub(super) async fn establish_cms_webrtc_peer(
         let selection = build_default_stream_selection(&streams, true, true, true);
         if !selection.is_empty() {
             match client.send_stream_selection(&selection).await {
-                Ok(()) => info!(
-                    count = selection.len(),
-                    "Sent CMS /api/call/streams/selection"
-                ),
+                Ok(()) => {
+                    info!(
+                        count = selection.len(),
+                        "Sent CMS /api/call/streams/selection"
+                    );
+                    send_stream_size_hint(client, 1280, 720).await;
+                }
                 Err(e) => warn!(error = %e, "CMS /api/call/streams/selection failed"),
             }
         }

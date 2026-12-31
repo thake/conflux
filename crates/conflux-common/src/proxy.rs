@@ -575,7 +575,9 @@ pub async fn connect_ws_with_proxy(
         let tcp = connect_tcp_with_proxy(&scheme, &host, port, timeout)
             .await
             .map_err(tokio_tungstenite::tungstenite::Error::Io)?;
-        tokio_tungstenite::client_async_tls_with_config(req, tcp, ws_cfg, None).await
+        let connector =
+            tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(build_proxy_tls_config()));
+        tokio_tungstenite::client_async_tls_with_config(req, tcp, ws_cfg, Some(connector)).await
     })
     .await
     .map_err(|_| {
@@ -746,6 +748,32 @@ mod tests {
         let mut resp = [0u8; 5];
         s.read_exact(&mut resp).await.unwrap();
         assert_eq!(&resp, b"world");
+        srv.await.unwrap();
+    }
+
+    #[cfg(feature = "ws-proxy")]
+    #[tokio::test]
+    async fn ws_proxy_connector_builds_rustls_config_and_connects_plain_ws() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        // Verify build_proxy_tls_config succeeds cleanly even with dual rustls crypto providers.
+        let _cfg = build_proxy_tls_config();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let _ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+        });
+
+        let req = format!("ws://{addr}/websockify/")
+            .into_client_request()
+            .unwrap();
+        let (_ws, resp) = connect_ws_with_proxy(req, None, Duration::from_secs(5))
+            .await
+            .expect("plain ws:// over Connector::Rustls should connect cleanly");
+        assert_eq!(resp.status().as_u16(), 101);
         srv.await.unwrap();
     }
 }

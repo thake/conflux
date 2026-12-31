@@ -328,12 +328,10 @@ async fn cms_client_aligns_http_ws_headers_key_order_cookie_priming_and_close_fr
         "WS Cookie must deduplicate rotated CMSINITIAL and exclude Path attributes: {ws_cookie}"
     );
 
-    // WS JSON-RPC envelopes match Cisco SPA key order (`data` first, or `http-method` first when no data)
+    // WS JSON-RPC envelopes match Cisco SPA key order (`http-method` first, `data` after `path`)
     let texts = cap.ws_c2s_texts.lock().await;
     assert!(
-        texts
-            .iter()
-            .all(|t| t.starts_with(r#"{"data":"#) || t.starts_with(r#"{"http-method":"#)),
+        texts.iter().all(|t| t.starts_with(r#"{"http-method":"#)),
         "all CMS WS RPCs must match Cisco SPA key order: {texts:?}"
     );
     let status_calls: Vec<&String> = texts

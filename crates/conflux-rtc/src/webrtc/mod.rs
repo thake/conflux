@@ -129,6 +129,14 @@ impl WebRtcVideoCodecPolicy {
     }
 }
 
+/// Additional standards-level SDP offer options.
+#[derive(Debug, Clone, Default)]
+pub struct WebRtcOfferOptions {
+    /// Also include legacy narrowband/wideband audio codecs (`G722`, `PCMU`, `PCMA`, `CN`)
+    /// after `Opus` in the offered audio m-line for legacy MCU interoperability.
+    pub legacy_audio_codecs: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct WebRtcSessionConfig {
     pub audio: bool,

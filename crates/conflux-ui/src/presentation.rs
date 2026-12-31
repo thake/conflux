@@ -126,6 +126,7 @@ fn decode_slide_pixbuf(bytes: &[u8], target_w: i32, target_h: i32) -> Option<gdk
     loader.pixbuf()
 }
 
+#[cfg(any(test, debug_assertions))]
 pub(crate) fn render_presentation_slide_texture(slide: &PresentationSlide) -> Option<gdk::Texture> {
     render_presentation_slide_texture_for_widget(slide, None)
 }

@@ -1,6 +1,10 @@
+mod http;
 mod push;
 mod transport;
+use http::*;
 use transport::*;
+#[cfg(test)]
+mod parity_tests;
 #[cfg(test)]
 mod tests;
 
@@ -11,7 +15,7 @@ use crate::error::{CmsError, Result};
 use crate::types::{
     CmsCallInfo, CmsChatMessage, CmsConfiguration, CmsEvent, CmsIceCandidate, CmsJoinResponse,
     CmsJwtClaims, CmsOfferStream, CmsParticipant, CmsSessionState, CmsStreamAdvertisement,
-    CmsStreamPurpose, CmsStreamSelection, CmsTurnServer,
+    CmsStreamPurpose, CmsStreamSelection, CmsStreamSizeHint, CmsTurnServer,
 };
 use crate::url::CmsMeetingUrl;
 use base64::Engine;
@@ -30,14 +34,14 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tracing::{debug, info, warn};
 
 /// Typed WS JSON-RPC envelope preserving Cisco Web Bridge 3 SPA key order
-/// (`data`, `http-method`, `path`, `requestId`) without alphabetizing nested structs.
+/// (`http-method`, `path`, `data`, `requestId`) without alphabetizing nested structs.
 #[derive(Serialize)]
 struct CmsWsRequest<'a, T: Serialize> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    data: Option<T>,
     #[serde(rename = "http-method")]
     http_method: &'a str,
     path: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<T>,
     #[serde(rename = "requestId")]
     request_id: u64,
 }
@@ -331,6 +335,21 @@ impl CmsClient {
         Ok(())
     }
 
+    /// Sends desired remote stream size hints (`POST /api/call/streams/size_hint`).
+    pub async fn send_stream_size_hint(&self, streams: &[CmsStreamSizeHint]) -> Result<()> {
+        #[derive(Serialize)]
+        struct StreamsSizeHintBody<'a> {
+            streams: &'a [CmsStreamSizeHint],
+        }
+        self.send_rpc_typed(
+            "POST",
+            "/api/call/streams/size_hint",
+            Some(&StreamsSizeHintBody { streams }),
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Sends media mute state (`POST /api/call/status`), skipping redundant identical updates.
     /// Serializes updates under `last_media_status` so concurrent toggles cannot race out of order.
     pub async fn set_media_status(
@@ -423,17 +442,25 @@ impl CmsClient {
         Ok(())
     }
 
-    /// Gracefully leaves the CMS meeting (`POST /api/call/session/end`).
+    /// Gracefully leaves the CMS meeting (`POST /api/call/session/end`, falling back to HTTP
+    /// `POST /api/calls/leave` when `/websockify/` is unavailable).
     ///
     /// Note: `DELETE /api/call` ends the entire conference for all participants (host-only),
     /// whereas `POST /api/call/session/end` leaves only our own session cleanly.
     pub async fn leave(&self) -> Result<()> {
         self.locally_closed.store(true, Ordering::SeqCst);
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            self.send_rpc("POST", "/api/call/session/end", None),
-        )
-        .await;
+        let ws_leave_ok = matches!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                self.send_rpc("POST", "/api/call/session/end", None),
+            )
+            .await,
+            Ok(Ok(_))
+        );
+        if !ws_leave_ok {
+            let _ =
+                post_http_calls_leave(&self.http, &self.url.origin, Duration::from_secs(2)).await;
+        }
         // Post clientAuditLog leave event matching Cisco Web Bridge 3 SPA (best-effort, short cap).
         let guid = self.self_participant_guid().await;
         let who = if guid.is_empty() {
@@ -485,9 +512,9 @@ impl CmsClient {
     ) -> Result<RpcResponse> {
         let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         let payload = serde_json::to_string(&CmsWsRequest {
-            data,
             http_method: method,
             path,
+            data,
             request_id,
         })
         .map_err(|e| CmsError::Protocol(format!("serializing CMS WS RPC failed: {e}")))?;

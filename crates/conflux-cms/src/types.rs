@@ -168,6 +168,19 @@ pub struct CmsStreamSelection {
     pub no_go: Vec<serde_json::Value>,
 }
 
+/// Stream size hint sent by client via `POST /api/call/streams/size_hint`.
+///
+/// Field order and `no_go` snake_case key match Cisco Meeting Server Web Bridge 3 SPA.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CmsStreamSizeHint {
+    pub purpose: CmsStreamPurpose,
+    pub width: u32,
+    pub height: u32,
+    #[serde(rename = "no_go", alias = "noGo", default)]
+    pub no_go: Vec<serde_json::Value>,
+}
+
 fn default_bg_colour() -> String {
     "F2F4F5".to_string()
 }

@@ -2,9 +2,16 @@ use super::*;
 
 #[test]
 fn user_agent_and_accept_language_have_no_conflux_brand_leak() {
-    assert!(BROWSER_USER_AGENT.contains("Chrome/136.0.0.0"));
-    assert!(!BROWSER_USER_AGENT.to_ascii_lowercase().contains("conflux"));
-    assert!(!BROWSER_USER_AGENT.to_ascii_lowercase().contains("reqwest"));
+    for ua in [BROWSER_USER_AGENT, BROWSER_USER_AGENT_WINDOWS] {
+        assert!(
+            ua.contains("Chrome/136.0.0.0"),
+            "missing Chrome version: {ua}"
+        );
+        let low = ua.to_ascii_lowercase();
+        assert!(!low.contains("conflux"));
+        assert!(!low.contains("reqwest"));
+        assert!(!low.contains("headless"));
+    }
     assert_eq!(BROWSER_ACCEPT_LANGUAGE, "en-US,en;q=0.9");
     assert_eq!(BROWSER_ACCEPT_ENCODING, "gzip, deflate, br");
     assert!(BROWSER_SEC_CH_UA.contains("136"));

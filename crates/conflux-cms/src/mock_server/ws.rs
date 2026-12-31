@@ -1,308 +1,106 @@
-//! Local axum HTTP + WebSocket mock of Cisco Meeting Server (CMS) Web Bridge 3.
-//!
-//! Used by automated core, fault-resilience, and headless GTK4 UI E2E tests so every CMS
-//! wire flow (both `/invited.sf?id=...&secret=...` and `/<locale>/meeting/<id>?passcode=...`,
-//! `/api/configuration`, `/api/join`, `/websockify/` JSON-RPC, lobby waiting/denial, chat,
-//! raise hand, WebRTC SDP offer/answer, stream advertisement/selection, WS drop reconnect,
-//! and server-initiated kick / screen-share stop) is verified deterministically with zero
-//! external dependencies.
-
+use super::{
+    MockCmsState, record_violation, validate_browser_user_agent, validate_ws_cookie_header,
+};
 use axum::extract::State;
 use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
-use axum::{Json, Router};
-use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use jiff::Timestamp;
 use serde_json::{Value, json};
-use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tokio::sync::Mutex;
 use uuid::Uuid;
 
-/// Async callback that accepts a client's Unified Plan SDP offer and returns an SDP answer.
-///
-/// Higher-layer tests (e.g. `conflux-core` / `conflux-ui`) can plug in a real `str0m`
-/// `WebRtcPeer::accept_offer` so real DTLS-SRTP Opus/VP8 audio, webcam, and screen share
-/// frames flow through the mock CMS server end-to-end!
-pub type OfferAnswerHandler = Arc<
-    dyn Fn(String) -> Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
-        + Send
-        + Sync,
->;
-
-#[derive(Clone, Default)]
-pub struct MockCmsConfig {
-    /// Expected numeric meeting ID (if `Some`, mismatches return 404).
-    pub expected_numeric_id: Option<String>,
-    /// Expected passcode (if `Some`, mismatches return 401).
-    pub expected_passcode: Option<String>,
-    /// Expected invite secret (if `Some`, mismatches return 401).
-    pub expected_secret: Option<String>,
-    /// Optional lobby waiting duration (ms) before admitting or denying the participant.
-    pub lobby_delay_ms: Option<u64>,
-    /// If `true` alongside `lobby_delay_ms`, deny the waiting participant via `session/end`.
-    pub deny_lobby: bool,
-    /// If `Some(ms)`, forcefully kick the participant via `POST /api/call/session/end`.
-    pub kick_after_ms: Option<u64>,
-    /// If `Some(ms)`, push `POST /api/call/streams/selection` stopping Extended screen share.
-    pub stop_screenshare_after_ms: Option<u64>,
-    /// If `Some(ms)`, simulate another presenter taking over CMS Extended screen share by pushing
-    /// `POST /api/call/streams/selection` (`Extended: false`) AND `PUT /api/call/participants/{remote_guid}` (`sharing: true`).
-    pub remote_presenter_takeover_after_ms: Option<u64>,
-    /// If `true`, drop the first authenticated WebSocket once to exercise auto-reconnect.
-    pub drop_ws_once: bool,
-    /// If `Some(ms)`, drop the first authenticated WebSocket after `ms` (mid-call drop).
-    pub drop_ws_after_ms: Option<u64>,
-    /// If `true`, invalidate the issued JWT when dropping the WS so the client must refresh via `/api/join`.
-    pub expire_jwt_on_drop: bool,
-    /// If `true`, `POST /api/join` returns HTTP 500 to test server-error handling.
-    pub fail_join_http_500: bool,
-    /// If `true`, push duplicate `PUT /api/call/participants/{guid}` events for the remote peer.
-    pub duplicate_participant_pushes: bool,
-    /// If `Some(ms)`, push `POST /api/call/participation/status {"audioRemotelyBlocked": true}`.
-    pub force_mute_audio_after_ms: Option<u64>,
-    /// If `true`, return a malformed SDP answer on `POST /api/call/description/offer` to test graceful degradation.
-    pub reject_sdp_answer: bool,
-    /// Optional TURN relay server descriptors returned in `POST /api/join` `"turnServers"`.
-    pub turn_servers: Vec<Value>,
-    /// If `true`, mark the joining participant as a non-guest CMS host with full moderation rights.
-    pub join_as_host: bool,
-    /// If `Some(ms)`, move an already-connected participant into the lobby (`awaitingActivation: true`)
-    /// and re-admit them (`awaitingActivation: false`) 250 ms later while media is active.
-    pub mid_call_lobby_after_ms: Option<u64>,
-    /// Optional custom WebRTC SDP offer -> answer handler (for real `str0m` loopback).
-    pub offer_handler: Option<OfferAnswerHandler>,
+pub(super) async fn ws_handler(
+    ws: WebSocketUpgrade,
+    req_headers: HeaderMap,
+    State(state): State<Arc<MockCmsState>>,
+) -> impl IntoResponse {
+    if let Err(err) = validate_browser_user_agent(&req_headers) {
+        record_violation(&state, format!("GET /websockify/: {err}")).await;
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "invalidUserAgent", "detail": err }).to_string(),
+        )
+            .into_response();
+    }
+    if let Err(err) = validate_ws_cookie_header(&req_headers) {
+        record_violation(&state, format!("GET /websockify/: {err}")).await;
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "malformedCookie", "detail": err }).to_string(),
+        )
+            .into_response();
+    }
+    ws.on_upgrade(move |socket| handle_ws(socket, state))
+        .into_response()
 }
 
-struct MockCmsState {
-    cfg: MockCmsConfig,
-    call_guid: String,
-    remote_guid: String,
-    issued_tokens: Mutex<Vec<(String, String, String)>>, // (jwt, participant_guid, display_name)
-    dropped_once: AtomicBool,
-    received_offers: Mutex<Vec<String>>,
-    received_selections: Mutex<Vec<Value>>,
-    received_chats: Mutex<Vec<String>>,
-    received_moderation_ops: Mutex<Vec<(String, String, Value)>>,
-    next_server_req_id: AtomicU64,
+fn parse_sdp_origin(sdp: &str) -> Option<(String, u64)> {
+    let rest = sdp
+        .lines()
+        .map(str::trim)
+        .find_map(|line| line.strip_prefix("o="))?;
+    let mut parts = rest.split_whitespace();
+    let _user = parts.next()?;
+    let sess_id = parts.next()?.to_string();
+    let ver = parts.next()?.parse::<u64>().ok()?;
+    Some((sess_id, ver))
 }
 
-pub struct MockCmsServer {
-    pub addr: SocketAddr,
-    state: Arc<MockCmsState>,
-    handle: tokio::task::JoinHandle<()>,
-}
-
-impl MockCmsServer {
-    pub async fn start(cfg: MockCmsConfig) -> Self {
-        let state = Arc::new(MockCmsState {
-            cfg,
-            call_guid: Uuid::new_v4().to_string(),
-            remote_guid: Uuid::new_v4().to_string(),
-            issued_tokens: Mutex::new(Vec::new()),
-            dropped_once: AtomicBool::new(false),
-            received_offers: Mutex::new(Vec::new()),
-            received_selections: Mutex::new(Vec::new()),
-            received_chats: Mutex::new(Vec::new()),
-            received_moderation_ops: Mutex::new(Vec::new()),
-            next_server_req_id: AtomicU64::new(1000),
-        });
-
-        let app = Router::new()
-            .route("/", get(landing_handler))
-            .route("/invited.sf", get(landing_handler))
-            .route("/meeting/{id}", get(landing_handler))
-            .route("/{locale}/meeting/{id}", get(landing_handler))
-            .route("/api/configuration", get(config_handler))
-            .route(
-                "/api/lookup",
-                post(|| async { (StatusCode::OK, Json(json!({ "name": "CMS Mock Meeting" }))) }),
-            )
-            .route("/api/clientAuditLog", post(|| async { StatusCode::OK }))
-            .route("/api/eltaninauth", post(|| async { StatusCode::OK }))
-            .route("/api/join", post(join_handler))
-            .route("/websockify/", get(ws_handler))
-            .route("/websockify", get(ws_handler))
-            .with_state(Arc::clone(&state));
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind mock CMS listener");
-        let addr = listener.local_addr().expect("mock CMS local addr");
-        let handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        Self {
-            addr,
-            state,
-            handle,
+fn validate_offer_payload(
+    raw_offer_sdp: &str,
+    data: Option<&Value>,
+    last_sdp_origin: &mut Option<(String, u64)>,
+) -> Result<(), String> {
+    if !raw_offer_sdp.trim_start().starts_with("v=0") {
+        return Err("SDP offer missing v=0".to_string());
+    }
+    if let Some((sess_id, ver)) = parse_sdp_origin(raw_offer_sdp) {
+        if let Some((prev_id, prev_ver)) = last_sdp_origin.as_ref()
+            && *prev_id == sess_id
+            && ver <= *prev_ver
+        {
+            return Err(format!(
+                "non-monotonic SDP o= version on re-offer for session {sess_id} (prev={prev_ver}, got={ver})"
+            ));
+        }
+        *last_sdp_origin = Some((sess_id, ver));
+    }
+    if let Some(cands) = data
+        .and_then(|d| d.get("candidates"))
+        .and_then(Value::as_array)
+    {
+        for (i, c) in cands.iter().enumerate() {
+            if c.get("candidate").and_then(Value::as_str).is_none()
+                || c.get("sdpMLineIndex").and_then(Value::as_u64).is_none()
+            {
+                return Err(format!(
+                    "offer data.candidates[{i}] missing required 'candidate' or 'sdpMLineIndex'"
+                ));
+            }
         }
     }
-
-    /// Returns a `/invited.sf?id=...&secret=...` join URL pointing at this mock server.
-    pub fn invited_sf_url(&self, id: &str, secret: &str) -> String {
-        format!("http://{}/invited.sf?id={id}&secret={secret}", self.addr)
-    }
-
-    /// Returns a `/en-US/meeting/<id>?passcode=<passcode>` join URL pointing at this mock server.
-    pub fn locale_meeting_url(&self, locale: &str, id: &str, passcode: &str) -> String {
-        format!(
-            "http://{}/{locale}/meeting/{id}?passcode={passcode}",
-            self.addr
-        )
-    }
-
-    pub async fn received_offer_count(&self) -> usize {
-        self.state.received_offers.lock().await.len()
-    }
-
-    pub async fn received_offers(&self) -> Vec<String> {
-        self.state.received_offers.lock().await.clone()
-    }
-
-    pub async fn received_selection_count(&self) -> usize {
-        self.state.received_selections.lock().await.len()
-    }
-
-    pub async fn received_chats(&self) -> Vec<String> {
-        self.state.received_chats.lock().await.clone()
-    }
-
-    pub async fn received_moderation_ops(&self) -> Vec<(String, String, Value)> {
-        self.state.received_moderation_ops.lock().await.clone()
-    }
-
-    pub fn remote_participant_guid(&self) -> &str {
-        &self.state.remote_guid
-    }
+    Ok(())
 }
 
-impl Drop for MockCmsServer {
-    fn drop(&mut self) {
-        self.handle.abort();
+fn validate_stream_selection_payload(data: Option<&Value>) -> Result<(), String> {
+    let Some(streams) = data
+        .and_then(|d| d.get("streams"))
+        .and_then(Value::as_array)
+    else {
+        return Err("stream selection missing 'streams' array".to_string());
+    };
+    for (i, s) in streams.iter().enumerate() {
+        if s.get("noGo").is_some() {
+            return Err(format!(
+                "streams[{i}] used camelCase 'noGo' instead of Cisco snake_case 'no_go'"
+            ));
+        }
     }
-}
-
-async fn landing_handler() -> impl IntoResponse {
-    let mut headers = HeaderMap::new();
-    let cookie = format!("CMSINITIAL={}; Path=/; HttpOnly", Uuid::new_v4());
-    if let Ok(val) = HeaderValue::from_str(&cookie) {
-        headers.insert(header::SET_COOKIE, val);
-    }
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    (
-        StatusCode::OK,
-        headers,
-        "<!doctype html><html><head><title>Cisco Meeting Server web app</title></head><body></body></html>",
-    )
-}
-
-async fn config_handler() -> impl IntoResponse {
-    let cfg_json = json!({
-        "serverVersion": "3.9.0-mock",
-        "guestAccess": true,
-        "brandTitle": "Cisco Meeting Server"
-    })
-    .to_string();
-    let encoded = base64::engine::general_purpose::STANDARD.encode(cfg_json.as_bytes());
-    (StatusCode::OK, encoded)
-}
-
-async fn join_handler(
-    State(state): State<Arc<MockCmsState>>,
-    Json(body): Json<Value>,
-) -> impl IntoResponse {
-    if state.cfg.fail_join_http_500 {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "internalServerError" })),
-        );
-    }
-    let numeric_id = body
-        .get("numericId")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let passcode = body.get("passcode").and_then(Value::as_str);
-    let secret = body.get("secret").and_then(Value::as_str);
-    let display_name = body
-        .get("displayName")
-        .and_then(Value::as_str)
-        .unwrap_or("Guest")
-        .to_string();
-
-    if let Some(expected_id) = &state.cfg.expected_numeric_id
-        && numeric_id != expected_id
-    {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "meetingNotFound" })),
-        );
-    }
-
-    if let Some(expected_pass) = &state.cfg.expected_passcode
-        && passcode != Some(expected_pass.as_str())
-    {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "invalidPasscode" })),
-        );
-    }
-
-    if let Some(expected_sec) = &state.cfg.expected_secret
-        && secret != Some(expected_sec.as_str())
-    {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "invalidSecret" })),
-        );
-    }
-
-    let participant_guid = Uuid::new_v4().to_string();
-    let jwt = make_mock_jwt(&participant_guid, &state.call_guid, &display_name);
-    state
-        .issued_tokens
-        .lock()
-        .await
-        .push((jwt.clone(), participant_guid, display_name));
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "jwt": jwt,
-            "turnServers": state.cfg.turn_servers,
-        })),
-    )
-}
-
-fn make_mock_jwt(participant_guid: &str, call_guid: &str, name: &str) -> String {
-    let header =
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
-    let payload_json = json!({
-        "participantGuid": participant_guid,
-        "callGuid": call_guid,
-        "name": name,
-        "sub": name.to_ascii_lowercase().replace(' ', "."),
-        "exp": Timestamp::now().as_second() + 3600,
-    })
-    .to_string();
-    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload_json.as_bytes());
-    format!("{header}.{payload}.mock_signature")
-}
-
-async fn ws_handler(
-    ws: WebSocketUpgrade,
-    State(state): State<Arc<MockCmsState>>,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws(socket, state))
+    Ok(())
 }
 
 async fn send_push(
@@ -321,6 +119,67 @@ async fn send_push(
     })
     .to_string();
     sink.send(AxumWsMsg::Text(msg.into())).await.is_ok()
+}
+
+fn merge_oob_candidates_into_sdp(raw_offer_sdp: &str, data: Option<&Value>) -> String {
+    if !raw_offer_sdp.contains("a=candidate:")
+        && let Some(cands) = data
+            .and_then(|d| d.get("candidates"))
+            .and_then(Value::as_array)
+    {
+        // Merge out-of-band `data.candidates` into SDP for local `str0m` offer_handler
+        // (matching real Acano CMS behavior when offer SDP omits inline candidates).
+        let mut by_mline: std::collections::HashMap<usize, Vec<String>> =
+            std::collections::HashMap::new();
+        for c in cands {
+            if let Some(cand_str) = c.get("candidate").and_then(Value::as_str) {
+                let idx = c.get("sdpMLineIndex").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let line = if cand_str.starts_with("a=") {
+                    cand_str.to_string()
+                } else {
+                    format!("a={cand_str}")
+                };
+                by_mline.entry(idx).or_default().push(line);
+            }
+        }
+        let mut merged = String::with_capacity(raw_offer_sdp.len() + 512);
+        let mut mline_idx: Option<usize> = None;
+        let mut inserted = false;
+        for l in raw_offer_sdp.lines() {
+            if l.starts_with("m=") {
+                mline_idx = Some(mline_idx.map_or(0, |n| n + 1));
+                inserted = false;
+            }
+            merged.push_str(l);
+            merged.push_str("\r\n");
+            if !inserted
+                && l.starts_with("c=")
+                && let Some(idx) = mline_idx
+                && let Some(lines) = by_mline.get(&idx)
+            {
+                for cl in lines {
+                    merged.push_str(cl);
+                    merged.push_str("\r\n");
+                }
+                inserted = true;
+            }
+        }
+        merged
+    } else {
+        raw_offer_sdp.to_string()
+    }
+}
+
+async fn resolve_offer_answer(state: &MockCmsState, offer_sdp: &str) -> String {
+    if state.cfg.reject_sdp_answer {
+        "v=0\r\nCORRUPTED_SDP_ANSWER\r\n".to_string()
+    } else if let Some(handler) = &state.cfg.offer_handler {
+        handler(offer_sdp.to_string())
+            .await
+            .unwrap_or_else(|| synthetic_answer_for(offer_sdp))
+    } else {
+        synthetic_answer_for(offer_sdp)
+    }
 }
 
 async fn handle_ws(socket: WebSocket, state: Arc<MockCmsState>) {
@@ -577,6 +436,8 @@ async fn handle_ws(socket: WebSocket, state: Arc<MockCmsState>) {
     }
 
     let mut lobby_cycle_spawned = false;
+    let mut advertised_on_this_ws = false;
+    let mut last_sdp_origin: Option<(String, u64)> = None;
     loop {
         tokio::select! {
             Some((path, data)) = timer_rx.recv() => {
@@ -638,6 +499,93 @@ async fn handle_ws(socket: WebSocket, state: Arc<MockCmsState>) {
                 let req_id = val.get("requestId").and_then(Value::as_u64).unwrap_or(0);
                 let data = val.get("data");
 
+                if (method, path) == ("POST", "/api/call/webrtc/offer") {
+                    let raw_offer_sdp = data
+                        .and_then(|d| d.get("SDP").or_else(|| d.get("sdp")))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if let Err(err) =
+                        validate_offer_payload(raw_offer_sdp, data, &mut last_sdp_origin)
+                    {
+                        record_violation(&state, format!("POST {path}: {err}")).await;
+                        let ack = json!({
+                            "requestId": req_id,
+                            "status": 400,
+                            "data": { "error": "invalidOffer", "detail": err }
+                        })
+                        .to_string();
+                        if sink.send(AxumWsMsg::Text(ack.into())).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    let offer_sdp = merge_oob_candidates_into_sdp(raw_offer_sdp, data);
+                    state.received_offers.lock().await.push(offer_sdp.clone());
+                    let answer_sdp = resolve_offer_answer(&state, &offer_sdp).await;
+                    let ack = json!({
+                        "requestId": req_id,
+                        "status": 200,
+                        "data": { "sdp": answer_sdp, "SDP": answer_sdp }
+                    })
+                    .to_string();
+                    if sink.send(AxumWsMsg::Text(ack.into())).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+
+                if (method, path) == ("POST", "/api/call/description/offer") {
+                    let raw_offer_sdp = data
+                        .and_then(|d| d.get("SDP").or_else(|| d.get("sdp")))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if let Err(err) =
+                        validate_offer_payload(raw_offer_sdp, data, &mut last_sdp_origin)
+                    {
+                        record_violation(&state, format!("POST {path}: {err}")).await;
+                        let ack = json!({
+                            "requestId": req_id,
+                            "status": 400,
+                            "data": { "error": "invalidOffer", "detail": err }
+                        })
+                        .to_string();
+                        if sink.send(AxumWsMsg::Text(ack.into())).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+
+                if (method, path) == ("POST", "/api/call/streams/selection") {
+                    if !advertised_on_this_ws {
+                        let err = "POST /api/call/streams/selection sent before /api/call/streams/advertisement on this WS session (real CMS returns 500)";
+                        record_violation(&state, err).await;
+                        let ack = json!({
+                            "requestId": req_id,
+                            "status": 500,
+                            "data": { "error": "staleStreamAdvertisement", "detail": err }
+                        })
+                        .to_string();
+                        if sink.send(AxumWsMsg::Text(ack.into())).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    if let Err(err) = validate_stream_selection_payload(data) {
+                        record_violation(&state, format!("POST {path}: {err}")).await;
+                        let ack = json!({
+                            "requestId": req_id,
+                            "status": 400,
+                            "data": { "error": "invalidStreamSelection", "detail": err }
+                        })
+                        .to_string();
+                        if sink.send(AxumWsMsg::Text(ack.into())).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+
                 let ack = json!({ "requestId": req_id, "status": 200, "data": {} }).to_string();
                 if sink.send(AxumWsMsg::Text(ack.into())).await.is_err() {
                     break;
@@ -646,69 +594,13 @@ async fn handle_ws(socket: WebSocket, state: Arc<MockCmsState>) {
                 match (method, path) {
                     ("POST", "/api/call/description/offer") => {
                         let raw_offer_sdp = data
-                            .and_then(|d| d.get("SDP"))
+                            .and_then(|d| d.get("SDP").or_else(|| d.get("sdp")))
                             .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        let offer_sdp = if !raw_offer_sdp.contains("a=candidate:")
-                            && let Some(cands) = data
-                                .and_then(|d| d.get("candidates"))
-                                .and_then(Value::as_array)
-                        {
-                            // Merge out-of-band `data.candidates` into SDP for local `str0m` offer_handler
-                            // (matching real Acano CMS behavior when offer SDP omits inline candidates).
-                            let mut by_mline: std::collections::HashMap<usize, Vec<String>> =
-                                std::collections::HashMap::new();
-                            for c in cands {
-                                if let Some(cand_str) = c.get("candidate").and_then(Value::as_str) {
-                                    let idx = c
-                                        .get("sdpMLineIndex")
-                                        .and_then(Value::as_u64)
-                                        .unwrap_or(0) as usize;
-                                    let line = if cand_str.starts_with("a=") {
-                                        cand_str.to_string()
-                                    } else {
-                                        format!("a={cand_str}")
-                                    };
-                                    by_mline.entry(idx).or_default().push(line);
-                                }
-                            }
-                            let mut merged = String::with_capacity(raw_offer_sdp.len() + 512);
-                            let mut mline_idx: Option<usize> = None;
-                            let mut inserted = false;
-                            for l in raw_offer_sdp.lines() {
-                                if l.starts_with("m=") {
-                                    mline_idx = Some(mline_idx.map_or(0, |n| n + 1));
-                                    inserted = false;
-                                }
-                                merged.push_str(l);
-                                merged.push_str("\r\n");
-                                if !inserted
-                                    && l.starts_with("c=")
-                                    && let Some(idx) = mline_idx
-                                    && let Some(lines) = by_mline.get(&idx)
-                                {
-                                    for cl in lines {
-                                        merged.push_str(cl);
-                                        merged.push_str("\r\n");
-                                    }
-                                    inserted = true;
-                                }
-                            }
-                            merged
-                        } else {
-                            raw_offer_sdp
-                        };
+                            .unwrap_or_default();
+                        let offer_sdp = merge_oob_candidates_into_sdp(raw_offer_sdp, data);
                         state.received_offers.lock().await.push(offer_sdp.clone());
 
-                        let answer_sdp = if state.cfg.reject_sdp_answer {
-                            "v=0\r\nCORRUPTED_SDP_ANSWER\r\n".to_string()
-                        } else if let Some(handler) = &state.cfg.offer_handler {
-                            handler(offer_sdp.clone()).await.unwrap_or_else(|| synthetic_answer_for(&offer_sdp))
-                        } else {
-                            synthetic_answer_for(&offer_sdp)
-                        };
-
+                        let answer_sdp = resolve_offer_answer(&state, &offer_sdp).await;
                         let _ = send_push(
                             &mut sink,
                             &state,
@@ -719,7 +611,7 @@ async fn handle_ws(socket: WebSocket, state: Arc<MockCmsState>) {
                         .await;
 
                         // Advertise Main (audio+video) and Extended (presentation) streams.
-                        let _ = send_push(
+                        if send_push(
                             &mut sink,
                             &state,
                             "POST",
@@ -742,7 +634,10 @@ async fn handle_ws(socket: WebSocket, state: Arc<MockCmsState>) {
                                 ]
                             }),
                         )
-                        .await;
+                        .await
+                        {
+                            advertised_on_this_ws = true;
+                        }
 
                         if let Some(lobby_ms) = state.cfg.mid_call_lobby_after_ms
                             && !lobby_cycle_spawned
@@ -780,6 +675,16 @@ async fn handle_ws(socket: WebSocket, state: Arc<MockCmsState>) {
                             state.received_selections.lock().await.push(d.clone());
                         }
                     }
+                    ("POST", "/api/call/streams/size_hint") => {
+                        if let Some(d) = data {
+                            state.received_size_hints.lock().await.push(d.clone());
+                        }
+                    }
+                    ("POST", "/api/call/description/candidates") => {
+                        if let Some(d) = data {
+                            state.received_candidates.lock().await.push(d.clone());
+                        }
+                    }
                     ("POST", "/api/call/status") => {
                         if let Some(m) = data.and_then(|d| d.get("audioMuted")).and_then(Value::as_bool) {
                             self_audio_muted = m;
@@ -792,6 +697,21 @@ async fn handle_ws(socket: WebSocket, state: Arc<MockCmsState>) {
                             )
                             .await;
                         }
+                    }
+                    ("PUT", "/api/call/me/handRaised") => {
+                        let raised = data
+                            .and_then(|d| d.get("handRaised"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        self_hand_status = if raised { "raised" } else { "lowered" }.to_string();
+                        let _ = send_push(
+                            &mut sink,
+                            &state,
+                            "PUT",
+                            &format!("/api/call/participants/{self_guid}"),
+                            push_self(self_audio_muted, &self_hand_status),
+                        )
+                        .await;
                     }
                     ("PUT", p) if p == format!("/api/call/participants/{self_guid}") => {
                         if let Some(hs) = data.and_then(|d| d.get("handStatus")).and_then(Value::as_str) {
@@ -863,8 +783,11 @@ async fn handle_ws(socket: WebSocket, state: Arc<MockCmsState>) {
                             data.cloned().unwrap_or(Value::Null),
                         ));
                     }
-                    ("POST", "/api/call/messageBoard") => {
-                        if let Some(body) = data.and_then(|d| d.get("body")).and_then(Value::as_str) {
+                    ("POST", "/api/call/messageBoard") | ("POST", "/api/call/chat/messages") => {
+                        if let Some(body) = data
+                            .and_then(|d| d.get("body").or_else(|| d.get("text")))
+                            .and_then(Value::as_str)
+                        {
                             state.received_chats.lock().await.push(body.to_string());
                             let msg_guid = Uuid::new_v4().to_string();
                             let payload = Value::String(
@@ -888,7 +811,9 @@ async fn handle_ws(socket: WebSocket, state: Arc<MockCmsState>) {
                             .await;
                         }
                     }
-                    ("DELETE", "/api/call") | ("POST", "/api/call/session/end") => {
+                    ("DELETE", "/api/call")
+                    | ("POST", "/api/call/session/end")
+                    | ("POST", "/api/call/leave") => {
                         break;
                     }
                     _ => {}

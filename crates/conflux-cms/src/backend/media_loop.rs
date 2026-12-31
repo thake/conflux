@@ -122,6 +122,8 @@ pub(super) fn spawn_cms_media_control_loop(
         let mut sharing_active = false;
         let mut remote_extended_active = false;
         let mut last_advertised_streams = None;
+        let mut viewport_width: u32 = 1280;
+        let mut viewport_height: u32 = 720;
         let mut speaking_participants: HashMap<String, String> = HashMap::new();
         let mut reconnect_backoff = conflux_core::resilience::ReconnectBackoff::new(1, 6);
         let mut watchdog = tokio::time::interval(Duration::from_millis(1500));
@@ -188,12 +190,12 @@ pub(super) fn spawn_cms_media_control_loop(
                             };
                             match res {
                                 Ok((sm, raw_reoffer_sdp, ver, cname, am, vm)) => {
-                                    let reoffer_cands = extract_cms_candidates(
+                                    let reoffer_sdp = prepare_cms_sdp_offer_with_options(
                                         &raw_reoffer_sdp,
-                                        &[am.as_deref(), vm.as_deref(), Some(sm.as_str())],
+                                        ver,
+                                        &cname,
+                                        true,
                                     );
-                                    let reoffer_sdp =
-                                        prepare_cms_sdp_offer(&raw_reoffer_sdp, ver, &cname);
                                     let mut streams = Vec::new();
                                     if active {
                                         streams.push(CmsOfferStream {
@@ -211,11 +213,10 @@ pub(super) fn spawn_cms_media_control_loop(
                                     info!(
                                         active,
                                         screen_mid = %sm,
-                                        candidates = reoffer_cands.len(),
                                         "Renegotiating CMS Extended presentation stream"
                                     );
                                     if let Err(e) = client_for_ctrl
-                                        .send_offer(&reoffer_sdp, &reoffer_cands, &streams)
+                                        .send_offer(&reoffer_sdp, &[], &streams)
                                         .await
                                     {
                                         warn!(error = %e, "CMS screen share re-offer send failed; rebuilding peer");
@@ -423,7 +424,29 @@ pub(super) fn spawn_cms_media_control_loop(
                                 }
                             }
                         }
-                        WebRtcMediaCommand::SetRemoteVideoViewport { .. } => {}
+                        WebRtcMediaCommand::SetRemoteVideoViewport {
+                            width,
+                            height,
+                            visible,
+                            ..
+                        } => {
+                            if visible
+                                && width > 0
+                                && height > 0
+                                && (width, height) != (viewport_width, viewport_height)
+                            {
+                                viewport_width = width;
+                                viewport_height = height;
+                                if last_advertised_streams.is_some() {
+                                    send_stream_size_hint(
+                                        &client_for_ctrl,
+                                        viewport_width,
+                                        viewport_height,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
                         WebRtcMediaCommand::Close => {
                             media_active_ctrl.store(false, Ordering::Relaxed);
                             break;
@@ -454,8 +477,18 @@ pub(super) fn spawn_cms_media_control_loop(
                             last_advertised_streams = Some(streams.clone());
                             let selection =
                                 build_default_stream_selection(&streams, true, true, true);
-                            if !selection.is_empty() {
-                                let _ = client_for_ctrl.send_stream_selection(&selection).await;
+                            if !selection.is_empty()
+                                && client_for_ctrl
+                                    .send_stream_selection(&selection)
+                                    .await
+                                    .is_ok()
+                            {
+                                send_stream_size_hint(
+                                    &client_for_ctrl,
+                                    viewport_width,
+                                    viewport_height,
+                                )
+                                .await;
                             }
                         }
                         Ok(CmsEvent::ParticipantUpsert(p)) => {
@@ -480,6 +513,7 @@ pub(super) fn spawn_cms_media_control_loop(
                             }
                         }
                         Ok(CmsEvent::Reconnected { call_moved, rejoined }) => {
+                            last_advertised_streams = None;
                             if call_moved || rejoined {
                                 speaking_participants.clear();
                                 let _ = speakers_tx.send(Vec::new());
@@ -529,14 +563,6 @@ pub(super) fn spawn_cms_media_control_loop(
                                 let _ = client_for_ctrl
                                     .set_media_status(audio_muted, video_muted, true)
                                     .await;
-                                if let Some(streams) = &last_advertised_streams {
-                                    let sel = build_default_stream_selection(
-                                        streams, true, true, true,
-                                    );
-                                    if !sel.is_empty() {
-                                        let _ = client_for_ctrl.send_stream_selection(&sel).await;
-                                    }
-                                }
                                 if let Some(p) = peer_for_ctrl.lock().await.as_ref() {
                                     p.handle.request_remote_keyframes().await;
                                 }
@@ -579,7 +605,6 @@ pub(super) fn spawn_cms_media_control_loop(
                                                 .map(|raw_sdp| {
                                                     p.offer_version = p.offer_version.saturating_add(1);
                                                     (
-                                                        sm,
                                                         raw_sdp,
                                                         p.offer_version,
                                                         p.shared_cname.clone(),
@@ -593,13 +618,13 @@ pub(super) fn spawn_cms_media_control_loop(
                                     }
                                 };
                                 let mut preemption_reoffer_ok = false;
-                                if let Some((sm, raw_reoffer_sdp, ver, cname, am, vm)) = stop_reoffer {
-                                    let reoffer_cands = extract_cms_candidates(
+                                if let Some((raw_reoffer_sdp, ver, cname, am, vm)) = stop_reoffer {
+                                    let reoffer_sdp = prepare_cms_sdp_offer_with_options(
                                         &raw_reoffer_sdp,
-                                        &[am.as_deref(), vm.as_deref(), Some(sm.as_str())],
+                                        ver,
+                                        &cname,
+                                        true,
                                     );
-                                    let reoffer_sdp =
-                                        prepare_cms_sdp_offer(&raw_reoffer_sdp, ver, &cname);
                                     let streams = vec![CmsOfferStream {
                                         purpose: CmsStreamPurpose::Main,
                                         audio_stream_identifier: am,
@@ -607,7 +632,7 @@ pub(super) fn spawn_cms_media_control_loop(
                                     }];
                                     let mut ans_rx = client_for_ctrl.subscribe();
                                     if client_for_ctrl
-                                        .send_offer(&reoffer_sdp, &reoffer_cands, &streams)
+                                        .send_offer(&reoffer_sdp, &[], &streams)
                                         .await
                                         .is_ok()
                                         && let Some(raw_ans) = tokio::time::timeout(

@@ -16,7 +16,7 @@ use crate::prejoin_view::{
     error_requests_passcode, extract_url_e2ee_secret, normalize_meeting_url,
     refresh_recent_meetings_popover, refresh_rooms_list,
 };
-use crate::presentation::{clear_slide_pixbuf_cache, render_presentation_slide_texture};
+use crate::presentation::clear_slide_pixbuf_cache;
 use crate::registry::default_registry;
 use crate::shortcuts::{
     ShortcutAction, assign_binding_resolving_conflicts, format_binding, matches_binding,

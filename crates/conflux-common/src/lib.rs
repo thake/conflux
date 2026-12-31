@@ -14,6 +14,10 @@ pub use net_ifaces::{
 /// server logs and proxies see consistent, modern browser headers with no custom client tokens.
 pub const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 
+/// Standard desktop Windows Chrome User-Agent for browser-based protocols that require a Windows
+/// Chrome UA string (such as Skype for Business Server 2019 Join Launcher & ReachClient metadata).
+pub const BROWSER_USER_AGENT_WINDOWS: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+
 /// Standard `Accept-Language` header matching a desktop English Chromium client (used by default
 /// for wire-parity with browser clients and deterministic tests).
 pub const BROWSER_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";

@@ -169,6 +169,18 @@ fn register_h264_profiles(builder: &mut RtcConfig, include_extended_profiles: bo
     }
 }
 
+fn apply_audio_codecs(mut builder: RtcConfig, legacy_audio_codecs: bool) -> RtcConfig {
+    builder = builder.clear_codecs().enable_opus(true, false);
+    if legacy_audio_codecs {
+        builder = builder
+            .enable_g722(true, false)
+            .enable_pcmu(true, false)
+            .enable_pcma(true, false)
+            .enable_comfort_noise(true);
+    }
+    builder
+}
+
 /// Applies a resolved [`WebRtcVideoCodecPolicy`] onto a `str0m` [`RtcConfig`] builder.
 ///
 /// Because `str0m` orders both generated SDP answers and `Writer::payload_params()` strictly by
@@ -181,16 +193,14 @@ pub(crate) fn configure_rtc_codecs(
     av1_ok: bool,
     h264_ok: bool,
     include_extended_h264_profiles: bool,
+    legacy_audio_codecs: bool,
 ) -> RtcConfig {
+    builder = apply_audio_codecs(builder, legacy_audio_codecs);
     match policy {
         WebRtcVideoCodecPolicy::Vp8Only => {
-            builder = builder
-                .clear_codecs()
-                .enable_opus(true, false)
-                .enable_vp8(true);
+            builder = builder.enable_vp8(true);
         }
         WebRtcVideoCodecPolicy::PreferH264 => {
-            builder = builder.clear_codecs().enable_opus(true, false);
             if h264_ok {
                 register_h264_profiles(&mut builder, include_extended_h264_profiles);
             }
@@ -200,10 +210,7 @@ pub(crate) fn configure_rtc_codecs(
             }
         }
         WebRtcVideoCodecPolicy::PreferVp9 => {
-            builder = builder
-                .clear_codecs()
-                .enable_opus(true, false)
-                .enable_vp9(true);
+            builder = builder.enable_vp9(true);
             if h264_ok {
                 register_h264_profiles(&mut builder, include_extended_h264_profiles);
             }
@@ -213,7 +220,6 @@ pub(crate) fn configure_rtc_codecs(
             }
         }
         WebRtcVideoCodecPolicy::PreferAv1 => {
-            builder = builder.clear_codecs().enable_opus(true, false);
             if av1_ok {
                 builder = builder.enable_av1(true);
             }
@@ -224,10 +230,7 @@ pub(crate) fn configure_rtc_codecs(
             builder = builder.enable_vp8(true);
         }
         WebRtcVideoCodecPolicy::PreferVp8 | WebRtcVideoCodecPolicy::Auto => {
-            builder = builder
-                .clear_codecs()
-                .enable_opus(true, false)
-                .enable_vp8(true);
+            builder = builder.enable_vp8(true);
             if h264_ok {
                 register_h264_profiles(&mut builder, include_extended_h264_profiles);
             }
@@ -425,6 +428,7 @@ mod tests {
             false,
             false,
             true,
+            false,
         );
         let codecs: Vec<str0m::format::Codec> = cfg
             .codec_config()
@@ -454,6 +458,7 @@ mod tests {
             false,
             true,
             true,
+            false,
         );
         let codecs: Vec<str0m::format::Codec> = cfg
             .codec_config()
@@ -497,6 +502,7 @@ mod tests {
             WebRtcVideoCodecPolicy::PreferVp8,
             false,
             true,
+            false,
             false,
         )
         .build(Instant::now());
@@ -543,6 +549,7 @@ mod tests {
             false,
             true,
             true,
+            false,
         )
         .build(Instant::now());
         answerer.add_local_candidate(
@@ -568,5 +575,111 @@ mod tests {
             .next()
             .map(|p| p.spec().codec);
         assert_eq!(first_writer_codec, Some(str0m::format::Codec::H264));
+    }
+
+    #[test]
+    fn configure_rtc_codecs_with_legacy_audio_registers_opus_then_g722_pcmu_pcma_cn() {
+        let mut cfg = configure_rtc_codecs(
+            RtcConfig::new(),
+            WebRtcVideoCodecPolicy::PreferVp8,
+            true,
+            true,
+            false,
+            true,
+        );
+        let codecs: Vec<str0m::format::Codec> = cfg
+            .codec_config()
+            .params()
+            .iter()
+            .map(|p| p.spec().codec)
+            .collect();
+        let opus_pos = codecs
+            .iter()
+            .position(|c| *c == str0m::format::Codec::Opus)
+            .expect("Opus present");
+        let g722_pos = codecs
+            .iter()
+            .position(|c| *c == str0m::format::Codec::G722)
+            .expect("G722 present");
+        let pcmu_pos = codecs
+            .iter()
+            .position(|c| *c == str0m::format::Codec::PCMU)
+            .expect("PCMU present");
+        let pcma_pos = codecs
+            .iter()
+            .position(|c| *c == str0m::format::Codec::PCMA)
+            .expect("PCMA present");
+        let cn_pos = codecs
+            .iter()
+            .position(|c| *c == str0m::format::Codec::CN)
+            .expect("CN present");
+        assert!(opus_pos < g722_pos);
+        assert!(g722_pos < pcmu_pos);
+        assert!(pcmu_pos < pcma_pos);
+        assert!(pcma_pos < cn_pos);
+    }
+
+    #[tokio::test]
+    async fn new_offerer_with_options_legacy_audio_and_prefer_vp8_orders_codecs() {
+        use crate::webrtc::{WebRtcOfferOptions, WebRtcPeer, WebRtcSessionConfig};
+        let (peer, offer_sdp) = WebRtcPeer::new_offerer_with_options(
+            WebRtcSessionConfig {
+                audio: true,
+                video: true,
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                video_codec_policy: WebRtcVideoCodecPolicy::PreferVp8,
+                ..Default::default()
+            },
+            WebRtcOfferOptions {
+                legacy_audio_codecs: true,
+            },
+        )
+        .await
+        .expect("new_offerer_with_options");
+        drop(peer);
+
+        let pt_map: std::collections::HashMap<String, String> = offer_sdp
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("a=rtpmap:"))
+            .filter_map(|rest| {
+                let (pt, codec) = rest.split_once(' ')?;
+                let name = codec.split('/').next()?.to_ascii_uppercase();
+                Some((pt.to_string(), name))
+            })
+            .collect();
+
+        let audio_codecs: Vec<&str> = offer_sdp
+            .lines()
+            .find(|l| l.starts_with("m=audio "))
+            .expect("m=audio line")
+            .split_whitespace()
+            .skip(3)
+            .filter_map(|pt| pt_map.get(pt).map(String::as_str))
+            .collect();
+        for required in ["OPUS", "G722", "PCMU", "PCMA", "CN"] {
+            assert!(
+                audio_codecs.contains(&required),
+                "expected {required} in m=audio codecs: {audio_codecs:?}"
+            );
+        }
+        assert_eq!(
+            audio_codecs.first().copied(),
+            Some("OPUS"),
+            "Opus must remain highest priority in m=audio: {audio_codecs:?}"
+        );
+
+        let video_codecs: Vec<&str> = offer_sdp
+            .lines()
+            .find(|l| l.starts_with("m=video "))
+            .expect("m=video line")
+            .split_whitespace()
+            .skip(3)
+            .filter_map(|pt| pt_map.get(pt).map(String::as_str))
+            .collect();
+        assert_eq!(
+            video_codecs.first().copied(),
+            Some("VP8"),
+            "PreferVp8 must put VP8 first in m=video: {video_codecs:?}"
+        );
     }
 }

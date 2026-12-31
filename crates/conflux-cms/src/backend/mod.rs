@@ -15,7 +15,7 @@
 use crate::client::build_default_stream_selection;
 use crate::{
     CmsClient, CmsError, CmsEvent, CmsIceCandidate, CmsMeetingUrl, CmsOfferStream, CmsParticipant,
-    CmsSessionState, CmsStreamPurpose,
+    CmsSessionState, CmsStreamPurpose, CmsStreamSizeHint,
 };
 use async_trait::async_trait;
 use conflux_core::protocol::{
@@ -25,8 +25,8 @@ use conflux_core::protocol::{
     WebRtcMediaCommand,
 };
 use conflux_rtc::webrtc::{
-    WebRtcDirection, WebRtcHandle, WebRtcInboundSample, WebRtcOutboundSample, WebRtcPeer,
-    WebRtcSessionConfig,
+    WebRtcDirection, WebRtcHandle, WebRtcInboundSample, WebRtcOfferOptions, WebRtcOutboundSample,
+    WebRtcPeer, WebRtcSessionConfig, WebRtcVideoCodecPolicy,
 };
 use conflux_rtc::{AdaptiveBitrateConfig, AdaptiveVideoQuality};
 use std::collections::HashMap;
@@ -327,9 +327,19 @@ pub(crate) fn generate_cms_cname() -> String {
 ///   video demuxer binds directly to the primary media SSRC.
 /// - Omits `a=ssrc:` and `a=msid:` lines from `a=recvonly` / `a=inactive` m-sections and trims
 ///   `a=msid-semantic: WMS ...` to only non-placeholder (`!= "-"`) stream IDs referenced by kept `a=msid:` lines.
-/// - Strips inline `a=candidate:` lines because CMS Web Bridge 3 transmits ICE candidates out-of-band
-///   in the JSON `candidates` array (with `usernameFragment`).
+/// - Injects `a=rtcp-rsize` after `a=rtcp-mux` in each `m=` section when missing.
+/// - Strips inline `a=candidate:` lines on initial offers (`keep_inline_candidates = false`)
+///   because CMS Web Bridge 3 transmits ICE candidates out-of-band in the JSON `candidates` array.
 pub(crate) fn prepare_cms_sdp_offer(raw: &str, session_version: u32, shared_cname: &str) -> String {
+    prepare_cms_sdp_offer_with_options(raw, session_version, shared_cname, false)
+}
+
+pub(crate) fn prepare_cms_sdp_offer_with_options(
+    raw: &str,
+    session_version: u32,
+    shared_cname: &str,
+    keep_inline_candidates: bool,
+) -> String {
     let lines: Vec<&str> = raw
         .lines()
         .map(str::trim)
@@ -397,8 +407,28 @@ pub(crate) fn prepare_cms_sdp_offer(raw: &str, session_version: u32, shared_cnam
         out.push_str("\r\n");
     }
 
+    let primary_candidates: Vec<&str> = if keep_inline_candidates {
+        media_sections
+            .iter()
+            .find_map(|sec| {
+                let cands: Vec<&str> = sec
+                    .iter()
+                    .copied()
+                    .filter(|l| l.starts_with("a=candidate:"))
+                    .collect();
+                (!cands.is_empty()).then_some(cands)
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     for sec in media_sections {
         let is_recv_or_inactive = sec.iter().any(|l| *l == "a=recvonly" || *l == "a=inactive");
+        let has_rtcp_rsize = sec.contains(&"a=rtcp-rsize");
+        let sec_has_candidates = sec.iter().any(|l| l.starts_with("a=candidate:"));
+        let mut need_replicated_candidates =
+            keep_inline_candidates && !sec_has_candidates && !primary_candidates.is_empty();
         let mut rtx_ssrcs: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for l in &sec {
             if let Some(rest) = l.strip_prefix("a=ssrc-group:FID ") {
@@ -409,7 +439,9 @@ pub(crate) fn prepare_cms_sdp_offer(raw: &str, session_version: u32, shared_cnam
             }
         }
         for l in &sec {
-            if l.starts_with("a=ssrc-group:FID ") || l.starts_with("a=candidate:") {
+            if l.starts_with("a=ssrc-group:FID ")
+                || (!keep_inline_candidates && l.starts_with("a=candidate:"))
+            {
                 continue;
             }
             if is_recv_or_inactive && l.starts_with("a=msid:") {
@@ -433,6 +465,22 @@ pub(crate) fn prepare_cms_sdp_offer(raw: &str, session_version: u32, shared_cnam
             }
             out.push_str(l);
             out.push_str("\r\n");
+            if need_replicated_candidates && l.starts_with("c=") {
+                for cand in &primary_candidates {
+                    out.push_str(cand);
+                    out.push_str("\r\n");
+                }
+                need_replicated_candidates = false;
+            }
+            if *l == "a=rtcp-mux" && !has_rtcp_rsize {
+                out.push_str("a=rtcp-rsize\r\n");
+            }
+        }
+        if need_replicated_candidates {
+            for cand in &primary_candidates {
+                out.push_str(cand);
+                out.push_str("\r\n");
+            }
         }
     }
     out
@@ -575,7 +623,11 @@ mod backend_impl;
 mod media;
 mod media_loop;
 #[cfg(test)]
+mod parity_tests;
+#[cfg(test)]
 mod tests;
 
-use media::{establish_cms_webrtc_peer, extract_cms_candidates};
+#[cfg(test)]
+use media::extract_cms_candidates;
+use media::{establish_cms_webrtc_peer, send_stream_size_hint};
 use media_loop::spawn_cms_media_control_loop;

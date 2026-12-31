@@ -111,6 +111,7 @@ where
     .map_err(|e| format!("cache preparation task failed: {e}"))??;
 
     let client = reqwest::Client::builder()
+        .user_agent(conflux_common::BROWSER_USER_AGENT)
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(180))
         .build()

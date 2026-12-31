@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
 /// Windows Chrome User-Agent so SfB Server 2019 serves the full Join Launcher & ReachClient metadata.
-pub const WINDOWS_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+pub use conflux_common::BROWSER_USER_AGENT_WINDOWS as WINDOWS_BROWSER_UA;
 
 /// Parsed metadata from a Skype for Business Server Join Launcher HTML page.
 #[derive(Clone, Serialize, Deserialize)]
