@@ -5,7 +5,7 @@ use libfuzzer_sys::fuzz_target;
 fuzz_target!(|data: &[u8]| {
     let _ = conflux_sfb::turn::TurnAllocation::parse_data_indication(data);
     let _ = conflux_media::quality::parse_rtcp_video_feedback(data);
-    let _ = conflux_media::srtp_transport::inject_ms_h264pf_pacsi_into_rtp(data);
+    let _ = conflux_sfb_media::srtp_transport::inject_ms_h264pf_pacsi_into_rtp(data);
 
     if let Ok(text) = std::str::from_utf8(data) {
         let _ = conflux_sfb::meeting_url::MeetingUrl::parse(text);

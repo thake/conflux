@@ -224,18 +224,24 @@ mod livekit_e2ee {
         let (col_b, tb) = E2eeCollector::spawn(bridge_b.inbound_rx);
         let (col_e, te) = E2eeCollector::spawn(bridge_e.inbound_rx);
 
-        // Alice streams SFrame-encrypted Opus + 1280x720 VP8 ScreenShare (single-layer clean check)
+        // Alice streams SFrame-encrypted Opus + 1280x720 ScreenShare matching negotiated codec
         let mut prod_a =
             SyntheticWebRtcProducer::start(bridge_a.outbound_tx.clone(), true, false, 640, 480, 15)
                 .expect("Alice audio");
-        let mut ss_a = SyntheticWebRtcProducer::start_screenshare_with_pattern(
+        let codec_a = *bridge_a.negotiated_video_codec.borrow();
+        let ss_a = conflux_media::WebRtcVideoSender::start_with_codec(
+            conflux_media::VideoSource::TestPattern,
             bridge_a.outbound_tx.clone(),
+            WebRtcMediaKind::ScreenVideo,
+            codec_a,
+            None,
+            None,
             1280,
             720,
             15,
-            "smpte",
         )
         .expect("Alice screen");
+        ss_a.set_keyframe_flag(Arc::clone(&bridge_a.screen_keyframe_requested));
         let _ = bridge_a
             .cmd_tx
             .send(WebRtcMediaCommand::SetMicMuted(false))
@@ -283,6 +289,9 @@ mod livekit_e2ee {
         let new_idx = e2ee_a.ratchet_active_key();
         assert_eq!(new_idx, 1);
         col_b.clear().await;
+        bridge_a
+            .screen_keyframe_requested
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let dec_before = e2ee_b.stats().decrypted_frames;
         let ratchet_ok = wait_for(12, || async {
             e2ee_b.stats().decrypted_frames >= dec_before + 15
@@ -298,7 +307,7 @@ mod livekit_e2ee {
             "[LIVEKIT-E2EE][P2] Bob failed to auto-ratchet live encrypted stream"
         );
 
-        ss_a.stop();
+        drop(ss_a);
         prod_a.stop();
         let _ = bridge_a.cmd_tx.send(WebRtcMediaCommand::Close).await;
         let _ = bridge_b.cmd_tx.send(WebRtcMediaCommand::Close).await;
@@ -502,14 +511,20 @@ mod matrix_e2ee {
         let mut prod_a =
             SyntheticWebRtcProducer::start(bridge_a.outbound_tx.clone(), true, false, 640, 480, 15)
                 .expect("Alice audio");
-        let mut ss_a = SyntheticWebRtcProducer::start_screenshare_with_pattern(
+        let codec_a = *bridge_a.negotiated_video_codec.borrow();
+        let ss_a = conflux_media::WebRtcVideoSender::start_with_codec(
+            conflux_media::VideoSource::TestPattern,
             bridge_a.outbound_tx.clone(),
+            WebRtcMediaKind::ScreenVideo,
+            codec_a,
+            None,
+            None,
             1280,
             720,
             15,
-            "smpte",
         )
         .expect("Alice screen");
+        ss_a.set_keyframe_flag(Arc::clone(&bridge_a.screen_keyframe_requested));
         let _ = bridge_a
             .cmd_tx
             .send(WebRtcMediaCommand::SetMicMuted(false))
@@ -555,7 +570,7 @@ mod matrix_e2ee {
         assert_eq!(e_aud, 0);
         assert_eq!(e_vid, 0);
 
-        ss_a.stop();
+        drop(ss_a);
         prod_a.stop();
         let _ = bridge_a.cmd_tx.send(WebRtcMediaCommand::Close).await;
         let _ = bridge_b.cmd_tx.send(WebRtcMediaCommand::Close).await;
@@ -651,14 +666,20 @@ mod bbb4_e2ee {
         let mut prod_a =
             SyntheticWebRtcProducer::start(bridge_a.outbound_tx.clone(), true, false, 640, 480, 15)
                 .expect("Alice audio");
-        let mut ss_a = SyntheticWebRtcProducer::start_screenshare_with_pattern(
+        let codec_a = *bridge_a.negotiated_video_codec.borrow();
+        let ss_a = conflux_media::WebRtcVideoSender::start_with_codec(
+            conflux_media::VideoSource::TestPattern,
             bridge_a.outbound_tx.clone(),
+            WebRtcMediaKind::ScreenVideo,
+            codec_a,
+            None,
+            None,
             1280,
             720,
             15,
-            "smpte",
         )
         .expect("Alice screen");
+        ss_a.set_keyframe_flag(Arc::clone(&bridge_a.screen_keyframe_requested));
         let _ = bridge_a
             .cmd_tx
             .send(WebRtcMediaCommand::SetMicMuted(false))
@@ -709,6 +730,9 @@ mod bbb4_e2ee {
         let new_idx = e2ee_a.ratchet_active_key();
         assert_eq!(new_idx, 1);
         col_b.clear().await;
+        bridge_a
+            .screen_keyframe_requested
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let dec_before = e2ee_b.stats().decrypted_frames;
         let ratchet_ok = wait_for(12, || async {
             let (a_cnt, rms) = col_b.decoded_audio_rms().await;
@@ -730,7 +754,7 @@ mod bbb4_e2ee {
             "[BBB4-E2EE] Live HKDF key ratchet failed on Bob"
         );
 
-        ss_a.stop();
+        drop(ss_a);
         prod_a.stop();
         let _ = bridge_a.cmd_tx.send(WebRtcMediaCommand::Close).await;
         let _ = bridge_b.cmd_tx.send(WebRtcMediaCommand::Close).await;

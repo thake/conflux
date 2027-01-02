@@ -17,6 +17,7 @@ conflux-livekit = { path = "../crates/conflux-livekit" }
 conflux-matrix = { path = "../crates/conflux-matrix" }
 conflux-media = { path = "../crates/conflux-media" }
 conflux-sfb = { path = "../crates/conflux-sfb" }
+conflux-sfb-media = { path = "../crates/conflux-sfb-media" }
 
 [[bin]]
 name = "sframe_e2ee"

@@ -98,7 +98,7 @@ make install
 cargo deb -p conflux-ui
 ```
 
-Tagged releases (`v*`) automatically publish auditable `.deb` packages, standalone Linux `.tar.gz` archives (including `conflux` + `conflux-cli`), and `SHA256SUMS.txt` via GitHub Actions.
+Tagged releases (`v*`) automatically publish auditable `.deb` packages (targeting Debian 13 Trixie+ / Ubuntu 24.10+ where `gstreamer1.0-gtk4` is packaged), standalone Linux `.tar.gz` archives (including `conflux` + `conflux-cli`), and `SHA256SUMS.txt` via GitHub Actions.
 
 ### Run & Verify from Source
 ```bash

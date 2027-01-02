@@ -263,8 +263,14 @@ mod jitsi_takeover {
         let (col_a, ta) = ScreenCollector::spawn(bridge_a.inbound_rx);
         let (col_b, tb) = ScreenCollector::spawn(bridge_b.inbound_rx);
 
-        // Wait briefly for Jicofo Jingle session-initiate & source-add to settle
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        // Wait for Jicofo Jingle session-initiate & codec negotiation to settle
+        let _ = wait_for(8, || async {
+            !bridge_a.negotiated_simulcast_rids.borrow().is_empty()
+                && !bridge_b.negotiated_simulcast_rids.borrow().is_empty()
+        })
+        .await;
+        let codec_a = *bridge_a.negotiated_video_codec.borrow();
+        let codec_b = *bridge_b.negotiated_video_codec.borrow();
 
         let sim_specs = SimulcastLayerSpec::default_webcam_layers(1280, 720, 20);
         let mut aud_a =
@@ -274,7 +280,7 @@ mod jitsi_takeover {
             VideoSource::TestPattern,
             bridge_a.outbound_tx.clone(),
             WebRtcMediaKind::Video,
-            VideoCodec::Vp8,
+            codec_a,
             &sim_specs,
             None,
             None,
@@ -294,7 +300,7 @@ mod jitsi_takeover {
             VideoSource::TestPattern,
             bridge_b.outbound_tx.clone(),
             WebRtcMediaKind::Video,
-            VideoCodec::Vp8,
+            codec_b,
             &sim_specs,
             None,
             None,
@@ -366,7 +372,7 @@ mod jitsi_takeover {
             VideoSource::TestPattern,
             bridge_a.outbound_tx.clone(),
             WebRtcMediaKind::ScreenVideo,
-            VideoCodec::Vp8,
+            codec_a,
             None,
             None,
             1280,
@@ -413,7 +419,7 @@ mod jitsi_takeover {
             VideoSource::TestPattern,
             bridge_b.outbound_tx.clone(),
             WebRtcMediaKind::ScreenVideo,
-            VideoCodec::Vp8,
+            codec_b,
             None,
             None,
             1280,
